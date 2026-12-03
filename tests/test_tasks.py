@@ -136,7 +136,6 @@ def test_t5_offline(sample_doc):
 # 模拟记录中 [3] 的第一作者是 Bengio，文中写的是 LeCun
 # ---------------------------------------------------------------------------
 
-@TODO_T6
 def test_t6_citation_metadata(sample_doc):
     http, _ = fake_http()
     findings = run(sample_doc, "citation_metadata", Services(http=http))
@@ -149,7 +148,6 @@ def test_t6_citation_metadata(sample_doc):
     assert not [f for f in findings if "[5]" in f.title]      # [5] 没有核实到记录，不比对
 
 
-@TODO_T6
 def test_t6_offline(sample_doc):
     findings = run(sample_doc, "citation_metadata", Services(http=None))
     assert [f.reason_code for f in findings] == ["offline"]

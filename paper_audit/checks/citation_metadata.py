@@ -1,35 +1,117 @@
-"""引用信息准确性：核对题名、作者、年份、发表来源、页码是否与权威记录一致。【任务 T6，尚未实现】
+"""引用信息准确性：核对题名、作者、年份、发表来源、页码是否与 Crossref 记录一致。
 
-要求（详见 TRAE_GUIDE.md 任务 T6）：
-- 复用任务 T5 在 checks/_crossref.py 中的核验结果，只比对“已核实”的文献。
-- 逐字段比对（比较前统一大小写、去掉标点、统一连字符）：
-    题名      相似度 < 0.85                      重要
-    第一作者  姓氏不同                           重要
-    年份      相差 1 年为一般，相差更多为重要
-    发表来源  相似度 < 0.6                        一般（缩写很常见，不算重要）
-    页码      两边都有时比较；起始页相差 ≥ 5 为重要，其余不同为一般
-- 每条文献最多一条发现项，把所有不一致的字段写进 computation，每个字段一行：
-    “第一作者：文中 LeCun，记录 Bengio”
-- ctx.services.http 为 None 时返回“无法评估”（offline）。
-
-输出：
-    reason_code         结论      严重程度        标题示例
-    metadata_mismatch   疑似问题  重要（有重要差异） 参考文献 [3] 的引用信息与 Crossref 记录不一致
-    metadata_mismatch   提示      一般（只有一般差异） 同上
-    offline             无法评估  信息            离线模式，未核对引用信息
+只比对 T5 已核实的文献；每条文献最多产生一条发现项，所有字段差异写进 computation。
+有重要差异时结论为“疑似问题”，只有一般差异时结论为“提示”。
 """
 
 from __future__ import annotations
 
+import re
+from difflib import SequenceMatcher
+
+from ..models import Evidence, Severity, Status
+from ._crossref import _normalize, _surname, _title, _title_similarity, _year, resolve
 from .base import Check, CheckContext, CheckOutcome, register
+
+PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—]+\s*(\d+)", re.I)
+ANY_PAGES_RE = re.compile(r"\b(\d{2,5})\s*[-–—]+\s*(\d{2,5})\b")
 
 
 @register
 class CitationMetadataCheck(Check):
     id = "citation_metadata"
     name = "引用信息准确性"
-    description = "核对题名、作者、年份、发表来源和页码是否与权威记录一致。"
+    description = "核对题名、作者、年份、发表来源和页码是否与 Crossref 记录一致。"
     order = 20
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
-        raise NotImplementedError("尚未实现，见 TRAE_GUIDE.md 任务 T6")
+        refs = ctx.doc.references
+        if not refs:
+            return self.not_applicable("论文没有参考文献表")
+        if ctx.services.http is None:
+            return self.not_assessable("offline", "离线模式，未核对引用信息")
+
+        findings = []
+        compared = 0
+        for ref in refs:
+            result = resolve(ctx.services.http, ref)
+            if result.status != "verified" or not result.record:
+                continue
+            compared += 1
+            diffs = self._compare(ref, result.record)
+            if not diffs:
+                continue
+            major = any(level == "major" for _, _, _, level in diffs)
+            findings.append(self.finding(
+                Status.SUSPECTED if major else Status.ADVISORY, "metadata_mismatch",
+                f"参考文献 [{ref.label}] 的引用信息与 Crossref 记录不一致",
+                severity=Severity.MAJOR if major else Severity.MINOR,
+                location=ref.location,
+                computation="\n".join(f"{field}：文中 {cited}，记录 {record}"
+                                      for field, cited, record, _ in diffs),
+                evidence=[Evidence(label="Crossref 记录", text=_title(result.record),
+                                   url=result.record.get("URL") or
+                                   (f"https://doi.org/{result.record.get('DOI')}" if result.record.get("DOI") else ""))],
+            ))
+
+        summary = f"比对了 {compared} 条已核实文献，发现 {len(findings)} 条引用信息不一致。"
+        return CheckOutcome(findings=findings, summary=summary)
+
+    def _compare(self, ref, record: dict) -> list[tuple[str, str, str, str]]:
+        diffs: list[tuple[str, str, str, str]] = []
+
+        rec_title = _title(record)
+        if ref.title and rec_title and _title_similarity(ref.title, rec_title) < 0.85:
+            diffs.append(("题名", ref.title, rec_title, "major"))
+
+        rec_authors = [str(a.get("family", "")) for a in (record.get("author") or []) if isinstance(a, dict)]
+        if ref.authors and rec_authors:
+            cited_first = _surname(ref.authors[0])
+            if cited_first.lower() != rec_authors[0].lower():
+                diffs.append(("第一作者", cited_first, rec_authors[0], "major"))
+
+        rec_year = _year(record)
+        if ref.year and rec_year and ref.year != rec_year:
+            try:
+                gap = abs(int(ref.year) - int(rec_year))
+            except ValueError:
+                gap = 99
+            diffs.append(("年份", ref.year, rec_year, "minor" if gap == 1 else "major"))
+
+        rec_venue = _container_title(record)
+        if ref.venue and rec_venue:
+            similarity = SequenceMatcher(None, _normalize(ref.venue), _normalize(rec_venue)).ratio()
+            if similarity < 0.6:
+                diffs.append(("发表来源", ref.venue, rec_venue, "minor"))
+
+        cited_pages = _pages_from_raw(ref.raw)
+        rec_pages = str(record.get("page") or "").strip()
+        if cited_pages and rec_pages:
+            cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)
+            if cited_start is not None and rec_start is not None:
+                gap = abs(cited_start - rec_start)
+                if gap >= 5:
+                    diffs.append(("页码", cited_pages, rec_pages, "major"))
+                elif _normalize_pages(cited_pages) != _normalize_pages(rec_pages):
+                    diffs.append(("页码", cited_pages, rec_pages, "minor"))
+
+        return diffs
+
+
+def _container_title(record: dict) -> str:
+    titles = record.get("container-title") or [""]
+    return str(titles[0]) if titles else ""
+
+
+def _pages_from_raw(raw: str) -> str:
+    m = PAGES_RE.search(raw or "") or ANY_PAGES_RE.search(raw or "")
+    return f"{m.group(1)}-{m.group(2)}" if m else ""
+
+
+def _first_int(text: str) -> int | None:
+    m = re.search(r"\d+", text or "")
+    return int(m.group(0)) if m else None
+
+
+def _normalize_pages(text: str) -> str:
+    return re.sub(r"\s+", "", text).replace("–", "-").replace("—", "-")
