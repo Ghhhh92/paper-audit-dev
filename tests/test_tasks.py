@@ -49,7 +49,6 @@ def test_t1_correct_pp_not_reported(clean_doc):
 # 样例：“A total of 200 images were collected, of which 120 … and 70 …” ——120 + 70 = 190 ≠ 200
 # ---------------------------------------------------------------------------
 
-@TODO_T2
 def test_t2_sum_mismatch(sample_doc):
     found = by_reason(run(sample_doc, "numeric_accuracy"), "sum_mismatch")
     assert len(found) == 1

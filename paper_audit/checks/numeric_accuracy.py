@@ -12,7 +12,6 @@
     说明分母找对了，判为确认问题；否则判为疑似问题。
 
 待实现（见 TRAE_GUIDE.md）：
-    任务 T2  sum_mismatch          各部分之和与总数不符
     任务 T4  table_total_mismatch  表格合计行不符
 
 新增一种写法：写一个 _detect_xxx(self, doc, sentence) 方法，返回 (发现项列表, 核算了几处)，
@@ -68,6 +67,15 @@ PLAIN_CHANGE_RE = re.compile(
     re.I,
 )
 
+# “A total of 200 …”“200 in total”“共 200 例”
+SUM_TOTAL_PATTERNS = [
+    re.compile(r"(?:a\s+total\s+of|in\s+total\s+of|total\s+of)\s+(?P<N>\d+)", re.I),
+    re.compile(r"(?P<N>\d+)\s+in\s+total", re.I),
+    re.compile(r"(?:共|总计|合计)\s*(?P<N>\d+)"),
+]
+# “of which …”“including …”“其中 …”
+SUM_PARTS_START_RE = re.compile(r"(?:of\s+which|including|among\s+(?:them|which)|其中|包括)", re.I)
+
 
 @register
 class NumericAccuracyCheck(Check):
@@ -77,7 +85,7 @@ class NumericAccuracyCheck(Check):
     order = 60
 
     # 逐句运行的检测方法，按顺序调用
-    SENTENCE_DETECTORS = ("_detect_explicit_ratio", "_detect_count_percent", "_detect_change")
+    SENTENCE_DETECTORS = ("_detect_explicit_ratio", "_detect_count_percent", "_detect_change", "_detect_sum")
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         doc = ctx.doc
@@ -250,3 +258,48 @@ class NumericAccuracyCheck(Check):
             )], 1
 
         return [], 0
+
+    # ---- 合计 ---------------------------------------------------------------
+
+    def _detect_sum(self, doc: PaperDoc, s: Sentence) -> tuple[list[Finding], int]:
+        total_match = None
+        for pattern in SUM_TOTAL_PATTERNS:
+            total_match = pattern.search(s.text)
+            if total_match:
+                break
+        if not total_match:
+            return [], 0
+        parts_start = SUM_PARTS_START_RE.search(s.text, total_match.end())
+        if not parts_start:
+            return [], 0
+
+        total = to_decimal(total_match.group("N"))
+        parts: list[tuple[str, Decimal]] = []
+        parts_text = s.text[parts_start.end():]
+        for m in re.finditer(r"\d+(?:\.\d+)?", parts_text):
+            raw = m.group(0)
+            if "." in raw:
+                continue  # 小数不是计数
+            if re.match(r"\s*[%％]", parts_text[m.end():]):
+                continue  # 百分比不是计数
+            value = to_decimal(raw)
+            if Decimal(1900) <= value <= Decimal(2099):
+                continue  # 年份不是样本数
+            if value == total:
+                continue  # 总数本身不是部分
+            parts.append((raw, value))
+
+        if len(parts) < 2:
+            return [], 0
+        total_parts = sum((value for _, value in parts), Decimal(0))
+        if total_parts == total:
+            return [], 1
+        expr = " + ".join(raw for raw, _ in parts)
+        return [self.finding(
+            Status.SUSPECTED, "sum_mismatch",
+            f"各部分之和与总数不符：{expr} ≠ {total_match.group('N')}",
+            severity=Severity.MINOR,
+            message="列举的部分可能不完整，请核对各部分数量与总数。",
+            location=s.location,
+            computation=f"{expr} = {fmt(total_parts, 0)}，文中总数为 {total_match.group('N')}",
+        )], 1
