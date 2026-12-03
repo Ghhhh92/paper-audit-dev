@@ -29,7 +29,6 @@ TODO_T8 = pytest.mark.skip(reason="任务 T8 未完成：实验结果前后一�
 # 样例：“Accuracy improves from 82.1% to 87.6%, a relative improvement of 5.5%” ——5.5 是百分点差，相对提高应为 6.70%
 # ---------------------------------------------------------------------------
 
-@TODO_T1
 def test_t1_relative_vs_pp(sample_doc):
     found = by_reason(run(sample_doc, "numeric_accuracy"), "relative_vs_pp_mixup")
     assert len(found) == 1
@@ -39,7 +38,6 @@ def test_t1_relative_vs_pp(sample_doc):
     assert f.location and f.location.page == 1
 
 
-@TODO_T1
 def test_t1_correct_pp_not_reported(clean_doc):
     # 干净论文写的是 “an improvement of 2.2 percentage points”，84.3 − 82.1 = 2.2，正确
     findings = run(clean_doc, "numeric_accuracy", pdf=CLEAN_PDF)

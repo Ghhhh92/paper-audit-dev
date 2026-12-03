@@ -1,17 +1,19 @@
 """数值计算准确性：重新计算文中的占比、合计、变化幅度。
 
 已实现（可作为写法示例）：
-    reason_code       结论              严重程度  含义
-    ratio_mismatch    确认问题/疑似问题  重要      “n (x%)” 或 “n/N (x%)” 中的百分比与重新计算的结果不符
+    reason_code             结论              严重程度  含义
+    ratio_mismatch          确认问题/疑似问题  重要      “n (x%)” 或 “n/N (x%)” 中的百分比与重新计算的结果不符
+    relative_vs_pp_mixup    确认问题           重要      把百分点差写成相对变化，或把相对变化写成百分点
+    change_mismatch         确认问题/疑似问题  重要/一般  变化幅度与重新计算的结果不符
+    pp_written_as_percent   提示               一般      数值等于百分点差，却写成“提高 x%”
 
     “n/N (x%)” 分母写明了，算错即确认问题。
     “n (x%)” 的分母要从句中找（“of the 120 …”“共 120 例”）：同一句中另有一个 “n (x%)” 用这个分母算是对的，
     说明分母找对了，判为确认问题；否则判为疑似问题。
 
 待实现（见 TRAE_GUIDE.md）：
-    任务 T1  relative_vs_pp_mixup / change_mismatch / pp_written_as_percent   百分点与相对变化
-    任务 T2  sum_mismatch                                                    各部分之和与总数不符
-    任务 T4  table_total_mismatch                                            表格合计行不符
+    任务 T2  sum_mismatch          各部分之和与总数不符
+    任务 T4  table_total_mismatch  表格合计行不符
 
 新增一种写法：写一个 _detect_xxx(self, doc, sentence) 方法，返回 (发现项列表, 核算了几处)，
 再把方法名加到 SENTENCE_DETECTORS。
@@ -40,6 +42,32 @@ TOTAL_PATTERNS = [
     re.compile(r"共\s*(?P<N>\d+)\s*(?:例|人|名|个|张|份)"),
 ]
 
+# “from 82.1% to 87.6%”“从 82.1% 提高到 87.6%”
+CHANGE_RE = re.compile(
+    rf"(?:from|从)\s*(?P<a>{NUM})\s*[%％]?\s*"
+    rf"(?:to|提高到|提升到|增加到|上升到|降低到|下降到|减少到|到|至)\s*"
+    rf"(?P<b>{NUM})\s*[%％]?",
+    re.I,
+)
+# “relative improvement of 5.5%”“相对提高 5.5%”
+RELATIVE_CHANGE_RE = re.compile(
+    rf"(?:relative(?:ly)?\s+(?:improvement|increase|gain|reduction|decrease|drop)\s+(?:of\s+)?(?:by\s+)?"
+    rf"|相对(?:提高|提升|增加|增长|降低|下降|减少)了?\s*)(?P<y>{NUM})\s*[%％]"
+    rf"|(?P<y2>{NUM})\s*[%％]\s+relative",
+    re.I,
+)
+# “2.2 percentage points”“2.2 个百分点”
+PERCENTAGE_POINT_RE = re.compile(
+    rf"(?P<y>{NUM})\s*(?:percentage\s+points?|pp\b|p\.p\.|个百分点|百分点)",
+    re.I,
+)
+# “improvement of 5.5%”“提高 5.5%”（前面没有 relative / 相对）
+PLAIN_CHANGE_RE = re.compile(
+    rf"(?:improvement|increase|gain|reduction|decrease|drop)\s+(?:of|by)?\s*(?P<y>{NUM})\s*[%％]"
+    rf"|(?:提高|提升|增加|增长|降低|下降|减少)了?\s*(?P<y2>{NUM})\s*[%％]",
+    re.I,
+)
+
 
 @register
 class NumericAccuracyCheck(Check):
@@ -49,7 +77,7 @@ class NumericAccuracyCheck(Check):
     order = 60
 
     # 逐句运行的检测方法，按顺序调用
-    SENTENCE_DETECTORS = ("_detect_explicit_ratio", "_detect_count_percent")
+    SENTENCE_DETECTORS = ("_detect_explicit_ratio", "_detect_count_percent", "_detect_change")
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         doc = ctx.doc
@@ -124,3 +152,101 @@ class NumericAccuracyCheck(Check):
     def _locate(doc: PaperDoc, s: Sentence, quote: str) -> Location:
         """尽量定位到出错的那几个字；跨行找不到时退回整句。"""
         return locate_text(doc, quote, page=s.location.page) or s.location
+
+    # ---- 变化幅度 -----------------------------------------------------------
+
+    def _detect_change(self, doc: PaperDoc, s: Sentence) -> tuple[list[Finding], int]:
+        change = CHANGE_RE.search(s.text)
+        if not change:
+            return [], 0
+        a_raw, b_raw = change.group("a"), change.group("b")
+        a, b = to_decimal(a_raw), to_decimal(b_raw)
+        if a == 0:
+            return [], 0
+
+        # 只比较幅度，不比较升降方向：降低类表述同样可能写成“降低 5%”。
+        diff = abs(b - a)
+        rel = diff / a * 100
+        pp_decimals = max(decimals_of(a_raw), decimals_of(b_raw))
+        pp_text, rel_text = fmt(diff, pp_decimals), fmt(rel, 2)
+        left, right = (b_raw, a_raw) if b >= a else (a_raw, b_raw)
+        computation = (f"{left} − {right} = {pp_text} 个百分点；"
+                       f"相对变化 = ({left} − {right}) / {a_raw} × 100 = {rel_text}%；文中为 ")
+        tail = s.text[change.end():]
+
+        relative = RELATIVE_CHANGE_RE.search(tail)
+        if relative:
+            y_raw = relative.group("y") or relative.group("y2")
+            if within_rounding(rel, y_raw):
+                return [], 1
+            if within_rounding(diff, y_raw):
+                finding = self.finding(
+                    Status.CONFIRMED, "relative_vs_pp_mixup",
+                    f"把百分点差写成了相对变化：{y_raw}%",
+                    severity=Severity.MAJOR,
+                    message=(f"文中的数值等于百分点差，却写成了相对变化。"
+                             f"应改为“提高 {pp_text} 个百分点”或“相对提高 {rel_text}%”。"),
+                    location=self._locate(doc, s, relative.group(0)),
+                    computation=computation + f"{y_raw}%",
+                )
+            else:
+                finding = self.finding(
+                    Status.CONFIRMED, "change_mismatch",
+                    f"变化幅度计算不符：{relative.group(0)}",
+                    severity=Severity.MAJOR,
+                    message="按文中给出的起止值重算，与作者给出的相对变化不一致。",
+                    location=self._locate(doc, s, relative.group(0)),
+                    computation=computation + f"{y_raw}%",
+                )
+            return [finding], 1
+
+        points = PERCENTAGE_POINT_RE.search(tail)
+        if points:
+            y_raw = points.group("y")
+            if within_rounding(diff, y_raw):
+                return [], 1
+            if within_rounding(rel, y_raw):
+                finding = self.finding(
+                    Status.CONFIRMED, "relative_vs_pp_mixup",
+                    f"把相对变化写成了百分点：{y_raw} 个百分点",
+                    severity=Severity.MAJOR,
+                    message=(f"文中的数值等于相对变化，却写成了百分点。"
+                             f"应改为“相对提高 {rel_text}%”或“提高 {pp_text} 个百分点”。"),
+                    location=self._locate(doc, s, points.group(0)),
+                    computation=computation + f"{y_raw} 个百分点",
+                )
+            else:
+                finding = self.finding(
+                    Status.CONFIRMED, "change_mismatch",
+                    f"变化幅度计算不符：{points.group(0)}",
+                    severity=Severity.MAJOR,
+                    message="按文中给出的起止值重算，与作者给出的百分点差不一致。",
+                    location=self._locate(doc, s, points.group(0)),
+                    computation=computation + f"{y_raw} 个百分点",
+                )
+            return [finding], 1
+
+        plain = PLAIN_CHANGE_RE.search(tail)
+        if plain:
+            y_raw = plain.group("y") or plain.group("y2")
+            if within_rounding(rel, y_raw):
+                return [], 1
+            if within_rounding(diff, y_raw):
+                return [self.finding(
+                    Status.ADVISORY, "pp_written_as_percent",
+                    f"“提高 {y_raw}%”实为百分点差",
+                    severity=Severity.MINOR,
+                    message="数值等于百分点差。对百分比指标，“提高 x%”通常被理解为相对变化，建议写成“提高 x 个百分点”。",
+                    location=self._locate(doc, s, plain.group(0)),
+                    computation=computation + f"{y_raw}%",
+                )], 1
+            return [self.finding(
+                Status.SUSPECTED, "change_mismatch",
+                f"变化幅度计算不符：{plain.group(0)}",
+                severity=Severity.MINOR,
+                message="按文中给出的起止值重算，与作者给出的幅度不一致。",
+                location=self._locate(doc, s, plain.group(0)),
+                computation=computation + f"{y_raw}%",
+            )], 1
+
+        return [], 0
