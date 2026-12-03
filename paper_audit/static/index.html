@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>论文可信性审查（演示版）</title>
+<link rel="icon" href="data:,">
+<style>
+  /* 颜色：冷灰桌面 + 白色页面；结论类型的颜色与完整版一致 */
+  :root {
+    --ink: #1e2a36; --ink-2: #5a6673; --rule: #d5dce3; --bg: #f6f8fa; --desk: #e6eaee; --primary: #24476b;
+    --confirmed: #b42318; --suspected: #b54708; --to_verify: #3e4fb8; --advisory: #0e7c7b; --not_assessable: #6b7785;
+    --serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 20px; background: #fff; border-bottom: 1px solid var(--rule); }
+  header strong { font-family: var(--serif); font-size: 18px; }
+  header span { color: var(--ink-2); font-size: 13px; }
+  main { max-width: 1400px; margin: 0 auto; padding: 24px 20px 60px; }
+  h1 { font-family: var(--serif); font-size: 24px; margin: 0 0 6px; }
+  h2 { font-size: 15px; margin: 24px 0 8px; }
+  .lead { color: var(--ink-2); margin: 0 0 18px; max-width: 64ch; }
+  .upload { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 16px; background: #fff; border: 1px solid var(--rule); border-radius: 4px; }
+  button { font: inherit; cursor: pointer; }
+  .primary { padding: 7px 18px; border: 0; border-radius: 4px; background: var(--primary); color: #fff; }
+  .primary:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  #message { color: var(--ink-2); }
+  #message.error { color: var(--confirmed); }
+
+  .result-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-top: 28px; }
+  .result-head h1 { font-size: 20px; }
+  .counts { display: flex; gap: 6px; flex-wrap: wrap; }
+  .count { padding: 3px 10px; border: 1px solid var(--rule); border-radius: 4px; background: #fff; }
+  .count b { color: var(--c); font-size: 16px; margin-left: 4px; }
+
+  .grid { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 20px; margin-top: 16px; align-items: start; }
+  .panel { background: #fff; border: 1px solid var(--rule); border-radius: 4px; }
+  .checks { list-style: none; margin: 0; padding: 4px 0; }
+  .checks li { padding: 8px 14px; border-bottom: 1px solid #eef1f4; }
+  .checks li:last-child { border-bottom: 0; }
+  .checks .name { font-weight: 600; }
+  .checks .todo { color: #9aa4af; }
+  .checks .todo .name::after { content: "（尚未实现）"; font-weight: 400; }
+  .checks .failed .name { color: var(--confirmed); }
+  .checks small { display: block; color: var(--ink-2); }
+
+  .group { padding: 10px 14px 4px; font-weight: 600; color: var(--c); border-bottom: 1px solid #eef1f4; }
+  .finding { display: block; width: 100%; padding: 9px 14px 9px 11px; border: 0; border-left: 3px solid var(--c); border-bottom: 1px solid #eef1f4; background: none; color: var(--ink); text-align: left; }
+  .finding:hover { background: var(--bg); }
+  .finding[aria-selected="true"] { background: #edf2f7; }
+  .finding small { display: block; color: var(--ink-2); }
+  .empty { padding: 16px 14px; color: var(--ink-2); }
+
+  .detail { padding: 14px 16px; border-bottom: 1px solid var(--rule); }
+  .detail h3 { margin: 4px 0 6px; font-size: 16px; }
+  .tag { display: inline-block; padding: 0 8px; border-radius: 3px; background: var(--c); color: #fff; font-size: 12px; }
+  .detail pre { margin: 8px 0 0; padding: 8px 10px; background: #f1f4f7; border-radius: 4px; white-space: pre-wrap; font: inherit; font-size: 13px; }
+  .detail blockquote { margin: 8px 0 0; padding: 6px 10px; border-left: 3px solid var(--rule); background: var(--bg); font-family: var(--serif); }
+  .desk { background: var(--desk); padding: 20px; min-height: 300px; text-align: center; color: var(--ink-2); }
+  .page { position: relative; display: inline-block; max-width: 100%; box-shadow: 0 1px 3px rgba(30,42,54,.18); background: #fff; }
+  .page img { display: block; max-width: 100%; }
+  .box { position: absolute; border: 2px solid var(--c); background: color-mix(in srgb, var(--c) 14%, transparent); border-radius: 2px; }
+
+  .recent { list-style: none; padding: 0; margin: 0; }
+  .recent li { padding: 6px 0; border-bottom: 1px dashed var(--rule); }
+  .recent a { color: var(--primary); }
+  @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header><strong>论文可信性审查</strong><span>演示版</span></header>
+<main>
+  <section id="start">
+    <h1>审查一篇论文</h1>
+    <p class="lead">上传 PDF，系统检查文献编号、数值计算等问题，并在原文中标出位置。其余核查项正在开发，会显示为“尚未实现”。</p>
+    <form class="upload" id="form">
+      <input type="file" id="file" accept=".pdf,application/pdf" required>
+      <button class="primary" id="submit" type="submit">开始审查</button>
+      <span id="message" role="status"></span>
+    </form>
+    <h2>审查记录</h2>
+    <ul class="recent" id="recent"><li class="empty">还没有审查记录</li></ul>
+  </section>
+
+  <section id="result" hidden>
+    <div class="result-head">
+      <div><h1 id="filename"></h1><div id="meta" class="lead" style="margin:0"></div></div>
+      <div class="counts" id="counts"></div>
+    </div>
+    <div class="grid">
+      <div>
+        <div class="panel"><ul class="checks" id="checks"></ul></div>
+        <h2>发现项</h2>
+        <div class="panel" id="findings" role="listbox" aria-label="发现项"></div>
+      </div>
+      <div class="panel">
+        <div class="detail" id="detail"><span style="color:var(--ink-2)">点击左侧的发现项，查看说明和原文位置。</span></div>
+        <div class="desk" id="desk"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const STATUS = {
+  confirmed: "确认问题", suspected: "疑似问题", to_verify: "待核实", advisory: "提示", not_assessable: "无法评估",
+};
+const $ = (id) => document.getElementById(id);
+let current = null;   // 当前显示的审查结果
+
+// 用 textContent 填充文字，避免论文内容被当作 HTML
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "style") node.style.cssText = v; else if (k.startsWith("on")) node[k] = v; else node.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) node.append(c);
+  return node;
+}
+
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  const file = $("file").files[0];
+  if (!file) return;
+  $("submit").disabled = true;
+  $("message").className = "";
+  $("message").textContent = "正在审查，请稍候……";
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const resp = await fetch("/api/reviews", { method: "POST", body: form });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || resp.statusText);
+    $("message").textContent = "";
+    location.hash = data.review_id;
+    show(data);
+    loadRecent();
+  } catch (err) {
+    $("message").className = "error";
+    $("message").textContent = `审查失败：${err.message}`;
+  } finally {
+    $("submit").disabled = false;
+  }
+};
+
+function show(data) {
+  current = data;
+  $("result").hidden = false;
+  $("filename").textContent = data.filename;
+  $("meta").textContent = `${data.page_count} 页，${new Date(data.created_at).toLocaleString("zh-CN")} 审查`;
+
+  $("counts").replaceChildren(...Object.keys(STATUS).filter((s) => data.counts[s]).map((s) =>
+    el("span", { class: "count", style: `--c: var(--${s})` }, STATUS[s], el("b", {}, String(data.counts[s])))));
+
+  $("checks").replaceChildren(...data.checks.map((c) =>
+    el("li", { class: c.status === "not_implemented" ? "todo" : c.status },
+      el("span", { class: "name" }, c.name), el("small", {}, c.error || c.summary))));
+
+  const list = $("findings");
+  list.replaceChildren();
+  if (!data.findings.length) list.append(el("div", { class: "empty" }, "没有发现问题"));
+  for (const status of Object.keys(STATUS)) {
+    const group = data.findings.filter((f) => f.status === status);
+    if (!group.length) continue;
+    list.append(el("div", { class: "group", style: `--c: var(--${status})` }, `${STATUS[status]} ${group.length}`));
+    for (const f of group) {
+      list.append(el("button", {
+        class: "finding", type: "button", role: "option", "aria-selected": "false", "data-id": f.id,
+        style: `--c: var(--${status})`, onclick: () => select(f),
+      }, f.title, el("small", {}, f.location ? `第 ${f.location.page} 页` : "")));
+    }
+  }
+  $("detail").replaceChildren(el("span", { style: "color:var(--ink-2)" }, "点击左侧的发现项，查看说明和原文位置。"));
+  $("desk").replaceChildren();
+  $("result").scrollIntoView({ behavior: "smooth" });
+}
+
+function select(f) {
+  document.querySelectorAll(".finding").forEach((b) => b.setAttribute("aria-selected", b.dataset.id === f.id));
+  const color = `var(--${f.status})`;
+  $("detail").replaceChildren(...[
+    el("span", { class: "tag", style: `--c: ${color}` }, STATUS[f.status]),
+    el("h3", {}, f.title),
+    f.message ? el("div", {}, f.message) : null,
+    f.computation ? el("pre", {}, f.computation) : null,
+    ...f.evidence.map((ev) => el("blockquote", {}, `${ev.label}：${ev.text || ""}`,
+      ev.url ? el("a", { href: ev.url, target: "_blank", rel: "noreferrer", style: "margin-left:6px" }, "查看记录") : null)),
+  ].filter(Boolean));
+  const desk = $("desk");
+  desk.replaceChildren();
+  if (!f.location) { desk.append("这条发现项没有原文位置。"); return; }
+
+  // 页面图片按 PAGE_ZOOM 倍渲染，所以框的像素坐标 = PDF 坐标 × zoom；再换成百分比，图片缩放时框也跟着缩放
+  const img = el("img", { src: `/api/reviews/${current.review_id}/pages/${f.location.page}.png`, alt: `第 ${f.location.page} 页` });
+  const page = el("div", { class: "page" }, img);
+  img.onload = () => {
+    const z = current.page_zoom, W = img.naturalWidth, H = img.naturalHeight;
+    for (const [x0, y0, x1, y1] of f.location.bboxes) {
+      page.append(el("div", { class: "box", style:
+        `--c:${color};left:${(x0 * z / W) * 100 - 0.3}%;top:${(y0 * z / H) * 100 - 0.3}%;` +
+        `width:${((x1 - x0) * z / W) * 100 + 0.6}%;height:${((y1 - y0) * z / H) * 100 + 0.6}%` }));
+    }
+    page.querySelector(".box")?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  desk.append(page);
+}
+
+async function loadRecent() {
+  const items = await (await fetch("/api/reviews")).json();
+  if (!items.length) return;
+  $("recent").replaceChildren(...items.map((r) => el("li", {},
+    el("a", { href: `#${r.review_id}` }, r.filename), `　${new Date(r.created_at).toLocaleString("zh-CN")}　`,
+    Object.entries(r.counts).map(([s, n]) => `${STATUS[s]} ${n}`).join("，"))));
+}
+
+async function openFromHash() {
+  const id = location.hash.slice(1);
+  if (!id || current?.review_id === id) return;
+  const resp = await fetch(`/api/reviews/${id}`);
+  if (resp.ok) show(await resp.json());
+}
+
+window.onhashchange = openFromHash;
+loadRecent();
+openFromHash();
+</script>
+</body>
+</html>

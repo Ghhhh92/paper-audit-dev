@@ -1,0 +1,61 @@
+"""审查流程：解析 PDF → 依次运行所有核查项 → 汇总结果。"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Optional
+
+import httpx
+
+from . import config
+from .checks import CheckContext, Services, load_checks
+from .models import CheckRun, Finding, PaperDoc, ReviewResult
+from .parser import parse_pdf
+
+log = logging.getLogger(__name__)
+
+STATUS_ORDER = ["confirmed", "suspected", "to_verify", "advisory", "not_assessable"]
+
+
+def default_services(pdf_path: Optional[Path] = None) -> Services:
+    """按配置准备外部能力：联网时提供 HTTP 客户端；AI 图像识别接口在任务 T7 中接入。"""
+    http = None
+    if not config.OFFLINE:
+        agent = "paper-audit-demo/0.1" + (f" (mailto:{config.CROSSREF_MAILTO})" if config.CROSSREF_MAILTO else "")
+        http = httpx.Client(timeout=20, headers={"User-Agent": agent}, follow_redirects=True)
+    return Services(http=http, forensics=None, pdf_path=pdf_path)
+
+
+def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]] = None
+               ) -> tuple[list[CheckRun], list[Finding]]:
+    runs: list[CheckRun] = []
+    findings: list[Finding] = []
+    for cls in load_checks():
+        if check_ids and cls.id not in check_ids:
+            continue
+        cfg = {**cls.default_config, **config.CHECK_CONFIG.get(cls.id, {})}
+        run = CheckRun(check_id=cls.id, name=cls.name, status="done")
+        try:
+            outcome = cls().run(CheckContext(doc=doc, services=services, config=cfg))
+            run.summary = outcome.summary
+            findings.extend(outcome.findings)
+        except NotImplementedError as exc:
+            run.status, run.summary = "not_implemented", str(exc) or "尚未实现"
+        except Exception as exc:  # 单项出错不影响其他核查项
+            log.exception("核查项 %s 出错", cls.id)
+            run.status, run.error = "failed", f"{type(exc).__name__}: {exc}"
+        runs.append(run)
+    findings.sort(key=lambda f: (STATUS_ORDER.index(f.status.value), f.location.page if f.location else 999))
+    return runs, findings
+
+
+def review_pdf(pdf_path: Path, filename: Optional[str] = None, services: Optional[Services] = None,
+               check_ids: Optional[list[str]] = None) -> tuple[ReviewResult, PaperDoc]:
+    doc = parse_pdf(pdf_path, filename)
+    services = services or default_services(pdf_path)
+    runs, findings = run_checks(doc, services, check_ids)
+    result = ReviewResult(review_id=uuid.uuid4().hex[:12], filename=doc.filename, page_count=doc.page_count,
+                          checks=runs, findings=findings)
+    return result, doc

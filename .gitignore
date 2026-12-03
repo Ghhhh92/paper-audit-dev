@@ -1,0 +1,28 @@
+# 运行数据（上传的论文和审查结果）——可能包含未发表的稿件，不要提交
+data/
+# 密钥
+.env
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+
+# 参考实现（完整版，仅本地参考，不提交）
+.reference/
+
+# Trae 截图缓存
+.screenshots/
+
+# 前端构建与依赖（如果后续加前端）
+node_modules/
+dist/
+
+# 本地审查输出与日志
+audit_output/
+*.log

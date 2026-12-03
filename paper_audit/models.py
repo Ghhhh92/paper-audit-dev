@@ -1,0 +1,202 @@
+"""数据模型。整个系统只有两类核心数据：
+
+1. PaperDoc：PDF 解析后的论文结构（页面、文本行、句子、参考文献、引用、图、表、公式）。
+   解析器（parser.py）负责生成，核查项（checks/）只读不改。
+2. Finding：核查项发现的一条问题（结论类型、原因代码、标题、说明、原文位置、证据、计算过程）。
+
+坐标约定：所有 bbox 都是 PDF 坐标 (x0, y0, x1, y1)，单位是“点”，左上角为原点；页码从 1 开始。
+
+修改约定：可以新增字段（给默认值），不要删除或改名已有字段——前端和测试都依赖它们。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+BBox = tuple[float, float, float, float]
+
+
+# ---------------------------------------------------------------------------
+# 论文结构
+# ---------------------------------------------------------------------------
+
+class Location(BaseModel):
+    """原文位置：第几页、哪些矩形框。前端据此在页面上画高亮框。"""
+    page: int
+    bboxes: list[BBox] = Field(default_factory=list)
+    quote: str = ""                       # 这段位置对应的原文（可选）
+
+
+# 文本行所属的区域
+LineKind = Literal["front", "abstract", "heading", "body", "caption", "references"]
+
+
+class Line(BaseModel):
+    text: str
+    page: int
+    bbox: BBox
+    block: int                            # 所在文本块编号（全文递增），同一段落通常在同一块
+    kind: LineKind = "body"
+    section: str = ""                     # 所在章节标题，如 "2 Methods"
+
+
+class Sentence(BaseModel):
+    id: str                               # 如 "s-12"
+    text: str
+    kind: LineKind                        # "abstract" 或 "body"
+    section: str
+    location: Location
+
+
+class Reference(BaseModel):
+    """参考文献表中的一条。title/authors/year/venue 由规则粗略解析，可能为空。"""
+    label: str                            # 编号，如 "3"
+    raw: str                              # 原文整条
+    authors: list[str] = Field(default_factory=list)
+    title: str = ""
+    venue: str = ""
+    year: str = ""
+    doi: str = ""                         # 小写，不含 https://doi.org/
+    arxiv_id: str = ""
+    location: Location
+
+
+class Citation(BaseModel):
+    """正文中的一处文献引用，如 “[1, 3–5]” → labels = ["1", "3", "4", "5"]。"""
+    raw: str
+    labels: list[str]
+    sentence_id: str
+    location: Location
+
+
+class Figure(BaseModel):
+    """图。由图注生成（任务 T3 填充）。"""
+    label: str                            # "2"；补充材料为 "S1"
+    caption: str
+    subfigures: list[str] = Field(default_factory=list)   # 图注中出现的子图标签，如 ["a", "b", "c", "d"]
+    location: Location                    # 图注位置
+    image_bboxes: list[BBox] = Field(default_factory=list)  # 图片所在区域（任务 T7 使用）
+
+
+class Table(BaseModel):
+    """表。由表注生成（任务 T3），单元格内容由任务 T4 填充。"""
+    label: str
+    caption: str
+    location: Location                    # 表注位置
+    rows: list[list[str]] = Field(default_factory=list)       # 单元格文本，第 0 行通常是表头
+    cell_bboxes: list[list[Optional[BBox]]] = Field(default_factory=list)  # 与 rows 一一对应
+    page: int = 0
+
+
+class Equation(BaseModel):
+    """带编号的公式（任务 T3 填充）。"""
+    label: str                            # "1"
+    location: Location
+
+
+class Page(BaseModel):
+    number: int
+    width: float
+    height: float
+    lines: list[Line] = Field(default_factory=list)
+
+
+class PaperDoc(BaseModel):
+    filename: str
+    page_count: int
+    title: str = ""
+    pages: list[Page] = Field(default_factory=list)
+    sentences: list[Sentence] = Field(default_factory=list)
+    references: list[Reference] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
+    figures: list[Figure] = Field(default_factory=list)
+    tables: list[Table] = Field(default_factory=list)
+    equations: list[Equation] = Field(default_factory=list)
+
+    def lines(self, kind: Optional[str] = None) -> list[Line]:
+        """全文的文本行（按阅读顺序），可按区域筛选。"""
+        return [ln for p in self.pages for ln in p.lines if kind is None or ln.kind == kind]
+
+    def sentence(self, sentence_id: str) -> Optional[Sentence]:
+        return next((s for s in self.sentences if s.id == sentence_id), None)
+
+
+# ---------------------------------------------------------------------------
+# 核查结果
+# ---------------------------------------------------------------------------
+
+class Status(str, Enum):
+    """结论类型。选择原则见 TRAE_GUIDE.md 第 3 节。"""
+    CONFIRMED = "confirmed"               # 确认问题：证据完整、判断确定
+    SUSPECTED = "suspected"               # 疑似问题：依赖推断，需人工复核
+    TO_VERIFY = "to_verify"               # 待核实：外部数据库查不到可靠记录（不等于不存在）
+    ADVISORY = "advisory"                 # 提示：不一定是错误，建议核对
+    NOT_ASSESSABLE = "not_assessable"     # 无法评估：条件不满足（离线、未配置接口等）
+
+
+STATUS_LABELS = {
+    Status.CONFIRMED: "确认问题",
+    Status.SUSPECTED: "疑似问题",
+    Status.TO_VERIFY: "待核实",
+    Status.ADVISORY: "提示",
+    Status.NOT_ASSESSABLE: "无法评估",
+}
+
+
+class Severity(str, Enum):
+    MAJOR = "major"                       # 重要
+    MINOR = "minor"                       # 一般
+    INFO = "info"                         # 信息
+
+
+class Evidence(BaseModel):
+    """证据：论文中的其他位置（如表格单元格），或外部记录（如 Crossref 条目）。"""
+    label: str                            # 如 "表 1 单元格"、"Crossref 记录"
+    text: str = ""
+    location: Optional[Location] = None
+    url: str = ""
+
+
+class Finding(BaseModel):
+    id: str                               # 如 "numbering-1"，由 Check.finding() 自动生成
+    check_id: str
+    status: Status
+    severity: Severity = Severity.MINOR
+    reason_code: str                      # 稳定的英文原因代码，如 "citation_number_missing"
+    title: str                            # 一句话标题
+    message: str = ""                     # 说明：为什么是问题、怎么改
+    location: Optional[Location] = None   # 原文位置（前端高亮）
+    evidence: list[Evidence] = Field(default_factory=list)
+    computation: str = ""                 # 计算过程，如 "30 / 120 × 100 = 25.0%，文中为 26.0%"
+
+
+class CheckRun(BaseModel):
+    """一个核查项的运行情况。"""
+    check_id: str
+    name: str
+    status: Literal["done", "failed", "not_implemented"]
+    summary: str = ""
+    error: str = ""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class ReviewResult(BaseModel):
+    review_id: str
+    filename: str
+    page_count: int
+    created_at: str = Field(default_factory=now_iso)
+    checks: list[CheckRun] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
+
+    def counts(self) -> dict[str, int]:
+        out = {s.value: 0 for s in Status}
+        for f in self.findings:
+            out[f.status.value] += 1
+        return out
