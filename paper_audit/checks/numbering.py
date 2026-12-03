@@ -4,8 +4,6 @@
     reason_code               结论      严重程度   含义
     citation_number_missing   确认问题  重要       正文引用了参考文献表中不存在的编号
     reference_not_cited       提示      一般       参考文献从未在正文中被引用
-
-待实现（任务 T3，见 TRAE_GUIDE.md）：
     figure_number_missing     确认问题  重要       正文提到的图不存在
     subfigure_missing         确认问题  一般       正文提到的子图（如 2e）在图注中不存在
     table_number_missing      确认问题  重要       正文提到的表不存在
@@ -16,8 +14,29 @@
 
 from __future__ import annotations
 
-from ..models import Evidence, Finding, PaperDoc, Severity, Status
+import re
+from dataclasses import dataclass
+
+from ..models import Evidence, Finding, PaperDoc, Sentence, Severity, Status
+from ..parser import locate_text
 from .base import Check, CheckContext, CheckOutcome, register
+
+# 正文中的图、表、公式提及
+FIGURE_RE = re.compile(r"(?:Figs?\.|Figures?)\s*(\d+)([a-z])?", re.I)
+TABLE_RE = re.compile(r"(?:Tables?|Tab\.)\s*(\d+)", re.I)
+EQUATION_RE = re.compile(r"(?:Eqs?\.|Equations?)\s*\((\d+)\)", re.I)
+CN_FIGURE_RE = re.compile(r"图\s*(\d+)\s*(?:[（(]([a-z])[)）])?")
+CN_TABLE_RE = re.compile(r"表\s*(\d+)")
+CN_EQUATION_RE = re.compile(r"(?:式|公式)\s*[（(](\d+)[)）]")
+
+
+@dataclass
+class _Mention:
+    kind: str                # figure / table / equation
+    label: str
+    subfigures: list[str]
+    raw: str
+    sentence: Sentence
 
 
 @register
@@ -30,10 +49,12 @@ class NumberingCheck(Check):
     def run(self, ctx: CheckContext) -> CheckOutcome:
         doc = ctx.doc
         findings = self._check_citations(doc)
-        # 任务 T3：在这里依次加上图、表、公式的检查，例如
-        # findings += self._check_figures(doc)
+        mentions = self._collect_mentions(doc)
+        findings += self._check_figures(doc, mentions)
+        findings += self._check_tables(doc, mentions)
+        findings += self._check_equations(doc, mentions)
         problems = sum(1 for f in findings if f.status == Status.CONFIRMED)
-        summary = (f"检查了 {len(doc.citations)} 处文献引用、{len(doc.references)} 条参考文献，"
+        summary = (f"检查了 {len(doc.citations)} 处文献引用、{len(mentions)} 处图表公式提及；"
                    f"确认问题 {problems} 个，提示 {len(findings) - problems} 个。")
         return CheckOutcome(findings=findings, summary=summary)
 
@@ -71,3 +92,112 @@ class NumberingCheck(Check):
                     message="请确认是否漏写了引用，或者删除这条文献。", location=ref.location,
                 ))
         return findings
+
+    # ---- 图、表、公式 ---------------------------------------------------------
+
+    @staticmethod
+    def _collect_mentions(doc: PaperDoc) -> list[_Mention]:
+        mentions: list[_Mention] = []
+        for s in doc.sentences:
+            for m in FIGURE_RE.finditer(s.text):
+                mentions.append(_Mention("figure", m.group(1),
+                                         [m.group(2)] if m.group(2) else [], m.group(0), s))
+            for m in CN_FIGURE_RE.finditer(s.text):
+                mentions.append(_Mention("figure", m.group(1),
+                                         [m.group(2)] if m.group(2) else [], m.group(0), s))
+            for m in TABLE_RE.finditer(s.text):
+                mentions.append(_Mention("table", m.group(1), [], m.group(0), s))
+            for m in CN_TABLE_RE.finditer(s.text):
+                mentions.append(_Mention("table", m.group(1), [], m.group(0), s))
+            for m in EQUATION_RE.finditer(s.text):
+                mentions.append(_Mention("equation", m.group(1), [], m.group(0), s))
+            for m in CN_EQUATION_RE.finditer(s.text):
+                mentions.append(_Mention("equation", m.group(1), [], m.group(0), s))
+        return mentions
+
+    def _check_figures(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
+        figures = {f.label: f for f in doc.figures}
+        if not figures:
+            return []        # 一个图注都没解析出来时跳过，避免把所有提及都报成“不存在”
+        findings: list[Finding] = []
+        reported_missing: set[str] = set()
+        reported_sub: set[tuple[str, str]] = set()
+        for m in (x for x in mentions if x.kind == "figure"):
+            if m.label not in figures:
+                if m.label in reported_missing:
+                    continue
+                reported_missing.add(m.label)
+                findings.append(self.finding(
+                    Status.CONFIRMED, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
+                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('图', figures)}。",
+                    location=self._locate(doc, m)))
+                continue
+            fig = figures[m.label]
+            for letter in m.subfigures:
+                if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
+                    reported_sub.add((m.label, letter))
+                    findings.append(self.finding(
+                        Status.CONFIRMED, "subfigure_missing", f"图 {m.label} 没有子图 {letter}",
+                        severity=Severity.MINOR,
+                        message=f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。",
+                        location=self._locate(doc, m)))
+
+        mentioned = {m.label for m in mentions if m.kind == "figure" and m.label in figures}
+        for label, fig in figures.items():
+            if label not in mentioned:
+                findings.append(self.finding(
+                    Status.ADVISORY, "figure_not_mentioned", f"图 {label} 在正文中没有被提及",
+                    severity=Severity.MINOR, location=fig.location))
+        return findings
+
+    def _check_tables(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
+        tables = {t.label: t for t in doc.tables}
+        if not tables:
+            return []
+        findings: list[Finding] = []
+        reported_missing: set[str] = set()
+        for m in (x for x in mentions if x.kind == "table"):
+            if m.label not in tables:
+                if m.label in reported_missing:
+                    continue
+                reported_missing.add(m.label)
+                findings.append(self.finding(
+                    Status.CONFIRMED, "table_number_missing", f"正文提到的表 {m.label} 不存在",
+                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('表', tables)}。",
+                    location=self._locate(doc, m)))
+
+        mentioned = {m.label for m in mentions if m.kind == "table" and m.label in tables}
+        for label, table in tables.items():
+            if label not in mentioned:
+                findings.append(self.finding(
+                    Status.ADVISORY, "table_not_mentioned", f"表 {label} 在正文中没有被提及",
+                    severity=Severity.MINOR, location=table.location))
+        return findings
+
+    def _check_equations(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
+        equations = {e.label: e for e in doc.equations}
+        if not equations:
+            return []
+        findings: list[Finding] = []
+        reported: set[str] = set()
+        for m in (x for x in mentions if x.kind == "equation"):
+            if m.label not in equations and m.label not in reported:
+                reported.add(m.label)
+                findings.append(self.finding(
+                    Status.CONFIRMED, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
+                    severity=Severity.MINOR,
+                    message=f"识别到的公式编号：{'、'.join(_ordered_labels(equations))}。",
+                    location=self._locate(doc, m)))
+        return findings
+
+    @staticmethod
+    def _locate(doc: PaperDoc, mention: _Mention):
+        return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
+
+
+def _ordered_labels(labels) -> list[str]:
+    return sorted(labels, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
+
+
+def _label_text(prefix: str, labels) -> str:
+    return "、".join(f"{prefix} {label}" for label in _ordered_labels(labels))

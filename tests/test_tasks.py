@@ -62,7 +62,6 @@ def test_t2_sum_mismatch(sample_doc):
 # 样例：提到了不存在的图 3、子图 2e、公式 (2)；表 2 从未被提及
 # ---------------------------------------------------------------------------
 
-@TODO_T3
 def test_t3_parser_objects(sample_doc):
     assert [f.label for f in sample_doc.figures] == ["1", "2"]
     assert sample_doc.figures[0].subfigures == ["a", "b"]
@@ -72,7 +71,6 @@ def test_t3_parser_objects(sample_doc):
     assert all(f.location.bboxes for f in sample_doc.figures)
 
 
-@TODO_T3
 def test_t3_numbering_objects(sample_doc):
     findings = run(sample_doc, "numbering")
     fig = by_reason(findings, "figure_number_missing")

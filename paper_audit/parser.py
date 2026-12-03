@@ -5,9 +5,10 @@
 2. _mark_regions      标出每行属于哪个区域：题名作者区、摘要、章节标题、正文、图表注、参考文献
 3. _build_sentences   把摘要和正文切成句子，记录每句在原文中的位置；同时找出文献引用 [n]
 4. _parse_references  把参考文献表切成一条条，并粗略解析作者、题名、出处、年份、DOI
+5. _build_objects     由图注、表注生成图/表对象，由非正文块生成带编号公式
 
 尚未实现、留给后续任务的部分（见 TRAE_GUIDE.md）：
-- 图、表、公式对象（doc.figures / doc.tables / doc.equations）：任务 T3、T4
+- 表格单元格内容：任务 T4
 - 扫描版 PDF 的 OCR、DOCX 转 PDF：任务 T9
 
 调试方法：python -m paper_audit.parser 论文.pdf    打印每行的区域和句子切分结果
@@ -23,7 +24,19 @@ from typing import Optional
 
 import pymupdf
 
-from .models import BBox, Citation, Line, Location, Page, PaperDoc, Reference, Sentence
+from .models import (
+    BBox,
+    Citation,
+    Equation,
+    Figure,
+    Line,
+    Location,
+    Page,
+    PaperDoc,
+    Reference,
+    Sentence,
+    Table,
+)
 
 # ---------------------------------------------------------------------------
 # 正则表达式（集中放在这里，便于修改）
@@ -42,6 +55,13 @@ REFERENCES_RE = re.compile(r"^(?:\d+\.?\s+)?(references|bibliography|参考文�
 # 图注、表注的开头：“Fig. 1.”“Figure 2:”“Table 3.”“图 1”“表 2”
 # 英文要求编号后有 “.” 或 “:”，以区分正文中的 “Table 1 compares …”
 CAPTION_RE = re.compile(r"^(?:(?:Fig\.?|Figure|Table)\s*(S?\d+)\s*[.:]|(?:图|表)\s*(S?\d+)[\s.:：])")
+# 从图注/表注开头判断类型和编号
+CAPTION_KIND_RE = re.compile(
+    r"^(?:(?P<figure>Fig\.?|Figure|图)|(?P<table>Table|表))\s*(?P<label>S?\d+)\s*[.:：\s]",
+    re.I,
+)
+SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]", re.I)
+EQUATION_LABEL_RE = re.compile(r"\((\d{1,3})\)\s*$")
 
 # 正文中的顺序编码引用：[1]、[1, 3]、[2–5]
 CITATION_RE = re.compile(r"\[(\d{1,3}(?:\s*[,，–—-]\s*\d{1,3})*)\]")
@@ -69,8 +89,10 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
     title = _mark_regions(lines, sizes)
     sentences, citations = _build_sentences(lines)
     references = _parse_references(lines)
+    figures, tables, equations = _build_objects(lines)
     return PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
-                    sentences=sentences, references=references, citations=citations)
+                    sentences=sentences, references=references, citations=citations,
+                    figures=figures, tables=tables, equations=equations)
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +234,76 @@ def _guess_title(lines: list[Line], sizes: list[float]) -> str:
         return ""
     biggest = max(s for _, s in front)
     return " ".join(ln.text for ln, s in front if s >= biggest - 0.5)
+
+
+# ---------------------------------------------------------------------------
+# 2b. 图、表、公式对象
+# ---------------------------------------------------------------------------
+
+def _subfigure_labels(caption: str) -> list[str]:
+    """从图注里读取子图标签，只保留从 a 开始的连续字母。"""
+    letters = sorted({m.group(1).lower() for m in SUBFIGURE_RE.finditer(caption)})
+    result: list[str] = []
+    for i, letter in enumerate(letters):
+        if ord(letter) - ord("a") != i:
+            break
+        result.append(letter)
+    return result
+
+
+def _build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Equation]]:
+    """由图注/表注生成图、表对象，由非正文块生成带编号公式。"""
+    figures: list[Figure] = []
+    tables: list[Table] = []
+    equations: list[Equation] = []
+
+    caption_blocks: dict[int, list[Line]] = {}
+    for ln in lines:
+        if ln.kind == "caption":
+            caption_blocks.setdefault(ln.block, []).append(ln)
+
+    seen_figures: set[str] = set()
+    seen_tables: set[str] = set()
+    for group in caption_blocks.values():
+        first = group[0]
+        m = CAPTION_KIND_RE.match(first.text)
+        if not m:
+            continue
+        label = m.group("label")
+        caption = " ".join(ln.text for ln in group)
+        location = Location(page=first.page, bboxes=[ln.bbox for ln in group], quote=caption[:300])
+        if m.group("figure"):
+            if label in seen_figures:
+                continue
+            seen_figures.add(label)
+            figures.append(Figure(label=label, caption=caption,
+                                  subfigures=_subfigure_labels(caption), location=location))
+        else:
+            if label in seen_tables:
+                continue
+            seen_tables.add(label)
+            tables.append(Table(label=label, caption=caption, location=location, page=first.page))
+
+    body_blocks: dict[int, list[Line]] = {}
+    for ln in lines:
+        if ln.kind == "body":
+            body_blocks.setdefault(ln.block, []).append(ln)
+
+    seen_equations: set[str] = set()
+    for block in body_blocks.values():
+        if _looks_like_prose(" ".join(ln.text for ln in block)):
+            continue
+        for ln in block:
+            m = EQUATION_LABEL_RE.search(ln.text)
+            if not m or m.group(1) in seen_equations:
+                continue
+            seen_equations.add(m.group(1))
+            equations.append(Equation(
+                label=m.group(1),
+                location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text),
+            ))
+
+    return figures, tables, equations
 
 
 # ---------------------------------------------------------------------------
