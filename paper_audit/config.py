@@ -3,9 +3,9 @@
 环境变量：
     PA_DATA_DIR         上传文件和审查结果的存放目录，默认 ./data
     PA_OFFLINE          设为 1 时不访问外部文献数据库
-    PA_CROSSREF_MAILTO  联系邮箱，填写后 Crossref 限流更宽松（任务 T5）
-    PA_FORENSICS_URL    AI 图像识别接口地址（任务 T7）
-    PA_FORENSICS_TOKEN  AI 图像识别接口令牌（任务 T7）
+    PA_CROSSREF_MAILTO  联系邮箱，填写后 Crossref 限流更宽松
+    PA_FORENSICS_URL    AI 图像识别接口地址
+    PA_FORENSICS_TOKEN  AI 图像识别接口令牌
 """
 
 from __future__ import annotations

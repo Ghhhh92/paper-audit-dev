@@ -74,16 +74,16 @@ class Citation(BaseModel):
 
 
 class Figure(BaseModel):
-    """图。由图注生成（任务 T3 填充）。"""
+    """图。由图注生成。"""
     label: str                            # "2"；补充材料为 "S1"
     caption: str
     subfigures: list[str] = Field(default_factory=list)   # 图注中出现的子图标签，如 ["a", "b", "c", "d"]
     location: Location                    # 图注位置
-    image_bboxes: list[BBox] = Field(default_factory=list)  # 图片所在区域（任务 T7 使用）
+    image_bboxes: list[BBox] = Field(default_factory=list)  # 图片所在区域（AI 图像检测使用）
 
 
 class Table(BaseModel):
-    """表。由表注生成（任务 T3），单元格内容由任务 T4 填充。"""
+    """表。由表注生成，单元格内容由解析器填充。"""
     label: str
     caption: str
     location: Location                    # 表注位置
@@ -93,7 +93,7 @@ class Table(BaseModel):
 
 
 class Equation(BaseModel):
-    """带编号的公式（任务 T3 填充）。"""
+    """带编号的公式。"""
     label: str                            # "1"
     location: Location
 

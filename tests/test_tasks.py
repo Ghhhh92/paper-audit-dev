@@ -192,7 +192,6 @@ def test_t7_low_score_and_not_configured(sample_doc):
 # 样例：摘要和结论写 85.3%，表 1 Ours / CellBench 为 84.27；“在所有数据集上最优”，但 BloodCell 上 ViT 92.0 > 91.2
 # ---------------------------------------------------------------------------
 
-@TODO_T8
 def test_t8_text_table_mismatch(sample_doc):
     findings = run(sample_doc, "result_consistency")
     mismatch = by_reason(findings, "text_table_mismatch")
@@ -201,7 +200,6 @@ def test_t8_text_table_mismatch(sample_doc):
     assert not [f for f in mismatch if "91.2" in f.title]      # 正文 “91.2% on BloodCell” 与表格一致
 
 
-@TODO_T8
 def test_t8_superlative(sample_doc):
     found = by_reason(run(sample_doc, "result_consistency"), "superlative_contradicted")
     assert len(found) == 1 and found[0].status == Status.SUSPECTED

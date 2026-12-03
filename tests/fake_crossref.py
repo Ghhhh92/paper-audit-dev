@@ -1,4 +1,4 @@
-"""模拟的 Crossref 接口，供任务 T5、T6 的测试使用（测试不访问真实网络）。
+"""模拟的 Crossref 接口，供参考文献相关测试使用（测试不访问真实网络）。
 
 用法：
     http = httpx.Client(transport=httpx.MockTransport(FakeCrossref()))
