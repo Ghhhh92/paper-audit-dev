@@ -11,6 +11,7 @@ import httpx
 
 from . import config
 from .checks import CheckContext, Services, load_checks
+from .forensics import HttpForensicsClient
 from .models import CheckRun, Finding, PaperDoc, ReviewResult
 from .parser import parse_pdf
 
@@ -20,12 +21,13 @@ STATUS_ORDER = ["confirmed", "suspected", "to_verify", "advisory", "not_assessab
 
 
 def default_services(pdf_path: Optional[Path] = None) -> Services:
-    """按配置准备外部能力：联网时提供 HTTP 客户端；AI 图像识别接口在任务 T7 中接入。"""
+    """按配置准备外部能力：联网时提供 HTTP 客户端；配置了接口地址时接入图像识别客户端。"""
     http = None
     if not config.OFFLINE:
         agent = "paper-audit-demo/0.1" + (f" (mailto:{config.CROSSREF_MAILTO})" if config.CROSSREF_MAILTO else "")
         http = httpx.Client(timeout=20, headers={"User-Agent": agent}, follow_redirects=True)
-    return Services(http=http, forensics=None, pdf_path=pdf_path)
+    forensics = HttpForensicsClient(config.FORENSICS_URL, config.FORENSICS_TOKEN) if config.FORENSICS_URL else None
+    return Services(http=http, forensics=forensics, pdf_path=pdf_path)
 
 
 def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]] = None

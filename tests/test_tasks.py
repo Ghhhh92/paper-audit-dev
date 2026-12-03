@@ -169,7 +169,6 @@ class FakeForensics:
         return self.score
 
 
-@TODO_T7
 def test_t7_suspected(sample_doc):
     client = FakeForensics(0.95)
     findings = run(sample_doc, "ai_image", Services(forensics=client, pdf_path=SAMPLE_PDF))
@@ -181,7 +180,6 @@ def test_t7_suspected(sample_doc):
     assert suspected[0].location and suspected[0].location.page == 2
 
 
-@TODO_T7
 def test_t7_low_score_and_not_configured(sample_doc):
     low = run(sample_doc, "ai_image", Services(forensics=FakeForensics(0.1), pdf_path=SAMPLE_PDF))
     assert not by_reason(low, "ai_generated_suspected")
