@@ -8,7 +8,6 @@
 5. _build_objects     由图注、表注生成图/表对象，由非正文块生成带编号公式
 
 尚未实现、留给后续任务的部分（见 TRAE_GUIDE.md）：
-- 表格单元格内容：任务 T4
 - 扫描版 PDF 的 OCR、DOCX 转 PDF：任务 T9
 
 调试方法：python -m paper_audit.parser 论文.pdf    打印每行的区域和句子切分结果
@@ -85,11 +84,12 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
     path = Path(path)
     with pymupdf.open(path) as pdf:
         pages, sizes = _read_pages(pdf)
-    lines = [ln for p in pages for ln in p.lines]
-    title = _mark_regions(lines, sizes)
-    sentences, citations = _build_sentences(lines)
-    references = _parse_references(lines)
-    figures, tables, equations = _build_objects(lines)
+        lines = [ln for p in pages for ln in p.lines]
+        title = _mark_regions(lines, sizes)
+        sentences, citations = _build_sentences(lines)
+        references = _parse_references(lines)
+        figures, tables, equations = _build_objects(lines)
+        _fill_tables(pdf, tables)
     return PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
                     sentences=sentences, references=references, citations=citations,
                     figures=figures, tables=tables, equations=equations)
@@ -304,6 +304,115 @@ def _build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[E
             ))
 
     return figures, tables, equations
+
+
+def _fill_tables(pdf: pymupdf.Document, tables: list[Table]) -> None:
+    """把表格线框检测结果填入 Table.rows / cell_bboxes；找不到线框时退回文字行切分。"""
+    for page_no in sorted({t.page for t in tables if t.page}):
+        page = pdf[page_no - 1]
+        try:
+            raw_tables = page.find_tables().tables
+        except Exception:
+            raw_tables = []
+
+        used: set[int] = set()
+        for table in [t for t in tables if t.page == page_no]:
+            caption_box = _union_bboxes(table.location.bboxes)
+            if caption_box is None:
+                continue
+            best: Optional[tuple[float, int]] = None
+            for i, raw in enumerate(raw_tables):
+                if i in used or _horizontal_overlap(raw.bbox, caption_box) <= 0:
+                    continue
+                gap = raw.bbox[1] - caption_box[3]   # 表格通常在表注下方
+                if gap < -5:
+                    continue
+                if best is None or gap < best[0]:
+                    best = (gap, i)
+            if best is not None:
+                used.add(best[1])
+                _fill_table_rows(table, raw_tables[best[1]])
+            else:
+                _fill_table_from_text(page, table, caption_box)
+
+
+def _fill_table_rows(table: Table, raw) -> None:
+    """把 PyMuPDF 的表格结果转成 rows；三线表常把多行数据合并进一个单元格，需要按换行拆开。"""
+    rows = raw.extract()
+    if not rows:
+        return
+    row_boxes = []
+    for row in raw.rows:
+        row_boxes.append(_union_bboxes([cell for cell in getattr(row, "cells", []) if cell]))
+
+    out_rows: list[list[str]] = []
+    out_boxes: list[list[Optional[BBox]]] = []
+    for i, row in enumerate(rows):
+        cells = [str(cell) if cell is not None else "" for cell in row]
+        if not any(cell.strip() for cell in cells):
+            continue
+        cell_boxes = list(getattr(raw.rows[i], "cells", [])) if i < len(raw.rows) else []
+        counts = {len(cell.split("\n")) for cell in cells if cell.strip()}
+        if len(counts) == 1 and next(iter(counts)) > 1:
+            n = next(iter(counts))
+            split = [cell.split("\n") for cell in cells]
+            for j in range(n):
+                out_rows.append([parts[j].strip() if j < len(parts) else "" for parts in split])
+                boxes: list[Optional[BBox]] = []
+                for box in cell_boxes:
+                    if box:
+                        x0, y0, x1, y1 = box
+                        h = (y1 - y0) / n
+                        boxes.append((x0, y0 + h * j, x1, y0 + h * (j + 1)))
+                    else:
+                        boxes.append(None)
+                if not any(boxes) and row_boxes[i]:
+                    x0, y0, x1, y1 = row_boxes[i]
+                    h = (y1 - y0) / n
+                    boxes = [(x0, y0 + h * j, x1, y0 + h * (j + 1)) for _ in cells]
+                out_boxes.append(boxes)
+        else:
+            out_rows.append([" ".join(cell.split()) for cell in cells])
+            boxes = [box for box in cell_boxes] or ([row_boxes[i]] * len(cells) if row_boxes[i] else [])
+            out_boxes.append(boxes or [None] * len(cells))
+
+    if out_rows:
+        table.rows, table.cell_bboxes = out_rows, out_boxes
+
+
+def _fill_table_from_text(page: pymupdf.Page, table: Table, caption_box: BBox) -> None:
+    """没有表格线框时，取表注下方同栏的非正文文本行，按空白切分。"""
+    rows: list[list[str]] = []
+    boxes: list[list[Optional[BBox]]] = []
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        bbox = tuple(round(v, 2) for v in block["bbox"])
+        if bbox[1] < caption_box[3] - 2 or _horizontal_overlap(bbox, caption_box) <= 0:
+            continue
+        if bbox[1] - caption_box[3] > 300:
+            continue
+        text = " ".join("".join(span["text"] for span in line["spans"]) for line in block["lines"]).strip()
+        if not text or _looks_like_prose(text):
+            continue
+        cells = text.split()
+        if len(cells) < 2:
+            continue
+        rows.append(cells)
+        boxes.append([bbox] * len(cells))
+    if rows:
+        table.rows, table.cell_bboxes = rows, boxes
+
+
+def _union_bboxes(bboxes: list[BBox]) -> Optional[BBox]:
+    if not bboxes:
+        return None
+    return (min(b[0] for b in bboxes), min(b[1] for b in bboxes),
+            max(b[2] for b in bboxes), max(b[3] for b in bboxes))
+
+
+def _horizontal_overlap(a: BBox, b: BBox) -> float:
+    return min(a[2], b[2]) - max(a[0], b[0])
 
 
 # ---------------------------------------------------------------------------

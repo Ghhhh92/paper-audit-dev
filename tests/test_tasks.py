@@ -92,7 +92,6 @@ def test_t3_numbering_objects(sample_doc):
 # 样例：表 2 Abnormal 列 50 + 30 = 80，合计行写 85
 # ---------------------------------------------------------------------------
 
-@TODO_T4
 def test_t4_table_rows(sample_doc):
     t1, t2 = sample_doc.tables
     assert t1.rows == [["Method", "CellBench", "BloodCell"], ["ResNet", "80.4", "88.9"], ["ViT", "82.1", "92.0"],
@@ -102,7 +101,6 @@ def test_t4_table_rows(sample_doc):
     assert t1.page == 1
 
 
-@TODO_T4
 def test_t4_table_total(sample_doc):
     found = by_reason(run(sample_doc, "numeric_accuracy"), "table_total_mismatch")
     assert len(found) == 1                       # Normal 列 70 + 40 = 110 是对的

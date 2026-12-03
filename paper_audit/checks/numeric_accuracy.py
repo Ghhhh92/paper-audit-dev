@@ -6,13 +6,11 @@
     relative_vs_pp_mixup    确认问题           重要      把百分点差写成相对变化，或把相对变化写成百分点
     change_mismatch         确认问题/疑似问题  重要/一般  变化幅度与重新计算的结果不符
     pp_written_as_percent   提示               一般      数值等于百分点差，却写成“提高 x%”
+    table_total_mismatch    确认问题           重要      表格合计行与各数据行之和不符
 
     “n/N (x%)” 分母写明了，算错即确认问题。
     “n (x%)” 的分母要从句中找（“of the 120 …”“共 120 例”）：同一句中另有一个 “n (x%)” 用这个分母算是对的，
     说明分母找对了，判为确认问题；否则判为疑似问题。
-
-待实现（见 TRAE_GUIDE.md）：
-    任务 T4  table_total_mismatch  表格合计行不符
 
 新增一种写法：写一个 _detect_xxx(self, doc, sentence) 方法，返回 (发现项列表, 核算了几处)，
 再把方法名加到 SENTENCE_DETECTORS。
@@ -76,6 +74,9 @@ SUM_TOTAL_PATTERNS = [
 # “of which …”“including …”“其中 …”
 SUM_PARTS_START_RE = re.compile(r"(?:of\s+which|including|among\s+(?:them|which)|其中|包括)", re.I)
 
+# 表格合计行：“Total”“合计”“总计”等
+TABLE_TOTAL_ROW_RE = re.compile(r"^\s*(?:total|sum|overall|all|合计|总计|总数|总和|共计|小计)\s*$", re.I)
+
 
 @register
 class NumericAccuracyCheck(Check):
@@ -96,7 +97,7 @@ class NumericAccuracyCheck(Check):
                 found, n = getattr(self, name)(doc, sentence)
                 findings += found
                 checked += n
-        # 任务 T4：表格合计的检查不是逐句的，在这里调用，例如 findings += self._check_table_totals(doc)
+        findings += self._check_table_totals(doc)
         summary = f"核算了 {checked} 处数值，发现 {len(findings)} 处不符。"
         return CheckOutcome(findings=findings, summary=summary)
 
@@ -303,3 +304,52 @@ class NumericAccuracyCheck(Check):
             location=s.location,
             computation=f"{expr} = {fmt(total_parts, 0)}，文中总数为 {total_match.group('N')}",
         )], 1
+
+    # ---- 表格合计 -----------------------------------------------------------
+
+    def _check_table_totals(self, doc: PaperDoc) -> list[Finding]:
+        findings: list[Finding] = []
+        for table in doc.tables:
+            if not table.rows:
+                continue
+            header = table.rows[0]
+            total_rows = [r for r in range(1, len(table.rows))
+                          if table.rows[r] and TABLE_TOTAL_ROW_RE.match(table.rows[r][0])]
+            for total_row in total_rows:
+                total_cells = table.rows[total_row]
+                for col in range(1, min(len(header), len(total_cells))):
+                    total_text = total_cells[col].strip()
+                    if not re.fullmatch(r"\d[\d,]*", total_text):
+                        continue
+                    data_texts: list[str] = []
+                    for r in range(1, total_row):
+                        if col >= len(table.rows[r]):
+                            data_texts = []
+                            break
+                        text = table.rows[r][col].strip()
+                        if not re.fullmatch(r"\d[\d,]*", text):
+                            data_texts = []
+                            break
+                        data_texts.append(text)
+                    if len(data_texts) < 2:
+                        continue
+                    computed = sum((to_decimal(text) for text in data_texts), Decimal(0))
+                    total = to_decimal(total_text)
+                    if computed == total:
+                        continue
+                    bbox = None
+                    if total_row < len(table.cell_bboxes) and col < len(table.cell_bboxes[total_row]):
+                        bbox = table.cell_bboxes[total_row][col]
+                    location = Location(page=table.page or 1,
+                                        bboxes=[bbox] if bbox else table.location.bboxes,
+                                        quote=total_text)
+                    name = f"表 {table.label}" if table.label else "表格"
+                    column = header[col].strip() or f"第 {col + 1} 列"
+                    findings.append(self.finding(
+                        Status.CONFIRMED, "table_total_mismatch", f"{name} “{column}”列合计不符",
+                        severity=Severity.MAJOR,
+                        message="各数据行相加与合计行不一致，请核对原表。",
+                        location=location,
+                        computation=f"{' + '.join(data_texts)} = {fmt(computed, 0)}，表中合计为 {total_text}",
+                    ))
+        return findings
