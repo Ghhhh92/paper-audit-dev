@@ -114,7 +114,6 @@ def test_t4_table_total(sample_doc):
 # T5 参考文献真实性（reference_existence，模拟 Crossref）
 # ---------------------------------------------------------------------------
 
-@TODO_T5
 def test_t5_reference_existence(sample_doc):
     http, fake = fake_http()
     findings = run(sample_doc, "reference_existence", Services(http=http))
@@ -126,7 +125,6 @@ def test_t5_reference_existence(sample_doc):
     assert fake.requests                               # 确实通过 services.http 发出了请求
 
 
-@TODO_T5
 def test_t5_offline(sample_doc):
     findings = run(sample_doc, "reference_existence", Services(http=None))
     assert [f.status for f in findings] == [Status.NOT_ASSESSABLE]
