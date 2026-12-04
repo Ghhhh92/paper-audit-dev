@@ -22,6 +22,7 @@ REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Za-z\u00c0-\u
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
 ARXIV_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5})", re.I)
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+OLD_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}\b")
 # GB/T 7714 文献类型标识：J 期刊、C 会议论文集、M 专著、D 学位论文、R 报告、S 标准、P 专利、N 报纸、
 # A 析出文献、G 汇编、Z 其他、EB 电子公告、DB 数据库、CP 计算机程序，可带 /OL（联机）
 GBT_TYPE_RE = re.compile(r"\[(?P<type>J|C|M|D|R|S|P|N|A|G|Z|EB|DB|CP)(?:/OL)?\]")
@@ -134,7 +135,9 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     arxiv_m = ARXIV_RE.search(body)
     without_doi = re.sub(r"\s*(?:DOI|doi)\s*[:：]?\s*$", "", DOI_RE.sub("", body).strip())
     # arXiv 编号（“arXiv:2006.14799” 里的 2006）、网址中的数字、页码范围（“pages 1877–1901”）不是出版年
-    years = YEAR_RE.findall(re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b", " ",
+    # 著者-出版年制的年份紧跟著者，古籍、旧版书可以早于 1900；顺序编码制取最后一个年份，只认 19xx、20xx（避免把页码当年份）
+    year_re = OLD_YEAR_RE if first_year else YEAR_RE
+    years = year_re.findall(re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b", " ",
                                    without_doi))
     fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
     return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
