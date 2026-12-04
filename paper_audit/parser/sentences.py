@@ -43,7 +43,7 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
     # 不在句子里的行：按文本块拼起来再找（引用可能在块内折行）
     blocks: dict[int, list[Line]] = {}
     for ln in lines:
-        if ln.kind in ("abstract", "body", "caption", "table", "heading") and id(ln) not in in_groups:
+        if ln.kind in ("abstract", "body", "caption", "table", "heading", "footnote") and id(ln) not in in_groups:
             blocks.setdefault(ln.block, []).append(ln)
     for block_lines in blocks.values():
         stream = TextStream.from_lines(block_lines)

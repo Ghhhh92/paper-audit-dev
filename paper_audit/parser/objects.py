@@ -94,7 +94,7 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
                 claimed.add(best)
         found[page_no] = raw
         for k, ln in enumerate(page_lines):
-            if ln.kind in ("body", "abstract", "front", "caption") and any(_inside(ln.bbox, t.bbox) for t in raw):
+            if ln.kind in ("body", "abstract", "front", "footnote", "caption") and any(_inside(ln.bbox, t.bbox) for t in raw):
                 if not (ln.kind == "caption" and match_caption(ln.text)):
                     ln.kind = "table"
         _mark_table_notes(page_lines, raw)
@@ -107,14 +107,14 @@ TABLE_NOTE_RE = re.compile(r"^(?:注|附注|说明|Note|Notes)\s*[:：.]", re.I)
 def _mark_table_notes(page_lines: list[Line], raw: list) -> None:
     """表格正下方 “注：…”“Note: …” 开头的表注（及同一段的续行）属于表格，不进入正文句子。"""
     for k, ln in enumerate(page_lines):
-        if ln.kind not in ("body", "abstract", "front") or not TABLE_NOTE_RE.match(ln.text.strip()):
+        if ln.kind not in ("body", "abstract", "front", "footnote") or not TABLE_NOTE_RE.match(ln.text.strip()):
             continue
         height = max(ln.bbox[3] - ln.bbox[1], 1)
         if not any(horizontal_overlap(t.bbox, ln.bbox) > 0 and -2 <= ln.bbox[1] - t.bbox[3] <= 2.5 * height for t in raw):
             continue
         ln.kind = "table"
         for nxt in page_lines[k + 1:]:
-            if nxt.block != ln.block or nxt.kind not in ("body", "abstract", "front"):
+            if nxt.block != ln.block or nxt.kind not in ("body", "abstract", "front", "footnote"):
                 break
             nxt.kind = "table"
 
@@ -123,7 +123,7 @@ def _caption_block_lines(page_lines: list[Line], caption: Line, words: Optional[
     """表注本身占的行：表注行及紧随其后的表注续行（中英双语表注 “表1…/概率/Tab. 1…/…” 有好几行）。
 
     表格紧贴表注排时，表格行可能和表注分在同一段、也被标成 caption；
-    有 2 段以上明显隔开的文字（单元格）的行是表格行，表注到此为止。
+    有 2 段以上明显隔开的文字（单元格）的行、或上一行已经以句号结束时，表注到此为止。
     """
     i = page_lines.index(caption)
     block = [caption]
@@ -132,6 +132,8 @@ def _caption_block_lines(page_lines: list[Line], caption: Line, words: Optional[
             break
         if words is not None and not match_caption(ln.text) and _cell_count(ln, words) >= 2:
             break
+        if not match_caption(ln.text) and re.search(r"[.。]\s*$", block[-1].text) and not ln.text[:1].islower():
+            break                          # 表注已经以句号结束，下一行（表格第一行）不再是表注
         block.append(ln)
     return block
 
@@ -159,7 +161,7 @@ def _borderless_table(page: pymupdf.Page, page_lines: list[Line], caption: Line,
                 if gap > 2.5 * max(ln.bbox[3] - ln.bbox[1], 1):
                     break
             cells = _cell_count(ln, words)
-            if ln.kind not in ("body", "caption", "front", "abstract") or match_caption(ln.text) \
+            if ln.kind not in ("body", "caption", "front", "footnote", "abstract") or match_caption(ln.text) \
                     or (looks_like_prose(ln.text) and cells < 3) or cells < 2 \
                     or any(_inside(ln.bbox, box) for box in taken):
                 break
@@ -228,6 +230,8 @@ def _ruled_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, word
                 break
             if rule[1] < first[1] - 10 or rule[2] > first[2] + 10:     # 比最近那条线更宽：另一张表或别的结构
                 break
+            if gap > 120 and rule[2] - rule[1] < 0.9 * (first[2] - first[1]):
+                break                      # 跨过表体的那条线应是满宽的底线；页底脚注的短分隔线不是
             crossed_body = crossed_body or gap > 120
             chosen.append(rule)
         ys = [r[0] for r in chosen]

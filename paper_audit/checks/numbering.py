@@ -126,7 +126,7 @@ class NumberingCheck(Check):
         姓氏或年份解析不出来的条目不判断；全文一处都对不上时（多半是解析问题）整体不判断。
         """
         text = _fold(" ".join([s.text for s in doc.sentences] +
-                              [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table")]))
+                              [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table", "footnote")]))
         candidates = []
         for ref in doc.references:
             surname = _fold(author_surname(ref.authors[0])) if ref.authors else ""
@@ -161,6 +161,7 @@ class NumberingCheck(Check):
         mentions: list[_Mention] = []
         for m in raw:
             m.label = canonical_label(m.label)
+            m.label = _drop_footnote_mark(m, known[m.kind])
             mentions += _expand_range(m, known[m.kind])
         return mentions
 
@@ -173,7 +174,7 @@ class NumberingCheck(Check):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
         covered = {(s.location.page, round(b[1])) for s in doc.sentences for b in s.location.bboxes}
         for ln in doc.lines():
-            if ln.kind not in ("body", "abstract") or (ln.page, round(ln.bbox[1])) in covered:
+            if ln.kind not in ("body", "abstract", "footnote") or (ln.page, round(ln.bbox[1])) in covered:
                 continue
             pseudo = Sentence(id="", text=ln.text, kind=ln.kind, section=ln.section,
                               location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text[:80]))
@@ -284,6 +285,9 @@ def _scan_mentions(text: str) -> list[_ParsedMention]:
         if chinese and marker and _is_compound(text, prefix.start(), marker):
             pos = prefix.end()
             continue
+        if _in_citation(text, prefix.start()):
+            pos = prefix.end()            # “[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”：被引文献里的图表
+            continue
 
         if kind == "equation":
             m = re.match(rf"\s*[（(]\s*({LABEL})\s*[)）]", text[prefix.end():])
@@ -354,8 +358,16 @@ def _is_quantifier(text: str, end: int) -> bool:
     return bool(m)
 
 
+def _in_citation(text: str, pos: int) -> bool:
+    """提及位于引用括号内、跟在文献编号或著者年份之后：“[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”。"""
+    before = text[max(0, pos - 80):pos]
+    if re.search(r"\[\s*\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\s*[,;]\s*(?:see\s+)?$", before, re.I):
+        return True
+    return bool(re.search(r"\([^()]*\b(?:19|20)\d{2}[a-z]?\s*[,;]\s*(?:see\s+)?$", before))
+
+
 def _parse_label(text: str, pos: int, kind: str) -> tuple[str, list[str], int] | None:
-    m = re.match(rf"\s*({LABEL})", text[pos:])
+    m = re.match(rf"\s*({LABEL})(?![A-Za-z]{{2}})", text[pos:])      # “Table 1, S2ORC provides” 中的 S2ORC 不是编号
     if not m and kind == "table":                                   # IEEE 等期刊的表号：Table I、Tables I–III
         roman = re.match(r"\s*([IVX]{1,6})(?:\s*[–—-]\s*([IVX]{1,6}))?(?![A-Za-z])", text[pos:])
         if roman:
@@ -378,6 +390,23 @@ def _parse_label(text: str, pos: int, kind: str) -> tuple[str, list[str], int] |
                 subs = [sub.group(1).lower()]
                 end = sub.end()
     return label, subs, end
+
+
+def _drop_footnote_mark(m: _Mention, known: set[str]) -> str:
+    """“…are reported in Figure 8.⁵ We fit…”：句末的脚注上标抽取后变成 “Figure 8.5”。
+
+    全文图表都是整数编号、整数部分的编号存在、且后面紧接大写开头的新句子时，按整数编号处理。
+    """
+    label = m.label
+    if "-" not in label or label in known or any("-" in k for k in known):
+        return label
+    head, tail = label.split("-", 1)
+    if head not in known or not tail.isdigit():
+        return label
+    text = m.sentence.text
+    i = text.find(m.raw)
+    after = text[i + len(m.raw):] if i >= 0 else ""
+    return head if re.match(r"\s+[A-Z]", after) else label
 
 
 def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:

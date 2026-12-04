@@ -32,7 +32,8 @@ class Location(BaseModel):
 
 
 # 文本行所属的区域
-LineKind = Literal["front", "abstract", "heading", "body", "caption", "references", "table", "figure", "back"]
+# footnote：正文页底部的脚注（不切成正文句子，但其中的文献引用、图表提及计入）
+LineKind = Literal["front", "abstract", "heading", "body", "caption", "references", "table", "figure", "back", "footnote"]
 
 
 class Line(BaseModel):

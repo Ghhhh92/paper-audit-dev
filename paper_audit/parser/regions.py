@@ -82,7 +82,8 @@ META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识�
 LABEL = r"S?\d+(?:[.\-]\d+)*"
 # 英文图注：“Fig. 3.”“Table 2:”，或中英双语期刊的 “Fig. 8 Amplitude image …”“Tab. 7 Detection …”（编号后直接接大写词）
 EN_CAPTION_RE = re.compile(rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
-                           r"\s*(?:[.:]|$|\s+(?=[A-Z“\"])|(?=[A-Z][a-z]))")      # 也接受 “Table 1Site …”（编号与题目之间没有空格）
+                           r"\s*(?:[.:](?!\d)|$|\s+(?=[A-Z“\"])|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”（编号与题目之间没有空格）；
+                                                                                    # “Table 5.3, surpassing…” 是正文
 # 中文图注：编号后接空格、冒号、汉字，或引号书名号括号（“图 8 “xxx.mat”数据集幅度图”，规范化后空格被去掉）
 CN_CAPTION_RE = re.compile(rf"^(?P<kind>[图表])\s*(?P<label>{LABEL})"
                            rf"(?:\s*[.:：、]\s*|\s+|(?=[{CJK_CHARS}“‘「《（(\[\"])|$)(?P<rest>.*)$")
@@ -197,7 +198,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             ln.kind, ln.section = "front", section
             continue
         if region in ("body", "abstract") and _is_footnote(ln, body_size, page_heights):
-            ln.kind, ln.section = "front", section
+            ln.kind, ln.section = "footnote", section    # 脚注：不成正文句子，但其中的引用、图表提及要算
             continue
         if REFERENCES_RE.match(flat):
             region, section = "references", text

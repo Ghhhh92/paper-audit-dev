@@ -169,10 +169,14 @@ def _drop_running_lines(all_rows: list[list[_Row]], heights: list[float]) -> Non
         return
     candidates: list[list[tuple[str, _Row]]] = []
     seen: dict[tuple[str, str], set[int]] = {}
+    inner: set[int] = set()                  # 双行页眉的第二行：只在文字重复时去掉
     for i, rows in enumerate(all_rows):
         found = []
         for edge in ("top", "bottom"):
-            for row in _edge_rows(rows, heights[i], edge):
+            outer = _edge_rows(rows, heights[i], edge)
+            second = _next_edge_rows(rows, outer, heights[i], edge)
+            inner.update(id(r) for r in second)
+            for row in outer + second:
                 key = re.sub(r"\d+|\b[ivxlcIVXLC]+\b", "#", re.sub(r"\s+", "", row.text()))
                 found.append((edge, row))
                 seen.setdefault((edge, key), set()).add(i)
@@ -185,14 +189,15 @@ def _drop_running_lines(all_rows: list[list[_Row]], heights: list[float]) -> Non
             key = re.sub(r"\d+|\b[ivxlcIVXLC]+\b", "#", re.sub(r"\s+", "", row.text()))
             if len(seen[(edge, key)]) >= 2:
                 repeated.add(id(row))
-                bands[edge].append(((row.bbox[1] + row.bbox[3]) / 2, row.main.size))
+                if id(row) not in inner:
+                    bands[edge].append(((row.bbox[1] + row.bbox[3]) / 2, row.main.size))
 
     for i, found in enumerate(candidates):
         drop = set()
         for edge, row in found:
             center = (row.bbox[1] + row.bbox[3]) / 2
             in_band = any(abs(center - c) <= 4 and abs(row.main.size - size) <= 0.6 for c, size in bands[edge])
-            if id(row) in repeated or (in_band and _set_off(row, all_rows[i], edge)):
+            if id(row) in repeated or (id(row) not in inner and in_band and _set_off(row, all_rows[i], edge)):
                 drop.add(id(row))
         if drop:
             all_rows[i] = [r for r in all_rows[i] if id(r) not in drop]
@@ -212,6 +217,27 @@ def _edge_rows(rows: list[_Row], height: float, edge: str) -> list[_Row]:
             return []
     center = (first.bbox[1] + first.bbox[3]) / 2
     return [r for r in rows if abs((r.bbox[1] + r.bbox[3]) / 2 - center) <= 3]
+
+
+def _next_edge_rows(rows: list[_Row], outer: list[_Row], height: float, edge: str) -> list[_Row]:
+    """双行页眉（页脚）的另一行：紧贴最外一行（间距不到半个行高）、仍在页边区域的行。
+
+    例：ACM 模板奇数页页眉 “Paper Plain: …with Natural Language” / “Processing          31”。
+    """
+    if not outer:
+        return []
+    h = max(max(r.bbox[3] - r.bbox[1] for r in outer), 1)
+    ids = {id(r) for r in outer}
+    if edge == "top":
+        edge_y = max(r.bbox[3] for r in outer)
+        near = [r for r in rows if id(r) not in ids and 0 <= r.bbox[1] - edge_y <= 0.5 * h and r.bbox[3] <= height * 0.15]
+    else:
+        edge_y = min(r.bbox[1] for r in outer)
+        near = [r for r in rows if id(r) not in ids and 0 <= edge_y - r.bbox[3] <= 0.5 * h and r.bbox[1] >= height * 0.85]
+    if not near:
+        return []
+    center = (near[0].bbox[1] + near[0].bbox[3]) / 2
+    return [r for r in near if abs((r.bbox[1] + r.bbox[3]) / 2 - center) <= 3]
 
 
 def _set_off(row: _Row, rows: list[_Row], edge: str) -> bool:

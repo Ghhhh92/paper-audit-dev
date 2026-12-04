@@ -109,7 +109,12 @@ class ResultConsistencyCheck(Check):
         columns = _column_names(tables)
         methods = _method_names(tables, proposed)
         for index, s in enumerate(doc.sentences):
-            scope = _referenced_tables(doc.sentences, index, tables) or tables   # 句子（或上一句）点名了表格时只查那几张
+            if _looks_like_table_text(s.text):
+                continue                  # 没识别出来的表格内容被拼成了“句子”，不是正文表述
+            named = _referenced_tables(doc.sentences, index, tables)
+            if not named and _refers_to_figure(doc.sentences, index):
+                continue                  # 说的是图里的数（“In Figure 2, we plot … (0.15 vs 0.35 …)”），不与表格比
+            scope = named or tables       # 句子（或上一句）点名了表格时只查那几张
             for m, method, column in _claims(s.text, columns, methods, proposed):
                 matches = _matching_cells(scope, method, column, proposed)
                 if len(matches) != 1:
@@ -253,6 +258,16 @@ class ResultConsistencyCheck(Check):
         return None
 
 
+def _looks_like_table_text(text: str) -> bool:
+    """一“句”里有 8 个以上数值、却几乎没有逗号分号：多半是没识别出来的表格行拼成的。
+
+    例：“Papers w/ PDF 28.9M (35.6%) Papers w/ bibliographies 27.6M (34.1%) Papers w/ GROBID …”
+    """
+    numbers = len(re.findall(r"(?<![\w.])\.?\d+(?:\.\d+)?[%kKMB]?", text))
+    commas = len(re.findall(r"[,，;；、]", text))
+    return numbers >= 8 and commas < numbers / 3
+
+
 TABLE_MENTION_RE = re.compile(r"(?:表|Table|Tab\.)\s*([A-Z]?\d+(?:[.\-–]\d+)?|[IVX]+\b)")
 
 
@@ -271,6 +286,20 @@ def _referenced_tables(sentences, index: int, tables) -> list:
         if found:
             return found
     return []
+
+
+FIGURE_MENTION_RE = re.compile(r"(?:\bFig(?:ure)?s?\.?|图)\s*\d")
+
+
+def _refers_to_figure(sentences, index: int) -> bool:
+    """句子或同一段的上一句提到了图（没有提到表时，句中数值多半是从图中读出的）。"""
+    for k in (index, index - 1):
+        if k < 0 or (k < index and (sentences[k].location.page != sentences[index].location.page
+                                    or sentences[k].section != sentences[index].section)):
+            break
+        if FIGURE_MENTION_RE.search(sentences[k].text):
+            return True
+    return False
 
 
 def _ours_row(table, proposed=()) -> int | None:
@@ -335,8 +364,14 @@ def _row_label(text: str) -> str:
 
 
 def _column_names(tables) -> list[str]:
-    return sorted({name.strip() for t in tables if t.rows for name in t.rows[0][1:] if name.strip()},
+    """表头中的列名。纯数字的“列名”（表格第一行其实是数据）不算。"""
+    return sorted({name.strip() for t in tables if t.rows for name in t.rows[0][1:]
+                   if name.strip() and not re.fullmatch(r"[\d.,%±<>≤≥\s\-–]+", name.strip())},
                   key=len, reverse=True)
+
+
+# 汇总行（“Average”“Total”“平均”“合计”）不是对比方法；它们又是常用词，正文里的 “average uncertainty” 不是在说这一行
+AGGREGATE_ROW_RE = re.compile(r"^(?:average|avg\.?|mean|total|overall|all|sum|平均(?:值)?|均值|合计|总计|总体|全部)$", re.I)
 
 
 def _method_names(tables, proposed=()) -> list[str]:
@@ -346,7 +381,7 @@ def _method_names(tables, proposed=()) -> list[str]:
         ours = _ours_row(t, proposed)
         for row in range(1, len(t.rows)):
             label = _row_label(t.rows[row][0]) if t.rows[row] else ""
-            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label):
+            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label) and not AGGREGATE_ROW_RE.match(label):
                 names.add(label)
     return sorted(names, key=len, reverse=True)
 
@@ -390,7 +425,7 @@ def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
     out = []
     values = sorted(percents + decimals, key=lambda x: x.start())
     for m in values:
-        if _is_delta(text, m):
+        if _is_delta(text, m) or _is_statistic(text, m):
             continue
         method = _method_for(m, method_spans, clauses)
         if method is None:
@@ -399,6 +434,13 @@ def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
         if column is not None:
             out.append((m, method, column))
     return out
+
+
+def _is_statistic(text: str, m) -> bool:
+    """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“95%置信区间”“p < 0.05”。"""
+    after, before = text[m.end():m.end() + 14], text[max(0, m.start() - 6):m.start()]
+    return bool(re.match(r"\s*(?:confidence|CI\b|credible|置信|可信)", after, re.I)
+                or re.search(r"\b[pP]\s*[<>=≤≥]\s*$", before))
 
 
 def _clauses(text: str) -> list[tuple[int, int]]:
