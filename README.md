@@ -34,7 +34,12 @@ python -m paper_audit.cli tests/fixtures/sample_paper.pdf --offline
 
 # 查看解析结果（调试用）
 python -m paper_audit.parser tests/fixtures/sample_paper.pdf
+
+# 批量评测（默认离线）
+python -m paper_audit.evaluate 论文文件夹 --out 报告目录 --workers 4
 ```
+
+批量评测会输出 `summary.csv`、`findings.csv` 和 `anomalies.md`；默认不访问网络，加 `--online` 才会查 Crossref 和图像接口。
 
 上传 Word 文件需要安装 LibreOffice（Ubuntu：`apt install libreoffice-writer fonts-noto-cjk`；中文字体不装会乱码或排版错位）。没有 LibreOffice 时，网页会提示“请上传 PDF”。
 

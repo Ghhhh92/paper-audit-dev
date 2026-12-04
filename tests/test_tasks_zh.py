@@ -274,7 +274,6 @@ def test_t13_real_conversion(tmp_path):
 # T14 批量评测脚本
 # ---------------------------------------------------------------------------
 
-@TODO_T14
 def test_t14_evaluate_fixtures():
     from paper_audit.evaluate import evaluate_paths
     rows = evaluate_paths(sorted(ZH.glob("*.pdf")))
@@ -286,7 +285,6 @@ def test_t14_evaluate_fixtures():
     assert rows[1]["confirmed"] >= 4 and isinstance(rows[1]["seconds"], float)
 
 
-@TODO_T14
 def test_t14_anomalies_and_errors(tmp_path):
     import pymupdf
 
@@ -303,7 +301,6 @@ def test_t14_anomalies_and_errors(tmp_path):
     assert rows["sample_paper.pdf"]["error"] == ""                    # 一篇失败不影响其他
 
 
-@TODO_T14
 def test_t14_offline_and_parallel(monkeypatch):
     from paper_audit.evaluate import evaluate_paths
 
@@ -318,7 +315,6 @@ def test_t14_offline_and_parallel(monkeypatch):
     assert strip(one) == strip(two)
 
 
-@TODO_T14
 def test_t14_write_report(tmp_path):
     from paper_audit.evaluate import evaluate_paths, write_report
     write_report(evaluate_paths([ZH_SAMPLE_PDF]), tmp_path)
