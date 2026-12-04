@@ -4,8 +4,8 @@
 
 ## 必须遵守
 
-1. 不要修改测试来让它通过。完成任务卡时只删除 `tests/test_tasks.py`、`tests/test_tasks_zh.py` 或 `tests/test_tasks_p3.py` 中对应的 `@TODO_Tn` 标记行。认为测试有误时，停下来说明理由。
-2. 误报测试必须一直通过：`tests/test_checks.py::test_no_false_positives_on_clean_paper` 和 `tests/test_zh.py::test_full_thesis_no_false_positives`；`tests/test_zh.py`、`tests/test_real_papers.py` 整个文件都必须通过。失败说明新规则有误报，要收紧规则。
+1. 不要修改测试来让它通过。完成任务卡时只删除 `tests/test_tasks.py`、`tests/test_tasks_zh.py`、`tests/test_tasks_p3.py` 或 `tests/test_tasks_p4.py` 中对应的 `@TODO_Tn` 标记行。认为测试有误时，停下来说明理由。
+2. 误报测试必须一直通过：`tests/test_checks.py::test_no_false_positives_on_clean_paper` 和 `tests/test_zh.py::test_full_thesis_no_false_positives`；`tests/test_zh.py`、`tests/test_real_papers.py`、`tests/test_real_radar_paper.py`、`tests/test_round4_rules.py` 整个文件都必须通过。失败说明新规则有误报，要收紧规则。
 3. 数值计算一律用 `Decimal`（`paper_audit/checks/_numbers.py` 中的工具），比较用 `within_rounding`。
 4. 每条“确认问题”和“疑似问题”都必须有 `location`，且 `bboxes` 不为空。
 5. `paper_audit/models.py` 中的数据模型只能加字段（带默认值），不能删除或改名已有字段。

@@ -11,7 +11,7 @@
 ## 必须遵守
 
 - 不要修改测试来让它通过。完成任务卡时只删除 `tests/test_tasks.py`、`tests/test_tasks_zh.py` 或 `tests/test_tasks_p3.py` 中对应的 `@TODO_Tn` 标记行。
-- `tests/test_zh.py`（中文支持，含完整学位论文的误报测试）和 `tests/test_real_papers.py`（真实论文问题的回归测试）必须一直通过。
+- `tests/test_zh.py`（中文支持，含完整学位论文的误报测试）、`tests/test_real_papers.py`、`tests/test_real_radar_paper.py`、`tests/test_round4_rules.py`（真实论文问题的回归测试）必须一直通过。
 - `pytest` 全部通过才算完成（只允许其他任务的测试显示 skipped）。
 - 每条“确认问题”和“疑似问题”都必须有 `location`，且 `bboxes` 不为空。
 - 数值计算一律用 `Decimal` 和 `within_rounding`，不要用 float。
