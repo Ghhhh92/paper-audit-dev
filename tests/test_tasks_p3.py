@@ -49,7 +49,6 @@ def _fake_http(calls: list[str]) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-@TODO_T15
 def test_t15_download_statuses(tmp_path):
     from paper_audit.corpus import download_corpus
     manifest = _manifest(tmp_path, [
@@ -71,7 +70,6 @@ def test_t15_download_statuses(tmp_path):
     assert len(entry["sha256"]) == 64 and entry["bytes"] == len(PDF_BYTES) and entry["lang"] == "en"
 
 
-@TODO_T15
 def test_t15_skip_existing(tmp_path):
     from paper_audit.corpus import download_corpus
     manifest = _manifest(tmp_path, [{"id": "p1", "url": "https://example.org/ok.pdf", "lang": "en",
@@ -83,7 +81,6 @@ def test_t15_skip_existing(tmp_path):
     assert len(calls) == 1 and rows[0]["status"] == "skipped"
 
 
-@TODO_T15
 def test_t15_example_sources_file():
     path = Path(__file__).resolve().parent.parent / "corpus" / "sources.example.csv"
     rows = list(csv.DictReader(path.open(encoding="utf-8-sig")))
@@ -115,7 +112,6 @@ def _findings_csv(tmp_path: Path) -> Path:
     return path
 
 
-@TODO_T16
 def test_t16_label_templates(tmp_path):
     from paper_audit.benchmark import make_label_templates
     out = tmp_path / "labels"
@@ -127,7 +123,6 @@ def test_t16_label_templates(tmp_path):
     assert not (out / "b.labels.json").exists()          # 只有“无法评估”的论文不生成模板
 
 
-@TODO_T16
 def test_t16_score(tmp_path):
     from paper_audit.benchmark import make_label_templates, score, write_benchmark
     out = tmp_path / "labels"
@@ -149,7 +144,6 @@ def test_t16_score(tmp_path):
     assert "figure_number_missing" in text and "33.3%" in text
 
 
-@TODO_T16
 def test_t16_unlabeled_counted_separately(tmp_path):
     from paper_audit.benchmark import make_label_templates, score
     out = tmp_path / "labels"
@@ -162,7 +156,6 @@ def test_t16_unlabeled_counted_separately(tmp_path):
 # T17 解析结果缓存
 # ---------------------------------------------------------------------------
 
-@TODO_T17
 def test_t17_cache_hit_and_invalidation(tmp_path, monkeypatch):
     from paper_audit import cache
     from paper_audit.parser import parse_pdf as real_parse
@@ -183,7 +176,6 @@ def test_t17_cache_hit_and_invalidation(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
-@TODO_T17
 def test_t17_evaluate_uses_cache(tmp_path, monkeypatch):
     from paper_audit import cache, evaluate
     calls = []

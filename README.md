@@ -3,7 +3,7 @@
 上传 PDF 或 Word（.docx/.doc）论文，系统解析全文，逐项核查，并在原文页面上标出每个问题的位置。
 
 当前状态：框架、PDF 解析、网页、命令行和六项核查均已完成；任务卡 T1–T8 已全部实现并通过测试。
-第三阶段：在真实中英文论文上批量测试并修复了一批误报（见 `tests/test_real_papers.py`），评测工具任务见 `TRAE_GUIDE.md` 第 4.3 节。
+第三阶段：在真实中英文论文上批量测试并修复了一批误报（见 `tests/test_real_papers.py`）；评测工具 T15–T17 已完成。
 第二阶段：支持中文期刊论文和学位论文（Word 或 LaTeX 导出的 PDF，GB/T 7714 参考文献、按章编号、目录和页眉页脚）；中文规则补充等任务见 `TRAE_GUIDE.md` 第 4.2 节。
 
 技术方案见 [docs/technical-proposal-v1.docx](docs/technical-proposal-v1.docx)（[Markdown 版](docs/technical-proposal-v1.md)）。
@@ -24,7 +24,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：第三阶段开始时应显示 145 passed, 8 skipped（skipped 是任务 T15–T17 的验收测试）
+# 测试：应显示 153 passed
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
@@ -37,10 +37,32 @@ python -m paper_audit.cli tests/fixtures/sample_paper.pdf --offline
 python -m paper_audit.parser tests/fixtures/sample_paper.pdf
 
 # 批量评测（默认离线）
-python -m paper_audit.evaluate 论文文件夹 --out 报告目录 --workers 4
+python -m paper_audit.evaluate 论文文件夹 --out 报告目录 --workers 4 --cache corpus/cache
 ```
 
-批量评测会输出 `summary.csv`、`findings.csv` 和 `anomalies.md`；默认不访问网络，加 `--online` 才会查 Crossref 和图像接口。
+批量评测会输出 `summary.csv`、`findings.csv` 和 `anomalies.md`；默认不访问网络，加 `--online` 才会查 Crossref 和图像接口。`--cache` 缓存解析结果，反复评测同一批论文时省时间；解析器版本变化后缓存自动失效。
+
+## 公开论文语料
+
+```bash
+cp corpus/sources.example.csv corpus/sources.csv
+# 按需修改 sources.csv，补到 50–100 篇公开论文
+python -m paper_audit.corpus corpus/sources.csv --out corpus/pdfs
+```
+
+只下载公开、可免费获取的论文；未公开稿件不要放进来。`corpus/pdfs/`、`corpus/reports*/`、`corpus/cache/` 已在 `.gitignore` 中排除。
+
+## 人工标注与准确率
+
+```bash
+# 1. 从批量评测结果生成标注模板
+python -m paper_audit.benchmark template 报告/findings.csv --out corpus/labels
+
+# 2. 人工打开 corpus/labels/*.labels.json，把 verdict 填成 true / false；
+#    系统漏掉的问题写进 missed
+# 3. 汇总准确率和召回率
+python -m paper_audit.benchmark score corpus/labels --out corpus/benchmark.md
+```
 
 上传 Word 文件需要安装 LibreOffice（Ubuntu：`apt install libreoffice-writer fonts-noto-cjk`；中文字体不装会乱码或排版错位）。没有 LibreOffice 时，网页会提示“请上传 PDF”。
 
@@ -67,7 +89,11 @@ paper_audit/
   api.py         Web 接口；static/index.html 是网页
   cli.py         命令行
   config.py      配置
-tests/           测试；test_tasks.py、test_tasks_zh.py 是任务卡的验收测试，test_zh.py 是中文支持的测试
+  corpus.py      公开论文语料下载
+  benchmark.py   人工标注与准确率统计
+  cache.py       解析结果缓存
+corpus/          论文清单示例；下载的 PDF、报告、缓存不提交
+tests/           测试；test_tasks*.py 是任务卡验收测试，test_zh.py、test_real_papers.py 是中文与真实论文回归测试
 TRAE_GUIDE.md    开发说明书（任务卡）
 .trae/rules/     Trae 的项目规则
 ```
