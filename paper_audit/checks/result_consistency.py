@@ -8,7 +8,7 @@
   “分别为 x% 和 y%” / “respectively” 按顺序配对；
 - 提升量、差值（“提高了 5.5%”“by 3.9%”“from 82.1%”）不是表格里的结果，跳过。
 只有方法和列都唯一对应到一个单元格时才比较。
-同时检查“在所有数据集上最优”这类表述是否与表格中的其他方法矛盾。
+同时检查“在所有数据集上最优”“在某个数据集上最高”这类表述是否与表格中的其他方法矛盾。
 """
 
 from __future__ import annotations
@@ -31,11 +31,17 @@ OURS_RE = re.compile(
     r"我们(?:提出)?的(?:方法|模型|网络|算法)",
     re.I,
 )
-SUPERLATIVE_RE = re.compile(
-    r"outperform\w*\s+all|best\s+(?:on|across)\s+(?:all|every)|state-of-the-art\s+on\s+all|"
-    r"在所有.*(?:最优|最好)|均优于",
+# 全面最优：“在所有/各/两个数据集上 + 均/都/全面 + 最优/最好/最佳/优于”
+FULL_SUPERLATIVE_RE = re.compile(
+    r"(?:在所有|在各|在两个|在全部|在每一个|在每个)[^，。；]*?(?:均|都|全面|全部)[^，。；]*?"
+    r"(?:最优|最好|最佳|优于|领先|超过)"
+    r"|(?:均|都|全面)(?:优于|超过|领先)"
+    r"|(?:outperform\w*|superior\s+to|better\s+than)\s+(?:all|every|each)"
+    r"|(?:best\s+performance\s+on|state-of-the-art\s+on|best\s+on)\s+(?:all|every|each)",
     re.I,
 )
+# 不带“所有”的最优说法：只点名某个数据集时，需要检查该列
+BEST_SUPERLATIVE_RE = re.compile(r"最优|最好|最佳|最高|最低|\bbest\b|\bhighest\b|\blowest\b", re.I)
 OURS_ROW_RE = re.compile(
     r"^(?:ours|our\s+method|our\s+model|proposed(?:\s+method|\s+model)?|本文方法|本文模型|本文|本方法|"
     r"所提方法|我们的方法)$|[(（]\s*(?:ours|本文|本文方法)\s*[)）]",
@@ -111,18 +117,41 @@ class ResultConsistencyCheck(Check):
 
     def _superlatives(self, doc, tables) -> list:
         findings = []
+        methods = _method_names(tables)
+        columns = _column_names(tables)
         for s in doc.sentences:
-            if not (SUPERLATIVE_RE.search(s.text) and OURS_RE.search(s.text)):
+            if not OURS_RE.search(s.text):
                 continue
-            involved = [t for t in tables if t.label and _columns_in_text(t, s.text)]
-            if not involved:
-                involved = [t for t in tables if _ours_row(t) is not None]
+            full = FULL_SUPERLATIVE_RE.search(s.text)
+            best = full or BEST_SUPERLATIVE_RE.search(s.text)
+            if not best:
+                continue
+            if _subject_is_other(s.text, best.start(), methods):
+                continue
+
+            mentioned = [name for _, _, name in _mentions(s.text, columns)]
+            if full:
+                # “在所有/各数据集上”即使前面点了某个数据集，也要检查该表的每一列
+                selected = [t for t in tables if not mentioned or
+                            any(name.strip() in mentioned for name in t.rows[0][1:])]
+                check_all_columns = True
+                wanted = mentioned
+            elif mentioned:
+                selected = tables
+                check_all_columns = False
+                wanted = mentioned
+            else:
+                continue        # 只说了“最优”但没点名数据集：无法确定该查哪一列
+
             violation = None
-            for table in involved:
+            for table in selected:
                 ours_row = _ours_row(table)
                 if ours_row is None or not table.rows:
                     continue
-                for col in range(1, len(table.rows[0])):
+                header = table.rows[0]
+                for col in range(1, len(header)):
+                    if not check_all_columns and header[col].strip() not in wanted:
+                        continue
                     ours_value = _cell_number(table, ours_row, col)
                     if ours_value is None:
                         continue
@@ -131,7 +160,7 @@ class ResultConsistencyCheck(Check):
                             continue
                         value = _cell_number(table, row, col)
                         if value is not None and value > ours_value:
-                            violation = (table, row, col, ours_value, value)
+                            violation = (table, row, col, ours_value, value, bool(full))
                             break
                     if violation:
                         break
@@ -139,7 +168,8 @@ class ResultConsistencyCheck(Check):
                     break
             if not violation:
                 continue
-            table, row, col, ours_value, value = violation
+
+            table, row, col, ours_value, value, is_full = violation
             column = table.rows[0][col].strip() or f"第 {col + 1} 列"
             other = table.rows[row][0].strip() or f"第 {row + 1} 行"
             ours = table.rows[_ours_row(table)][0].strip()
@@ -152,9 +182,10 @@ class ResultConsistencyCheck(Check):
                 quote=table.rows[row][col],
             )
             name = f"表 {table.label}" if table.label else "表格"
+            prefix = "在所有数据集上最优" if is_full else f"在 {column} 上最优"
             findings.append(self.finding(
                 Status.SUSPECTED, "superlative_contradicted",
-                f"“在所有数据集上最优”与{name}不符：{column} 上 {other}（{value}）高于本文方法（{ours_value}）",
+                f"“{prefix}”与{name}不符：{column} 上 {other}（{value}）高于本文方法（{ours_value}）",
                 severity=Severity.MAJOR,
                 message="表述可能指其他表格或其他设置，请人工确认。",
                 location=locate_text(doc, s.text[:80], page=s.location.page) or s.location,
@@ -202,6 +233,14 @@ def _mentions(text: str, names: list[str]) -> list[tuple[int, int, str]]:
             if all(m.end() <= a or m.start() >= b for a, b, _ in found):
                 found.append((m.start(), m.end(), name))
     return sorted(found)
+
+
+def _subject_is_other(text: str, position: int, methods: list[str]) -> bool:
+    """“ViT在BloodCell上最优”说的是对比方法，不能拿来核对本文方法。"""
+    spans = _mentions(text, methods) + [(m.start(), m.end(), "ours") for m in OURS_RE.finditer(text)]
+    spans.sort()
+    before = [span for span in spans if span[1] <= position]
+    return bool(before) and before[-1][2] != "ours"
 
 
 def _claims(text: str, columns: list[str], methods: list[str]):

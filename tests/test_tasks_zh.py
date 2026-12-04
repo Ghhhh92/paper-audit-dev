@@ -129,7 +129,6 @@ def _superlative(sentence):
     return by_reason(run(text_doc(sentence, tables=[TABLE]), "result_consistency"), "superlative_contradicted")
 
 
-@TODO_T11
 @pytest.mark.parametrize("sentence", [
     "本文方法在两个数据集上均取得了最优结果。",
     "本文方法在各数据集上全面优于对比方法。",
@@ -142,7 +141,6 @@ def test_t11_superlative_phrases(sentence):
     assert [f.computation for f in _superlative(sentence)] == ["表 1 中 BloodCell：ViT = 92.0，本文方法 = 91.2"]
 
 
-@TODO_T11
 @pytest.mark.parametrize("sentence", [
     "本文方法在CellBench上取得了最优结果。",              # 只说了 CellBench，本文方法在这一列确实最高
     "Our method achieves the highest accuracy on CellBench.",
