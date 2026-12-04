@@ -49,7 +49,6 @@ def _fake_http(calls: list[str]) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-@TODO_T15
 def test_t15_download_statuses(tmp_path):
     from paper_audit.corpus import download_corpus
     manifest = _manifest(tmp_path, [
@@ -71,7 +70,6 @@ def test_t15_download_statuses(tmp_path):
     assert len(entry["sha256"]) == 64 and entry["bytes"] == len(PDF_BYTES) and entry["lang"] == "en"
 
 
-@TODO_T15
 def test_t15_skip_existing(tmp_path):
     from paper_audit.corpus import download_corpus
     manifest = _manifest(tmp_path, [{"id": "p1", "url": "https://example.org/ok.pdf", "lang": "en",
@@ -83,7 +81,6 @@ def test_t15_skip_existing(tmp_path):
     assert len(calls) == 1 and rows[0]["status"] == "skipped"
 
 
-@TODO_T15
 def test_t15_example_sources_file():
     path = Path(__file__).resolve().parent.parent / "corpus" / "sources.example.csv"
     rows = list(csv.DictReader(path.open(encoding="utf-8-sig")))

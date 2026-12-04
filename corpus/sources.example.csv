@@ -1,0 +1,11 @@
+id,url,lang,venue,note
+en-attention,https://arxiv.org/pdf/1706.03762,en,NeurIPS,"Attention Is All You Need"
+en-resnet,https://arxiv.org/pdf/1512.03385,en,CVPR,"Deep Residual Learning for Image Recognition"
+en-bert,https://arxiv.org/pdf/1810.04805,en,NAACL,"BERT: Pre-training of Deep Bidirectional Transformers"
+en-vit,https://arxiv.org/pdf/2010.11929,en,ICLR,"An Image is Worth 16x16 Words"
+en-ddpm,https://arxiv.org/pdf/2006.11239,en,NeurIPS,"Denoising Diffusion Probabilistic Models"
+en-unet,https://arxiv.org/pdf/1505.04597,en,MICCAI,"U-Net: Convolutional Networks for Biomedical Image Segmentation"
+zh-radar-jr22228,https://radars.ac.cn/cn/article/pdf/preview/10.12000/JR22228.pdf,zh,雷达学报,"开放获取中文期刊论文"
+zh-radar-jr21011,https://radars.ac.cn/cn/article/pdf/preview/10.12000/JR21011.pdf,zh,雷达学报,"开放获取中文期刊论文"
+zh-radar-jr20115,https://radars.ac.cn/cn/article/pdf/preview/10.12000/JR20115.pdf,zh,雷达学报,"开放获取中文期刊论文"
+zh-radar-jr23105,https://radars.ac.cn/cn/article/pdf/preview/10.12000/JR23105.pdf,zh,雷达学报,"开放获取中文期刊论文"
