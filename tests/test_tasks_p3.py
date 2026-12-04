@@ -156,7 +156,6 @@ def test_t16_unlabeled_counted_separately(tmp_path):
 # T17 解析结果缓存
 # ---------------------------------------------------------------------------
 
-@TODO_T17
 def test_t17_cache_hit_and_invalidation(tmp_path, monkeypatch):
     from paper_audit import cache
     from paper_audit.parser import parse_pdf as real_parse
@@ -177,7 +176,6 @@ def test_t17_cache_hit_and_invalidation(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
-@TODO_T17
 def test_t17_evaluate_uses_cache(tmp_path, monkeypatch):
     from paper_audit import cache, evaluate
     calls = []

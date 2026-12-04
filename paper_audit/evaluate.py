@@ -16,6 +16,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .cache import parse_cached
 from .checks import Services
 from .parser import parse_pdf
 from .review import default_services, run_checks
@@ -27,24 +28,27 @@ SUMMARY_FIELDS = [
 ]
 
 
-def evaluate_paths(paths: list[Path], online: bool = False, workers: int = 1) -> list[dict[str, Any]]:
+def evaluate_paths(paths: list[Path], online: bool = False, workers: int = 1,
+                   cache_dir: Path | None = None) -> list[dict[str, Any]]:
     """每个文件一行，按文件名排序；一个文件失败不影响其他文件。"""
     ordered = sorted((Path(p) for p in paths), key=lambda p: p.name)
     workers = max(1, min(int(workers or 1), 8))
+    cache_text = str(cache_dir) if cache_dir else None
     if workers == 1:
-        rows = [_evaluate_one(str(path), online) for path in ordered]
+        rows = [_evaluate_one(str(path), online, cache_text) for path in ordered]
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            rows = list(pool.map(_evaluate_one, [str(p) for p in ordered], [online] * len(ordered)))
+            rows = list(pool.map(_evaluate_one, [str(p) for p in ordered],
+                                 [online] * len(ordered), [cache_text] * len(ordered)))
     return rows
 
 
-def _evaluate_one(path_text: str, online: bool) -> dict[str, Any]:
+def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = None) -> dict[str, Any]:
     path = Path(path_text)
     started = time.perf_counter()
     row = _empty_row(path.name)
     try:
-        doc = parse_pdf(path)
+        doc = parse_cached(path, Path(cache_dir_text)) if cache_dir_text else parse_pdf(path)
         services = default_services(path) if online else Services(pdf_path=path)
         try:
             runs, findings = run_checks(doc, services)
@@ -167,6 +171,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="报告输出目录")
     parser.add_argument("--online", action="store_true", help="访问 Crossref 和图像接口（默认离线）")
     parser.add_argument("--workers", type=int, default=1, help="并行进程数，默认 1")
+    parser.add_argument("--cache", type=Path, help="解析结果缓存目录（默认不缓存）")
     args = parser.parse_args()
 
     if args.folder.is_dir():
@@ -181,12 +186,12 @@ def main() -> None:
         rows: list[dict[str, Any]] = []
         for i, path in enumerate(paths, 1):
             print(f"[{i}/{len(paths)}] {path.name} ...", end="", flush=True)
-            row = _evaluate_one(str(path), args.online)
+            row = _evaluate_one(str(path), args.online, str(args.cache) if args.cache else None)
             rows.append(row)
             print(f" {row['seconds']:.2f}s" + (f"  错误：{row['error']}" if row["error"] else ""))
     else:
         print(f"并行处理 {len(paths)} 篇（workers={args.workers}）...")
-        rows = evaluate_paths(paths, online=args.online, workers=args.workers)
+        rows = evaluate_paths(paths, online=args.online, workers=args.workers, cache_dir=args.cache)
         for i, row in enumerate(rows, 1):
             print(f"[{i}/{len(rows)}] {row['file']} {row['seconds']:.2f}s"
                   + (f"  错误：{row['error']}" if row["error"] else ""))
