@@ -1,6 +1,7 @@
 # 运行依赖
-pymupdf>=1.24        # PDF 解析与页面渲染
+pymupdf>=2.1         # PDF 解析与页面渲染（表格、文字提取在 2.0 及更早版本上结果不同，测试按 2.1+ 编写）
 fastapi>=0.110       # Web 接口
+opentelemetry-api<1.46    # fastapi 0.165 在 opentelemetry-api 1.46 下请求时报错（2026-12），等上游修复后可去掉
 uvicorn>=0.29        # Web 服务器
 python-multipart>=0.0.9   # 文件上传
 httpx>=0.27          # 访问外部接口（Crossref 等，任务 T5 起使用）
