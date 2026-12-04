@@ -35,7 +35,6 @@ TABLE = [["方法", "CellBench", "BloodCell"], ["ResNet", "80.4", "88.9"], ["ViT
 # T9 中文图表编号提及：复合词误报、并列写法
 # ---------------------------------------------------------------------------
 
-@TODO_T9
 @pytest.mark.parametrize("text, expected", [
     ("该数据集代表3种细胞，发表2篇论文，选取视图4作为参照，地图5与意图6无关，列表7项。", []),
     ("按以下方式(1)处理，其格式(2)见式(3)。", [("equation", "3", [])]),
@@ -55,7 +54,6 @@ def test_t9_extract_mentions(text, expected):
     assert extract_mentions(text) == expected
 
 
-@TODO_T9
 def test_t9_no_compound_word_false_positives(zh_doc, zh_thesis_clean_doc):
     findings = run(zh_doc, "numbering", pdf=ZH_SAMPLE_PDF)
     assert [f.title for f in by_reason(findings, "figure_number_missing")] == ["正文提到的图 3 不存在"]   # 不再有 “视图4”
@@ -72,7 +70,6 @@ def _numeric(*sentences):
     return run(text_doc(*sentences), "numeric_accuracy")
 
 
-@TODO_T10
 @pytest.mark.parametrize("sentence", [
     "在参与标注的120名人员中，专家45人（37.5%），学生30人（26.0%）。",
     "本研究共纳入受试者120例，其中男性45例（37.5%），女性30例（26.0%）。",
@@ -85,12 +82,10 @@ def test_t10_zh_ratio(sentence):
     assert findings[0].status == Status.CONFIRMED            # 同句 “45例（37.5%）” 用同一个分母算对了
 
 
-@TODO_T10
 def test_t10_zh_ratio_correct_not_reported():
     assert _numeric("本研究共纳入受试者120例，其中男性45例（37.5%），女性75例（62.5%）。") == []
 
 
-@TODO_T10
 @pytest.mark.parametrize("sentence", [
     "共采集图像200张，其中训练集120张，测试集70张。",
     "共收集200张图像，其中120张用于训练，70张用于测试。",
@@ -100,12 +95,10 @@ def test_t10_zh_sum(sentence):
     assert [f.computation for f in findings] == ["120 + 70 = 190，文中总数为 200"]
 
 
-@TODO_T10
 def test_t10_zh_sum_correct_not_reported():
     assert _numeric("共收集200张图像，其中120张用于训练，80张用于测试。") == []
 
 
-@TODO_T10
 def test_t10_zh_change_you_tisheng_zhi():
     findings = by_reason(_numeric("与最强基线相比，准确率由82.1%提升至87.6%，相对提高了5.5%。"), "relative_vs_pp_mixup")
     assert len(findings) == 1 and findings[0].status == Status.CONFIRMED
@@ -113,7 +106,6 @@ def test_t10_zh_change_you_tisheng_zhi():
     assert _numeric("准确率由82.1%提升至87.6%，相对提高了6.7%。") == []
 
 
-@TODO_T10
 def test_t10_years_are_not_changes():
     assert _numeric("Data were collected from 2019 to 2021, an increase of 3%.") == []
     assert _numeric("数据采集时间由2019年至2021年，样本量增加了3%。") == []
@@ -122,7 +114,6 @@ def test_t10_years_are_not_changes():
     assert [f.reason_code for f in findings] == ["relative_vs_pp_mixup"]
 
 
-@TODO_T10
 def test_t10_zh_fixtures(zh_doc, zh_thesis_doc):
     for doc, pdf in ((zh_doc, ZH_SAMPLE_PDF), (zh_thesis_doc, ZH_THESIS_PDF)):
         findings = run(doc, "numeric_accuracy", pdf=pdf)
@@ -138,7 +129,6 @@ def _superlative(sentence):
     return by_reason(run(text_doc(sentence, tables=[TABLE]), "result_consistency"), "superlative_contradicted")
 
 
-@TODO_T11
 @pytest.mark.parametrize("sentence", [
     "本文方法在两个数据集上均取得了最优结果。",
     "本文方法在各数据集上全面优于对比方法。",
@@ -151,7 +141,6 @@ def test_t11_superlative_phrases(sentence):
     assert [f.computation for f in _superlative(sentence)] == ["表 1 中 BloodCell：ViT = 92.0，本文方法 = 91.2"]
 
 
-@TODO_T11
 @pytest.mark.parametrize("sentence", [
     "本文方法在CellBench上取得了最优结果。",              # 只说了 CellBench，本文方法在这一列确实最高
     "Our method achieves the highest accuracy on CellBench.",
@@ -202,7 +191,6 @@ class FlakyCrossref(FakeCrossref):
         return super().__call__(request)
 
 
-@TODO_T12
 def test_t12_resolve_all_in_parallel(sample_doc):
     from paper_audit.checks import _crossref
     fake = SlowCrossref()
@@ -213,7 +201,6 @@ def test_t12_resolve_all_in_parallel(sample_doc):
     assert fake.max_inflight >= 2
 
 
-@TODO_T12
 def test_t12_retry_on_429(sample_doc, monkeypatch):
     from paper_audit.checks import _crossref
     monkeypatch.setattr(_crossref.time, "sleep", lambda seconds: None)
@@ -221,7 +208,6 @@ def test_t12_retry_on_429(sample_doc, monkeypatch):
     assert _crossref.resolve(http, sample_doc.references[0]).status == "verified"
 
 
-@TODO_T12
 def test_t12_give_up_after_retries(sample_doc, monkeypatch):
     from paper_audit.checks import _crossref
     monkeypatch.setattr(_crossref.time, "sleep", lambda seconds: None)
@@ -247,7 +233,6 @@ def client(tmp_path, monkeypatch):
 DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
-@TODO_T13
 def test_t13_docx_upload(client, monkeypatch):
     from paper_audit import convert
 
@@ -262,7 +247,6 @@ def test_t13_docx_upload(client, monkeypatch):
     assert resp.json()["filename"] == "论文.docx" and resp.json()["page_count"] == 3
 
 
-@TODO_T13
 def test_t13_rejects_other_types(client):
     resp = client.post("/api/reviews", files={"file": ("notes.txt", b"hello", "text/plain")})
     assert resp.status_code == 400 and "PDF" in resp.json()["detail"] and "Word" in resp.json()["detail"]
@@ -270,7 +254,6 @@ def test_t13_rejects_other_types(client):
     assert resp.status_code == 400 and "扩展名" in resp.json()["detail"]
 
 
-@TODO_T13
 def test_t13_libreoffice_missing(client, monkeypatch):
     from paper_audit import convert
     monkeypatch.setattr(convert.shutil, "which", lambda name: None)
@@ -278,7 +261,6 @@ def test_t13_libreoffice_missing(client, monkeypatch):
     assert resp.status_code == 400 and "LibreOffice" in resp.json()["detail"]
 
 
-@TODO_T13
 @pytest.mark.skipif(shutil.which("soffice") is None and shutil.which("libreoffice") is None,
                     reason="本机未安装 LibreOffice")
 def test_t13_real_conversion(tmp_path):
@@ -292,7 +274,6 @@ def test_t13_real_conversion(tmp_path):
 # T14 批量评测脚本
 # ---------------------------------------------------------------------------
 
-@TODO_T14
 def test_t14_evaluate_fixtures():
     from paper_audit.evaluate import evaluate_paths
     rows = evaluate_paths(sorted(ZH.glob("*.pdf")))
@@ -304,7 +285,6 @@ def test_t14_evaluate_fixtures():
     assert rows[1]["confirmed"] >= 4 and isinstance(rows[1]["seconds"], float)
 
 
-@TODO_T14
 def test_t14_anomalies_and_errors(tmp_path):
     import pymupdf
 
@@ -321,7 +301,6 @@ def test_t14_anomalies_and_errors(tmp_path):
     assert rows["sample_paper.pdf"]["error"] == ""                    # 一篇失败不影响其他
 
 
-@TODO_T14
 def test_t14_offline_and_parallel(monkeypatch):
     from paper_audit.evaluate import evaluate_paths
 
@@ -336,7 +315,6 @@ def test_t14_offline_and_parallel(monkeypatch):
     assert strip(one) == strip(two)
 
 
-@TODO_T14
 def test_t14_write_report(tmp_path):
     from paper_audit.evaluate import evaluate_paths, write_report
     write_report(evaluate_paths([ZH_SAMPLE_PDF]), tmp_path)

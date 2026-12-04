@@ -23,7 +23,7 @@ import pymupdf
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-from . import config
+from . import config, convert
 from .checks import load_checks
 from .review import review_pdf
 
@@ -60,18 +60,36 @@ async def create_review(file: UploadFile = File(...)) -> dict:
         raise HTTPException(400, "文件为空")
     if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"文件超过 {MAX_UPLOAD_MB} MB")
-    if not content.startswith(b"%PDF"):
-        raise HTTPException(400, "目前只支持 PDF 文件")
+
+    name = file.filename or "paper.pdf"
+    suffix = Path(name).suffix.lower()
+    if suffix not in {".pdf", ".docx", ".doc"}:
+        raise HTTPException(400, "目前只支持 PDF 和 Word（.docx/.doc）文件")
+    magic = {".pdf": b"%PDF", ".docx": b"PK\x03\x04", ".doc": b"\xD0\xCF\x11\xE0"}[suffix]
+    if not content.startswith(magic):
+        raise HTTPException(400, "文件内容与扩展名不符")
+
     tmp = config.DATA_DIR / "uploads"
     tmp.mkdir(parents=True, exist_ok=True)
-    upload = tmp / f"{uuid.uuid4().hex}.pdf"     # 每次上传用不同的临时文件名，避免同时上传时互相覆盖
+    token = uuid.uuid4().hex
+    upload = tmp / f"{token}{suffix}"     # 每次上传用不同的临时文件名，避免同时上传时互相覆盖
     upload.write_bytes(content)
 
+    if suffix in {".docx", ".doc"}:
+        out_dir = tmp / f"{token}_pdf"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            pdf_path = await asyncio.to_thread(convert.to_pdf, upload, out_dir)
+        except convert.ConversionError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        pdf_path = upload
+
     # 审查要访问外部数据库，可能持续几十秒；放到线程里执行，避免阻塞其他请求
-    result, _doc = await asyncio.to_thread(review_pdf, upload, filename=file.filename or "paper.pdf")
+    result, _doc = await asyncio.to_thread(review_pdf, pdf_path, filename=name)
     folder = config.DATA_DIR / "reviews" / result.review_id
     folder.mkdir(parents=True)
-    upload.replace(folder / "paper.pdf")
+    pdf_path.replace(folder / "paper.pdf")
     (folder / "result.json").write_text(result.model_dump_json(indent=1), encoding="utf-8")
     return _with_counts(result.model_dump(mode="json"))
 
