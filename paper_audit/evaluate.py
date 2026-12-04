@@ -109,9 +109,18 @@ def _anomalies(row: dict[str, Any], findings, doc) -> list[str]:
     })
     if missing >= 3:
         out.append("大量编号不存在（可能是解析问题）")
-    if any(len(s.text) > 300 for s in doc.sentences):
+    if any(_suspicious_sentence(s.text) for s in doc.sentences):
         out.append("存在超长句子（可能混入了表格或页眉）")
     return out
+
+
+def _suspicious_sentence(text: str) -> bool:
+    """像是混进了表格、图内文字或页眉的“句子”：中文超过 300 字、英文超过 700 字符（正常英文长句可达 400–500），
+    或者一半以上是数字。"""
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    limit = 300 if cjk > 0.3 * len(text) else 700
+    digits = sum(ch.isdigit() for ch in text)
+    return len(text) > limit or (len(text) > 120 and digits > 0.4 * len(text))
 
 
 def write_report(rows: list[dict[str, Any]], out_dir: Path) -> None:

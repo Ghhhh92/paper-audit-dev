@@ -184,9 +184,27 @@ class TextStream:
 # 编号
 # ---------------------------------------------------------------------------
 
+_ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+
+
+def roman_to_int(text: str) -> int | None:
+    """罗马数字（IEEE 期刊的表号 TABLE IV）转成整数；不是规范的罗马数字时返回 None。"""
+    if not text or not re.fullmatch(r"[IVXLC]{1,7}", text):
+        return None
+    total = 0
+    for ch, nxt in zip(text, text[1:] + " "):
+        value = _ROMAN[ch]
+        total += -value if nxt != " " and _ROMAN[nxt] > value else value
+    return total if 0 < total < 200 else None
+
+
 def canonical_label(label: str) -> str:
-    """图表公式编号的比较形式：“2.1”“2-1”“2–1” 视为同一个编号；去掉空格。"""
-    return re.sub(r"[.\-–—]", "-", re.sub(r"\s+", "", label or ""))
+    """图表公式编号的比较形式：“2.1”“2-1”“2–1” 视为同一个编号；去掉空格；罗马数字 “IV” 与 “4” 视为同一个。"""
+    label = re.sub(r"\s+", "", label or "")
+    number = roman_to_int(label)
+    if number is not None:
+        return str(number)
+    return re.sub(r"[.\-–—]", "-", label)
 
 
 def expand_citation(body: str) -> list[str]:

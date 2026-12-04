@@ -31,41 +31,95 @@ PAGES_WORD_RE = re.compile(r"(?:pages?|pp\.?)\s*(?P<pages>\d+\s*[-–]\s*\d+)", 
 
 
 def parse_references(lines: list[Line]) -> list[Reference]:
-    entries = _split_entries([ln for ln in lines if ln.kind == "references"])
+    entries, numbered = _split_entries([ln for ln in lines if ln.kind == "references"])
     refs = []
     for i, entry in enumerate(entries, start=1):
         stream = TextStream.from_lines(entry)
-        m = REF_START_RE.match(stream.text)
+        m = REF_START_RE.match(stream.text) if numbered else None
         label = (m.group(1) or m.group(2)) if m else str(i)
-        refs.append(parse_reference(stream.text, label, stream.locate(0, len(stream.text))))
+        ref = parse_reference(stream.text, label, stream.locate(0, len(stream.text)))
+        ref.numbered = numbered
+        refs.append(ref)
     return refs
 
 
-def _split_entries(lines: list[Line]) -> list[list[Line]]:
-    """有编号（[1] 或 1.）时按编号切分；没有编号时按悬挂缩进切分（每条第一行顶格，续行缩进）。"""
+def _split_entries(lines: list[Line]) -> tuple[list[list[Line]], bool]:
+    """切分条目，返回 (条目列表, 是否顺序编码制)。
+
+    有编号（[1] 或 1.）时按编号切分。是否有编号看编号序列（大多数相邻编号连续递增），而不是看
+    编号行占所有行的比例——参考文献后面若跟着很长的附录，比例会很低。
+    “1.” 形式的编号只在等于上一条加一时才切分，避免把续行开头的 “2. In Proceedings” 当成新条目。
+    没有编号（著者-出版年制）时按悬挂缩进切分（每条第一行顶格，续行缩进）。
+    """
     if not lines:
-        return []
-    if sum(1 for ln in lines if REF_START_RE.match(ln.text)) >= max(2, len(lines) // 6):
-        entries: list[list[Line]] = []
+        return [], False
+    matches = [m for m in (REF_START_RE.match(ln.text) for ln in lines) if m]
+    labels = [int(m.group(1) or m.group(2)) for m in matches]
+    brackets = sum(1 for m in matches if m.group(1) is not None)
+    if brackets >= 3 or _looks_numbered(labels):
+        # “1.” 形式：编号行的左边界（续行通常悬挂缩进，缩进的 “2. In Proceedings” 不是新条目）
+        splits = _column_splits(lines)
+        starts: dict[tuple[int, int], float] = {}
         for ln in lines:
-            if REF_START_RE.match(ln.text) or not entries:
-                entries.append([ln])
-            else:
+            m = REF_START_RE.match(ln.text)
+            if m and m.group(2) is not None:
+                key = (ln.page, int(ln.bbox[0] > splits.get(ln.page, float("inf"))))
+                starts[key] = min(starts.get(key, ln.bbox[0]), ln.bbox[0])
+        entries: list[list[Line]] = []
+        last = 0
+        for ln in lines:
+            m = REF_START_RE.match(ln.text)
+            if m:
+                n = int(m.group(1) or m.group(2))
+                key = (ln.page, int(ln.bbox[0] > splits.get(ln.page, float("inf"))))
+                # 编号右对齐时 “1.” 比 “10.” 靠右约一个数字宽；续行的悬挂缩进则在 1.5 个字宽以上
+                flush = ln.bbox[0] - starts.get(key, ln.bbox[0]) < 1.2 * max(ln.size, 6)
+                if m.group(1) is not None or (n == last + 1 and flush) or not entries:
+                    entries.append([ln])
+                    last = n
+                    continue
+            if entries:
                 entries[-1].append(ln)
-        return entries
+            else:
+                entries.append([ln])
+        return entries, True
     entries = []
+    splits = _column_splits(lines)
     margins: dict[tuple[int, int], float] = {}
+
+    def key_of(ln: Line) -> tuple[int, int]:
+        return ln.page, int(ln.bbox[0] > splits.get(ln.page, float("inf")))
+
     for ln in lines:
-        key = (ln.page, int(ln.bbox[0] > 300))           # 每页每栏的左边界
+        key = key_of(ln)                                  # 每页每栏的左边界
         margins[key] = min(margins.get(key, ln.bbox[0]), ln.bbox[0])
     for ln in lines:
-        key = (ln.page, int(ln.bbox[0] > 300))
+        key = key_of(ln)
         starts = ln.bbox[0] - margins[key] < 0.5 * max(ln.size, 6)
         if starts or not entries:
             entries.append([ln])
         else:
             entries[-1].append(ln)
-    return entries
+    return entries, False
+
+
+def _column_splits(lines: list[Line]) -> dict[int, float]:
+    """每页左右两栏的分界（行首横坐标中最大的空档，超过 100 点才算双栏）。"""
+    splits: dict[int, float] = {}
+    for page in {ln.page for ln in lines}:
+        xs = sorted({round(ln.bbox[0]) for ln in lines if ln.page == page})
+        gaps = [(b - a, (a + b) / 2) for a, b in zip(xs, xs[1:])]
+        if gaps and max(gaps)[0] > 100:
+            splits[page] = max(gaps)[1]
+    return splits
+
+
+def _looks_numbered(labels: list[int]) -> bool:
+    """编号序列是否像顺序编码的参考文献表：至少 2 条，且相邻编号大多连续递增。"""
+    if len(labels) < 2:
+        return False
+    steps = sum(1 for a, b in zip(labels, labels[1:]) if b == a + 1)
+    return steps >= 0.6 * (len(labels) - 1)
 
 
 def parse_reference(raw: str, label: str, location: Location) -> Reference:

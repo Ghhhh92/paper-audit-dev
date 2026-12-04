@@ -13,9 +13,17 @@ CITATION_RE = re.compile(r"\[(\d{1,3}(?:\s*[,，;；–—~～-]\s*\d{1,3})*)\]"
 
 
 def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
+    """切句子、找引用。
+
+    引用不只出现在正文句子里：表格中的方法名后（“ByteNet [18]”）、项目列表（“PIQA [4], SIQA [22]”）、
+    图表注中也常有引用。这些行不构成句子，但其中的引用同样要收集（sentence_id 为空），
+    否则这些文献会被误报为“从未被引用”。
+    """
     sentences: list[Sentence] = []
     citations: list[Citation] = []
+    in_groups: set[int] = set()
     for group in prose_groups(lines):
+        in_groups.update(id(ln) for ln in group)
         stream = TextStream.from_lines(group)
         offset = 0
         if group[0].kind == "abstract":                       # 去掉开头的 “摘要”“Abstract:” 标签
@@ -28,9 +36,31 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
             sentences.append(Sentence(id=sid, text=stream.text[a:b], kind=first.kind, section=first.section,
                                       location=stream.locate(a, b)))
             for m in CITATION_RE.finditer(stream.text, a, b):
-                citations.append(Citation(raw=m.group(0), labels=expand_citation(m.group(1)), sentence_id=sid,
+                labels = _citation_labels(m.group(1))
+                if labels:
+                    citations.append(Citation(raw=m.group(0), labels=labels, sentence_id=sid,
+                                              location=stream.locate(m.start(), m.end())))
+    # 不在句子里的行：按文本块拼起来再找（引用可能在块内折行）
+    blocks: dict[int, list[Line]] = {}
+    for ln in lines:
+        if ln.kind in ("abstract", "body", "caption", "table", "heading") and id(ln) not in in_groups:
+            blocks.setdefault(ln.block, []).append(ln)
+    for block_lines in blocks.values():
+        stream = TextStream.from_lines(block_lines)
+        for m in CITATION_RE.finditer(stream.text):
+            labels = _citation_labels(m.group(1))
+            if labels:
+                citations.append(Citation(raw=m.group(0), labels=labels, sentence_id="",
                                           location=stream.locate(m.start(), m.end())))
     return sentences, citations
+
+
+def _citation_labels(inner: str) -> list[str]:
+    """引用中的文献编号；“[0, 1]”“[0.5, 1]” 这类区间不是引用，编号 0 一律不算。"""
+    labels = expand_citation(inner)
+    if not labels or any(label == "0" for label in labels) or len(labels) > 60:
+        return []
+    return labels
 
 
 def prose_groups(lines: list[Line]) -> list[list[Line]]:

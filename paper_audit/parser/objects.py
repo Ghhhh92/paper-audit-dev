@@ -16,7 +16,7 @@ import pymupdf
 from ..models import BBox, Equation, Figure, Line, Location, Table
 from .layout import horizontal_overlap, union_bboxes
 from .regions import match_caption
-from .text import looks_like_prose
+from .text import join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
 EQUATION_LABEL_RE = re.compile(r"[(（]\s*(\d{1,3}(?:[.\-]\d{1,3})?)\s*[)）]\s*$")
@@ -126,7 +126,9 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
             continue
         seen.add((kind, label))
         first = group[0]
-        caption = " ".join(ln.text for ln in group)
+        caption = ""
+        for ln in group:
+            caption = join_texts(caption, ln.text)
         location = Location(page=first.page, bboxes=[ln.bbox for ln in group if ln.page == first.page],
                             quote=caption[:300])
         if kind == "figure":
@@ -226,7 +228,9 @@ def _fill_table_rows(table: Table, raw) -> None:
             out_rows.append([" ".join(cell.split()) for cell in cells])
             out_boxes.append(cell_boxes)
     if out_rows:
-        table.rows, table.cell_bboxes = out_rows, out_boxes
+        # 单元格文字与正文一样规范化（连字符 U+2011、全角字符），否则 “CA‑CFAR” 与正文中的 “CA-CFAR” 对不上
+        table.rows = [[tighten_cjk_spaces(normalize_text(cell)) for cell in row] for row in out_rows]
+        table.cell_bboxes = out_boxes
 
 
 def _slice(box: Optional[BBox], j: int, n: int) -> Optional[BBox]:
