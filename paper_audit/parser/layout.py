@@ -3,10 +3,12 @@
 为什么不直接用 PyMuPDF 的 block：
 - Word 导出的 PDF 常把每一行、甚至一行中的上标引用 “[1]” 拆成单独的块，句子会被切碎、引用会丢失；
 - xelatex 等排版的 PDF 一个块里可能混着标题和正文。
-所以这里分三步：
+所以这里分几步：
 1. 碎片：PyMuPDF 的每一行（同一块内纵向重叠的行先合并），带字号和粗体信息；
 2. 视觉行：把同一高度、水平相邻的碎片合并成一行（上标、下标、行内公式也并进来）；
-3. 段落：按栏、行距、缩进、字号变化划分文本块（Line.block），段落内的各行属于同一块。
+3. 图内文字：矢量图（坐标轴刻度、轴标签、图例）和图片上的文字单独标为 kind="figure"，
+   不参与分段，否则会和图注并成一段，图注就认不出来了，还会混进正文或参考文献；
+4. 段落：按栏、行距、缩进、字号变化划分文本块（Line.block），段落内的各行属于同一块。
 """
 
 from __future__ import annotations
@@ -68,9 +70,10 @@ def read_document(pdf: pymupdf.Document) -> list[Page]:
     all_rows = [_merge_rows(_fragments(pg), pg.rect.width) for pg in pdf]
     _drop_running_lines(all_rows, [p.height for p in pages])
     next_block = 0
-    for page, rows in zip(pages, all_rows):
+    for page, pg, rows in zip(pages, pdf, all_rows):
+        figure_rows = _rows_in_figures(rows, _figure_regions(pg))
         ordered, columns = _reading_order(rows, page.width)
-        page.lines, next_block = _paragraphs(ordered, columns, page.number, next_block)
+        page.lines, next_block = _paragraphs(ordered, columns, page.number, next_block, figure_rows)
     return pages
 
 
@@ -98,7 +101,13 @@ def _fragments(pg: pymupdf.Page) -> list[_Frag]:
             continue
         current: list[_Frag] = []
         for ln in block["lines"]:
+            direction = ln.get("dir", (1, 0))
+            rotated = abs(direction[0] - 1) > 0.02
             spans = [s for s in ln["spans"] if s["text"].strip()]
+            # 旋转的文字（arXiv 页边水印、竖排的坐标轴标签）不是正文，丢掉；
+            # 横放的大表格的表注也是旋转的，以 “Table 1”“表 1” 开头的保留，否则会误报 “表 1 不存在”
+            if rotated and not _ROTATED_CAPTION_RE.match("".join(s["text"] for s in spans)):
+                continue
             text = normalize_text("".join(s["text"] for s in ln["spans"]))
             if not text or not spans:
                 continue
@@ -119,6 +128,8 @@ def _fragments(pg: pymupdf.Page) -> list[_Frag]:
         frags.extend(current)
     return frags
 
+
+_ROTATED_CAPTION_RE = re.compile(r"^\s*(?:Fig\.?|Figure|Table|Tab\.|TABLE|图|表)\s*\d+")
 
 _PAGE_NUMBER_RE = re.compile(
     r"[-–—\s]*(?:第\s*)?(?:\d{1,4}|[ivxlc]{1,7}|[IVXLC]{1,7})(?:\s*页)?(?:\s*(?:/|共)\s*\d{1,4}\s*页?)?[-–—\s]*")
@@ -175,16 +186,16 @@ def _drop_running_lines(all_rows: list[list[_Row]], heights: list[float]) -> Non
 
 
 def _edge_rows(rows: list[_Row], height: float, edge: str) -> list[_Row]:
-    """页面最上（最下）的一行及与它同高的行，且必须位于页边区域（上下各 12%）。"""
+    """页面最上（最下）的一行及与它同高的行，且必须位于页边区域（上下各 15%；LNCS 等模板的页眉离顶边较远）。"""
     if not rows:
         return []
     if edge == "top":
         first = min(rows, key=lambda r: r.bbox[1])
-        if first.bbox[3] > height * 0.12:
+        if first.bbox[3] > height * 0.15:
             return []
     else:
         first = max(rows, key=lambda r: r.bbox[3])
-        if first.bbox[1] < height * 0.88:
+        if first.bbox[1] < height * 0.85:
             return []
     center = (first.bbox[1] + first.bbox[3]) / 2
     return [r for r in rows if abs((r.bbox[1] + r.bbox[3]) / 2 - center) <= 3]
@@ -217,6 +228,9 @@ def _merge_rows(frags: list[_Frag], page_width: float) -> list[_Row]:
     return rows
 
 
+_CAPTION_START_RE = re.compile(r"^\s*(?:(?:Fig\.?|Figure|Table|Tab\.)\s*\d+[.:]|[图表]\s*\d+(?:[.\-]\d+)?\s)")
+
+
 def _belongs_to(frag: _Frag, row: _Row, mid: float) -> bool:
     main = row.main
     rb = row.bbox
@@ -226,6 +240,10 @@ def _belongs_to(frag: _Frag, row: _Row, mid: float) -> bool:
     crosses_gutter = (rb[2] <= mid <= frag.bbox[0]) or (frag.bbox[2] <= mid <= rb[0])
     if crosses_gutter and gap > 0.5 * main.size:  # 双栏之间的栏距可能只有一个字宽，超过词间距就不合并
         return False
+    if gap > 0.5 * main.size:                     # 嵌在正文旁边的小图表（wrapfigure）的图注，不和正文并成一行
+        right_text = frag.text if frag.bbox[0] >= rb[2] else min(row.frags, key=lambda f: f.bbox[0]).text
+        if _CAPTION_START_RE.match(right_text):
+            return False
     if _overlap_ratio(frag.bbox, rb) >= 0.5:
         return True
     # 上标、下标：字号明显小，中心落在本行高度范围内（向上放宽）
@@ -237,7 +255,115 @@ def _belongs_to(frag: _Frag, row: _Row, mid: float) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 3. 阅读顺序与分栏
+# 3. 图内文字
+# ---------------------------------------------------------------------------
+
+def _figure_regions(pg: pymupdf.Page) -> list[pymupdf.Rect]:
+    """页面上的图：图片，以及成团的矢量图形（坐标轴、曲线、示意图）。
+
+    只由水平线（三线表、分数线、页眉线）或细长横竖线（表格边框）组成的图形团不算图。
+    """
+    page_area = pg.rect.width * pg.rect.height
+    boxes: list[pymupdf.Rect] = []
+    try:
+        images = pg.get_image_info()
+    except Exception:
+        images = []
+    for info in images:
+        r = pymupdf.Rect(info["bbox"]) & pg.rect
+        if r.width >= 30 and r.height >= 30 and r.width * r.height < 0.8 * page_area:
+            boxes.append(r)
+    try:
+        drawings = pg.get_drawings()
+        clusters = pg.cluster_drawings(drawings=drawings) if drawings else []
+    except Exception:
+        drawings, clusters = [], []
+    for c in clusters:
+        if c.width < 40 or c.height < 25 or c.width * c.height > 0.8 * page_area:
+            continue
+        items = [d for d in drawings if pymupdf.Rect(d["rect"]).intersects(c)]
+        if _lines_only(items):
+            continue
+        boxes.append(pymupdf.Rect(c))
+    # 合并重叠的区域
+    merged: list[pymupdf.Rect] = []
+    for b in sorted(boxes, key=lambda r: (r.y0, r.x0)):
+        for m in merged:
+            if m.intersects(b):
+                m.include_rect(b)
+                break
+        else:
+            merged.append(pymupdf.Rect(b))
+    return merged
+
+
+def _lines_only(items: list[dict]) -> bool:
+    """图形团是否只由横线、竖线组成（表格线、分数线、方框），没有曲线和小记号。"""
+    tiny = 0
+    for d in items:
+        for it in d.get("items", []):
+            if it[0] in ("c", "qu"):          # 曲线、任意四边形：图
+                return False
+        r = pymupdf.Rect(d["rect"])
+        if r.width < 6 and r.height < 6:      # 刻度、数据点标记
+            tiny += 1
+            continue
+        if min(r.width, r.height) > 2.5 and d.get("fill") is not None and r.width * r.height > 200:
+            return False                      # 填充的色块：柱状图、示意图
+    return tiny < 5
+
+
+def _rows_in_figures(rows: list[_Row], boxes: list[pymupdf.Rect]) -> set[int]:
+    """落在图里的行（返回 id）。
+
+    图框内的行都算；图框外围（左侧放纵轴标签和刻度、下方放横轴标签和子图标签）只收短行。
+    图注、像正文的行不算；图框内大部分是正文时（带边框的文本框），整个区域都不算图。
+    """
+    from .regions import match_caption
+    from .text import looks_like_prose
+
+    found: set[int] = set()
+    captions = [r for r in rows if match_caption(r.text())]
+
+    def continues_caption(r: _Row) -> bool:          # 图注的续行（“(d) 类别四”）紧跟在图注行下方
+        h = r.bbox[3] - r.bbox[1]
+        return any(-2 <= r.bbox[1] - c.bbox[3] <= 1.5 * h and min(r.bbox[2], c.bbox[2]) > max(r.bbox[0], c.bbox[0])
+                   for c in captions)
+
+    for box in boxes:
+        core: list[_Row] = []
+        margin: list[_Row] = []
+        outer = pymupdf.Rect(box.x0 - 40, box.y0 - 6, box.x1 + 12, box.y1 + 26)
+        for r in rows:
+            text = r.text()
+            if match_caption(text) or continues_caption(r):
+                continue
+            cx, cy = (r.bbox[0] + r.bbox[2]) / 2, (r.bbox[1] + r.bbox[3]) / 2
+            if box.contains(pymupdf.Point(cx, cy)):
+                core.append(r)
+            elif outer.contains(pymupdf.Point(cx, cy)) and _figure_like(text):
+                margin.append(r)
+        prose_chars = sum(len(r.text()) for r in core if len(r.text()) > 40 and looks_like_prose(r.text()))
+        all_chars = sum(len(r.text()) for r in core) or 1
+        if prose_chars > 0.5 * all_chars:
+            continue
+        found.update(id(r) for r in core + margin)
+    return found
+
+
+def _figure_like(text: str) -> bool:
+    """图框外围的行是否像图内文字：很短，或几乎全是数字（刻度），或是子图标签 “(a) xxx”。"""
+    from .regions import compact
+
+    flat = compact(text)
+    if re.match(r"^[(（][a-z][)）]", flat):
+        return len(flat) <= 40
+    digits = sum(ch.isdigit() or ch in ".,-−–+% " for ch in text)
+    return len(flat) <= 12 or digits >= 0.7 * len(text)
+
+
+# ---------------------------------------------------------------------------
+# 4. 阅读顺序与分栏
 # ---------------------------------------------------------------------------
 
 def _column_of(bbox: BBox, mid: float) -> int:
@@ -304,18 +430,27 @@ def _bounds(rows: list[_Row]) -> tuple[float, float]:
 
 
 # ---------------------------------------------------------------------------
-# 4. 段落
+# 5. 段落
 # ---------------------------------------------------------------------------
 
 def _paragraphs(ordered: list[tuple[_Row, int]], columns: dict[int, tuple[float, float]], page_no: int,
-                next_block: int) -> tuple[list[Line], int]:
-    """按几何关系划分段落：换栏、行距明显变大、字号变化、首行缩进、居中行与普通行交替、上一行提前结束。"""
-    heights = [r.bbox[3] - r.bbox[1] for r, _ in ordered]
+                next_block: int, figure_rows: set[int] = frozenset()) -> tuple[list[Line], int]:
+    """按几何关系划分段落：换栏、行距明显变大、字号变化、首行缩进、居中行与普通行交替、上一行提前结束。
+
+    图内文字（figure_rows 中的行）每行单独成块，且不作为下一行的“上一行”，所以紧跟其后的图注总是新的一块。
+    """
+    heights = [r.bbox[3] - r.bbox[1] for r, _ in ordered if id(r) not in figure_rows]
     line_h = statistics.median(heights) if heights else 10.0
     lines: list[Line] = []
     prev: tuple[_Row, int, str] | None = None
     block = next_block - 1
     for row, col in ordered:
+        if id(row) in figure_rows:
+            block += 1
+            lines.append(Line(text=row.text(), page=page_no, bbox=row.bbox, block=block, kind="figure",
+                              size=row.main.size, bold=row.main.bold))
+            prev = None
+            continue
         bbox = row.bbox
         size = row.main.size
         left, right = columns.get(col, columns.get(0, (bbox[0], bbox[2])))

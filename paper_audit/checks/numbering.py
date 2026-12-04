@@ -19,8 +19,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..models import Evidence, Finding, PaperDoc, Sentence, Severity, Status
-from ..parser import canonical_label, locate_text
+from ..models import Evidence, Finding, Location, PaperDoc, Sentence, Severity, Status
+from ..parser import author_surname, canonical_label, locate_text
+from ..parser.text import roman_to_int
 from .base import Check, CheckContext, CheckOutcome, register
 
 # 编号：1、S1（附录）、2-1 / 2.1（学位论文按章编号）。比较时用 canonical_label，“2.1”“2-1”视为同一个
@@ -85,6 +86,10 @@ class NumberingCheck(Check):
     def _check_citations(self, doc: PaperDoc) -> list[Finding]:
         if not doc.references:
             return []    # 没有解析出参考文献表时不做判断，避免把所有引用都报成“不存在”
+        if not any(r.numbered for r in doc.references):
+            return self._check_author_year(doc)
+        if not doc.citations:
+            return []    # 一处 [n] 引用都没找到（可能是上标数字引用），不判断“从未被引用”
         known = {r.label for r in doc.references}
         numbers = sorted(int(x) for x in known if x.isdigit())
         listed = f"编号 {numbers[0]}–{numbers[-1]}" if numbers else "编号见参考文献表"
@@ -115,6 +120,36 @@ class NumberingCheck(Check):
                 ))
         return findings
 
+    def _check_author_year(self, doc: PaperDoc) -> list[Finding]:
+        """著者-出版年制：文中应出现第一作者姓氏和年份，如 (Smith et al., 2010)、Smith and Lee (2010a)、(张三等, 2020)。
+
+        姓氏或年份解析不出来的条目不判断；全文一处都对不上时（多半是解析问题）整体不判断。
+        """
+        text = _fold(" ".join([s.text for s in doc.sentences] +
+                              [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table")]))
+        candidates = []
+        for ref in doc.references:
+            surname = _fold(author_surname(ref.authors[0])) if ref.authors else ""
+            if len(surname) < 2 or not ref.year:
+                continue
+            pattern = (re.escape(surname) if re.search(r"[\u4e00-\u9fff]", surname)
+                       else rf"(?<![a-z]){re.escape(surname.lower())}(?![a-z])")
+            found = any(re.search(rf"\b{ref.year}[a-z]?\b", text[m.end():m.end() + 120])
+                        for m in re.finditer(pattern, text if re.search(r"[\u4e00-\u9fff]", surname) else text.lower()))
+            candidates.append((ref, surname, found))
+        if not candidates or not any(found for _, _, found in candidates):
+            return []
+        findings = []
+        for ref, surname, found in candidates:
+            if not found:
+                name = ref.authors[0] if ref.authors else surname
+                findings.append(self.finding(
+                    Status.ADVISORY, "reference_not_cited", f"参考文献“{name}（{ref.year}）”在正文中没有被引用",
+                    message="正文中没有找到这位作者的姓氏和该年份同时出现，请确认是否漏写了引用，或者删除这条文献。",
+                    location=ref.location,
+                ))
+        return findings
+
     # ---- 图、表、公式 ---------------------------------------------------------
 
     @staticmethod
@@ -131,10 +166,19 @@ class NumberingCheck(Check):
 
     @staticmethod
     def _raw_mentions(doc: PaperDoc) -> list[_Mention]:
+        """正文句子中的提及，以及不成句子的正文行（项目列表、短行）中的提及。"""
         mentions: list[_Mention] = []
         for s in doc.sentences:
             for m in _scan_mentions(s.text):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
+        covered = {(s.location.page, round(b[1])) for s in doc.sentences for b in s.location.bboxes}
+        for ln in doc.lines():
+            if ln.kind not in ("body", "abstract") or (ln.page, round(ln.bbox[1])) in covered:
+                continue
+            pseudo = Sentence(id="", text=ln.text, kind=ln.kind, section=ln.section,
+                              location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text[:80]))
+            for m in _scan_mentions(ln.text):
+                mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, pseudo))
         return mentions
 
     def _check_figures(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
@@ -215,6 +259,13 @@ class NumberingCheck(Check):
     @staticmethod
     def _locate(doc: PaperDoc, mention: _Mention):
         return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
+
+
+def _fold(text: str) -> str:
+    """去掉重音符号（PDF 中常拆成 “D´ejean”“G¨obel”），便于比较姓氏。"""
+    import unicodedata
+    text = re.sub(r"[´`¨˜ˆ˘˚¸]", "", text)
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
 
 
 def extract_mentions(text: str) -> list[tuple[str, str, list[str]]]:
@@ -305,6 +356,12 @@ def _is_quantifier(text: str, end: int) -> bool:
 
 def _parse_label(text: str, pos: int, kind: str) -> tuple[str, list[str], int] | None:
     m = re.match(rf"\s*({LABEL})", text[pos:])
+    if not m and kind == "table":                                   # IEEE 等期刊的表号：Table I、Tables I–III
+        roman = re.match(r"\s*([IVX]{1,6})(?:\s*[–—-]\s*([IVX]{1,6}))?(?![A-Za-z])", text[pos:])
+        if roman:
+            a, b = roman_to_int(roman.group(1)), roman_to_int(roman.group(2) or "")
+            label = f"{a}-{b}" if a and b and b > a else str(a)
+            return label, [], pos + roman.end()
     if not m:
         return None
     label = m.group(1)

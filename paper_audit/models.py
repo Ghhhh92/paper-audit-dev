@@ -32,7 +32,7 @@ class Location(BaseModel):
 
 
 # 文本行所属的区域
-LineKind = Literal["front", "abstract", "heading", "body", "caption", "references", "table"]
+LineKind = Literal["front", "abstract", "heading", "body", "caption", "references", "table", "figure", "back"]
 
 
 class Line(BaseModel):
@@ -68,6 +68,7 @@ class Reference(BaseModel):
     issue: str = ""
     pages: str = ""                       # 如 "436-444"
     doc_type: str = ""                    # GB/T 7714 文献类型标识：J 期刊、C 会议、M 专著、D 学位论文等
+    numbered: bool = True                 # 参考文献表是否按编号排列（[1]、1.）；著者-出版年制为 False，label 只是序号
     location: Location
 
 

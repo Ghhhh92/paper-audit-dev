@@ -18,7 +18,7 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
     with pymupdf.open(path) as pdf:
         pages = layout.read_document(pdf)
         lines = [ln for p in pages for ln in p.lines]
-        title = regions.mark_regions(lines, layout.body_font_size(lines))
+        title = regions.mark_regions(lines, layout.body_font_size(lines), {p.number: p.height for p in pages})
         page_tables = objects.detect_tables(pdf, lines)
     sents, citations = sentences.build_sentences(lines)
     refs = references.parse_references(lines)

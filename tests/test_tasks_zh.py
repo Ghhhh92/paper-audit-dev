@@ -277,12 +277,14 @@ def test_t13_real_conversion(tmp_path):
 def test_t14_evaluate_fixtures():
     from paper_audit.evaluate import evaluate_paths
     rows = evaluate_paths(sorted(ZH.glob("*.pdf")))
-    assert [r["file"] for r in rows] == ["zh_clean.pdf", "zh_sample.pdf", "zh_thesis_clean.pdf", "zh_thesis_full.pdf",
-                                         "zh_thesis_sample.pdf"]
-    full = rows[3]
+    names = [r["file"] for r in rows]
+    assert names == sorted(names) and {"zh_clean.pdf", "zh_sample.pdf", "zh_thesis_clean.pdf", "zh_thesis_full.pdf",
+                                       "zh_thesis_sample.pdf"} <= set(names)      # 后来新增的样例不影响本测试
+    by_name = {r["file"]: r for r in rows}
+    full = by_name["zh_thesis_full.pdf"]
     assert (full["pages"], full["figures"], full["tables"], full["equations"], full["references"]) == (16, 1, 2, 1, 5)
     assert full["error"] == "" and full["anomalies"] == []
-    assert rows[1]["confirmed"] >= 4 and isinstance(rows[1]["seconds"], float)
+    assert by_name["zh_sample.pdf"]["confirmed"] >= 4 and isinstance(by_name["zh_sample.pdf"]["seconds"], float)
 
 
 def test_t14_anomalies_and_errors(tmp_path):

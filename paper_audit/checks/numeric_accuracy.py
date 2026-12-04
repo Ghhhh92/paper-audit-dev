@@ -7,6 +7,7 @@
     change_mismatch         确认问题/疑似问题  重要/一般  变化幅度与重新计算的结果不符
     pp_written_as_percent   提示               一般      数值等于百分点差，却写成“提高 x%”
     table_total_mismatch    确认问题           重要      表格合计行与各数据行之和不符
+    table_number_malformed  疑似问题           一般      表格中数值格式异常：同列都是 0.xxxx，某格写成 08630（漏写小数点）
 
     “n/N (x%)” 分母写明了，算错即确认问题。
     “n (x%)” 的分母要从句中找（“of the 120 …”“共 120 例”）：同一句中另有一个 “n (x%)” 用这个分母算是对的，
@@ -112,6 +113,7 @@ class NumericAccuracyCheck(Check):
                 findings += found
                 checked += n
         findings += self._check_table_totals(doc)
+        findings += self._check_number_format(doc)
         summary = f"核算了 {checked} 处数值，发现 {len(findings)} 处不符。"
         return CheckOutcome(findings=findings, summary=summary)
 
@@ -327,6 +329,40 @@ class NumericAccuracyCheck(Check):
         )], 1
 
     # ---- 表格合计 -----------------------------------------------------------
+
+    def _check_number_format(self, doc: PaperDoc) -> list[Finding]:
+        """表格同一列的数值格式应一致：同列至少 3 格是 “0.dddd”，某格却是 “0dddd”（漏写小数点）或 “0.dd.dd”。"""
+        findings: list[Finding] = []
+        for table in doc.tables:
+            if not table.rows or len(table.rows) < 4:
+                continue
+            header = table.rows[0]
+            for col in range(1, len(header)):
+                cells = [(r, table.rows[r][col].strip()) for r in range(1, len(table.rows)) if col < len(table.rows[r])]
+                decimals = [len(m.group(1)) for _, text in cells if (m := re.fullmatch(r"\d\.(\d+)", text))]
+                if len(decimals) < 3:
+                    continue
+                places = max(set(decimals), key=decimals.count)
+                for r, text in cells:
+                    bad = re.fullmatch(rf"0\d{{{places}}}", text) or re.fullmatch(r"\d+\.\d+\.\d+", text)
+                    if not bad:
+                        continue
+                    suggestion = f"0.{text[1:]}" if text.startswith("0") and "." not in text else ""
+                    bbox = table.cell_bboxes[r][col] if r < len(table.cell_bboxes) and col < len(table.cell_bboxes[r]) else None
+                    name = f"表 {table.label}" if table.label else "表格"
+                    row_name = table.rows[r][0].strip() or f"第 {r + 1} 行"
+                    column = header[col].strip() or f"第 {col + 1} 列"
+                    examples = "、".join(t for _, t in cells if re.fullmatch(r"\d\.\d+", t))[:40]
+                    findings.append(self.finding(
+                        Status.SUSPECTED, "table_number_malformed",
+                        f"{name} “{row_name} / {column}” 的 “{text}” 格式异常" + (f"，疑似应为 {suggestion}" if suggestion else ""),
+                        severity=Severity.MINOR,
+                        message=f"同列其他数值都是 x.{'d' * places} 格式，这一格疑似漏写或多写了小数点，请核对原始数据。",
+                        location=Location(page=table.page or 1, bboxes=[bbox] if bbox else table.location.bboxes,
+                                          quote=text),
+                        computation=f"同列数值：{examples}；本格为 {text}",
+                    ))
+        return findings
 
     def _check_table_totals(self, doc: PaperDoc) -> list[Finding]:
         findings: list[Finding] = []

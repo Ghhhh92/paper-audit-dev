@@ -41,7 +41,29 @@ FULL_SUPERLATIVE_RE = re.compile(
     re.I,
 )
 # 不带“所有”的最优说法：只点名某个数据集时，需要检查该列
-BEST_SUPERLATIVE_RE = re.compile(r"最优|最好|最佳|最高|最低|\bbest\b|\bhighest\b|\blowest\b", re.I)
+BEST_SUPERLATIVE_RE = re.compile(
+    r"最优|最好|最佳|最高|最低|最大|最小|最少|(?:高于|低于|优于|超过|好于)(?:其他|其它|所有|其余)|"
+    r"\bbest\b|\bhighest\b|\blowest\b|\b(?:higher|lower|better)\s+than\s+(?:all|any)\b", re.I)
+# 说法本身带方向：“最高/高于其他” 查最大值，“最低/低于其他” 查最小值；“最优/优于” 看指标方向
+MAX_WORDS_RE = re.compile(r"最高|最大|最多|(?:高于|超过)(?:其他|其它|所有|其余)|highest|largest|higher\s+than", re.I)
+MIN_WORDS_RE = re.compile(r"最低|最小|最少|低于(?:其他|其它|所有|其余)|lowest|smallest|lower\s+than", re.I)
+# 越小越好的指标（虚警率、错误率、误差、损失、时间、参数量……）；表头带 ↓ 也算
+LOWER_BETTER_RE = re.compile(
+    r"↓|虚警|误检|漏检|错误|误差|损失|偏差|时间|耗时|延迟|时延|参数量|计算量|内存|显存|能耗|功耗|"
+    r"\b(?:loss|error|err|far|fpr|fnr|eer|wer|cer|ter|mse|rmse|mae|mape|perplexity|ppl|latency|time|runtime|"
+    r"params?|parameters|flops|macs|memory|fid|kid|lpips|bpd|nll|miss\s+rate|false\s+alarm)\b", re.I)
+# 提出本文方法时的说法，用来认出本文方法的名字（“所提MFF检测器”“提出一种……（MFF）”“we propose TableFormer”）
+PROPOSE_BEFORE_RE = re.compile(
+    r"(?:所提(?:出)?的?|本文(?:提出的|所提的?)?|提出(?:了)?(?:一种|一个)?[^，。；]{0,24}?[（(]?|"
+    r"we\s+(?:propose|present|introduce)[^.]{0,40}?|the\s+proposed|\bour|named|called|dubbed|termed)\s*$", re.I)
+# 指标名：表格的列是数据集或条件（如 HH/HV/VV/VH 四种极化）、指标只写在表注里时，靠它把说法对应到表格
+METRIC_TERM_RE = re.compile(
+    r"检测概率|虚警率|虚警概率|准确率|正确率|识别率|精度|精确率|召回率|查全率|查准率|错误率|误差|误检率|漏检率|"
+    r"成功率|损失|耗时|运行时间|"
+    r"\b(?:accuracy|precision|recall|f1(?:-score)?|error\s+rate|error|auc|map|miou|iou|bleu|rouge|psnr|ssim|"
+    r"detection\s+probability|false\s+alarm\s+rate|latency|runtime)\b", re.I)
+ALL_WORD_RE = re.compile(r"均|都|全部|一致|all\b|every\b|each\b|consistently", re.I)
+DECIMAL_RE = re.compile(r"(?<![\d.])(\d+\.\d{2,})(?![\d.%])")
 OURS_ROW_RE = re.compile(
     r"^(?:ours|our\s+method|our\s+model|proposed(?:\s+method|\s+model)?|本文方法|本文模型|本文|本方法|"
     r"所提方法|我们的方法)$|[(（]\s*(?:ours|本文|本文方法)\s*[)）]",
@@ -71,6 +93,7 @@ class ResultConsistencyCheck(Check):
         if not tables:
             return self.not_applicable("没有识别到结果表格")
 
+        self.proposed = _proposed_names(doc, tables)
         findings, claims = self._text_vs_table(doc, tables)
         findings += self._superlatives(doc, tables)
         summary = f"比对 {claims} 个正文结果数值，发现 {len(findings)} 处疑似不一致。"
@@ -81,17 +104,19 @@ class ResultConsistencyCheck(Check):
     def _text_vs_table(self, doc, tables) -> tuple[list, int]:
         findings = []
         claims = 0
+        proposed = self.proposed
         columns = _column_names(tables)
-        methods = _method_names(tables)
+        methods = _method_names(tables, proposed)
         for s in doc.sentences:
-            for m, method, column in _claims(s.text, columns, methods):
-                matches = _matching_cells(tables, method, column)
+            for m, method, column in _claims(s.text, columns, methods, proposed):
+                matches = _matching_cells(tables, method, column, proposed)
                 if len(matches) != 1:
                     continue
                 claims += 1
                 raw = m.group(1)
+                shown = raw + ("%" if m.group(0).rstrip().endswith("%") else "")
                 table, row, col_index, cell = matches[0]
-                if within_rounding(to_decimal(cell), raw):
+                if _same_value(cell, raw, percent=shown.endswith("%")):
                     continue
                 row_label = table.rows[row][0].strip()
                 name = f"表 {table.label}" if table.label else "表格"
@@ -106,73 +131,67 @@ class ResultConsistencyCheck(Check):
                 )
                 findings.append(self.finding(
                     Status.SUSPECTED, "text_table_mismatch",
-                    f"{where}中的 {raw}% 与{name} “{row_label} / {table.rows[0][col_index].strip()}” 的 {cell} 不一致",
+                    f"{where}中的 {shown} 与{name} “{row_label} / {table.rows[0][col_index].strip()}” 的 {cell} 不一致",
                     severity=Severity.MAJOR,
                     message="数值与表格单元格的对应关系由规则推断，请人工确认是否为同一实验设置。",
                     location=locate_text(doc, m.group(0), page=s.location.page) or s.location,
                     evidence=[Evidence(label=f"{name}单元格", text=cell, location=cell_location)],
-                    computation=f"{name} 中 {row_label} / {table.rows[0][col_index].strip()} = {cell}，文中为 {raw}%",
+                    computation=f"{name} 中 {row_label} / {table.rows[0][col_index].strip()} = {cell}，文中为 {shown}",
                 ))
         return findings, claims
 
     def _superlatives(self, doc, tables) -> list:
+        """“最优”类表述与表格是否矛盾。
+
+        每个说法只检查它所在分句点名的列（没有点名时看前面最近的分句）；“在所有数据集上均优于”检查全部列。
+        方向：“最高/高于其他” 查最大值，“最低/低于其他” 查最小值，“最优/优于” 按指标方向
+        （虚警率、错误率、损失、时间等越小越好）。
+        """
         findings = []
-        methods = _method_names(tables)
+        proposed = self.proposed
+        methods = _method_names(tables, proposed)
         columns = _column_names(tables)
         for s in doc.sentences:
-            if not OURS_RE.search(s.text):
+            text = s.text
+            if not _ours_spans(text, proposed):
                 continue
-            full = FULL_SUPERLATIVE_RE.search(s.text)
-            best = full or BEST_SUPERLATIVE_RE.search(s.text)
-            if not best:
-                continue
-            if _subject_is_other(s.text, best.start(), methods):
-                continue
-
-            mentioned = [name for _, _, name in _mentions(s.text, columns)]
-            if full:
-                # “在所有/各数据集上”即使前面点了某个数据集，也要检查该表的每一列
-                selected = [t for t in tables if not mentioned or
-                            any(name.strip() in mentioned for name in t.rows[0][1:])]
-                check_all_columns = True
-                wanted = mentioned
-            elif mentioned:
-                selected = tables
-                check_all_columns = False
-                wanted = mentioned
-            else:
-                continue        # 只说了“最优”但没点名数据集：无法确定该查哪一列
-
+            mentioned = _mentions(text, columns)
+            clauses = _clauses(text)
+            claims = []                     # (说法, 要查的列名或 None 表示全部列, 是否全面最优)
+            full = FULL_SUPERLATIVE_RE.search(text)
+            if full and not _subject_is_other(text, full.start(), methods, proposed):
+                claims.append((full, [name for _, _, name in mentioned] or None, True))
+            elif not full:
+                for best in BEST_SUPERLATIVE_RE.finditer(text):
+                    if _subject_is_other(text, best.start(), methods, proposed):
+                        continue
+                    wanted = _columns_near(best.start(), mentioned, clauses)
+                    if wanted:
+                        claims.append((best, wanted, False))
+                        continue
+                    # 分句没点名列，但点名了表注中的指标并说“均……最高”：查该表的全部列
+                    a, b = clauses[_clause_index(best.start(), clauses)]
+                    metric = METRIC_TERM_RE.search(text, a, b)
+                    if metric and ALL_WORD_RE.search(text, a, b):
+                        claims.append((best, ("metric", metric.group(0)), True))
             violation = None
-            for table in selected:
-                ours_row = _ours_row(table)
-                if ours_row is None or not table.rows:
-                    continue
-                header = table.rows[0]
-                for col in range(1, len(header)):
-                    if not check_all_columns and header[col].strip() not in wanted:
-                        continue
-                    ours_value = _cell_number(table, ours_row, col)
-                    if ours_value is None:
-                        continue
-                    for row in range(1, len(table.rows)):
-                        if row == ours_row:
-                            continue
-                        value = _cell_number(table, row, col)
-                        if value is not None and value > ours_value:
-                            violation = (table, row, col, ours_value, value, bool(full))
-                            break
-                    if violation:
-                        break
+            for word, wanted, is_full in claims:
+                if isinstance(wanted, tuple):
+                    subset = [t for t in tables if wanted[1].lower() in (t.caption or "").lower()]
+                    if len(subset) != 1:
+                        continue          # 指标对应不到唯一的表，不判断
+                    violation = self._find_violation(subset, word.group(0), None, True, proposed, metric=wanted[1])
+                else:
+                    violation = self._find_violation(tables, word.group(0), wanted, is_full, proposed)
                 if violation:
                     break
             if not violation:
                 continue
 
-            table, row, col, ours_value, value, is_full = violation
+            table, row, col, ours_value, value, is_full, lower = violation
             column = table.rows[0][col].strip() or f"第 {col + 1} 列"
             other = table.rows[row][0].strip() or f"第 {row + 1} 行"
-            ours = table.rows[_ours_row(table)][0].strip()
+            ours = table.rows[_ours_row(table, proposed)][0].strip()
             bbox = None
             if row < len(table.cell_bboxes) and col < len(table.cell_bboxes[row]):
                 bbox = table.cell_bboxes[row][col]
@@ -182,12 +201,17 @@ class ResultConsistencyCheck(Check):
                 quote=table.rows[row][col],
             )
             name = f"表 {table.label}" if table.label else "表格"
-            prefix = "在所有数据集上最优" if is_full else f"在 {column} 上最优"
+            if isinstance(is_full, str):
+                prefix = f"{is_full}均为最{'低' if lower else '高'}"
+            else:
+                prefix = "在所有数据集上最优" if is_full else f"在 {column} 上最优"
+            relation = "低于" if lower else "高于"
             findings.append(self.finding(
                 Status.SUSPECTED, "superlative_contradicted",
-                f"“{prefix}”与{name}不符：{column} 上 {other}（{value}）高于本文方法（{ours_value}）",
+                f"“{prefix}”与{name}不符：{column} 上 {other}（{value}）{relation}本文方法（{ours_value}）",
                 severity=Severity.MAJOR,
-                message="表述可能指其他表格或其他设置，请人工确认。",
+                message="表述可能指其他表格或其他设置，请人工确认。"
+                        + ("该列按“越小越好”判断。" if lower else ""),
                 location=locate_text(doc, s.text[:80], page=s.location.page) or s.location,
                 evidence=[Evidence(label=f"{name}单元格", text=table.rows[row][col],
                                    location=evidence_location)],
@@ -195,12 +219,91 @@ class ResultConsistencyCheck(Check):
             ))
         return findings
 
+    @staticmethod
+    def _find_violation(tables, word: str, wanted, is_full: bool, proposed, metric: str = ""):
+        """找第一个反例：(表, 行, 列, 本文值, 反例值, 是否全面最优, 是否越小越好)。metric：表注中的指标名，决定方向。"""
+        for table in tables:
+            ours_row = _ours_row(table, proposed)
+            if ours_row is None or not table.rows:
+                continue
+            header = table.rows[0]
+            if is_full and wanted and not any(h.strip() in wanted for h in header[1:]):
+                continue
+            for col in range(1, len(header)):
+                if not is_full and header[col].strip() not in wanted:
+                    continue
+                if MAX_WORDS_RE.search(word):
+                    lower = False
+                elif MIN_WORDS_RE.search(word):
+                    lower = True
+                else:
+                    lower = bool(LOWER_BETTER_RE.search(metric or header[col]))
+                ours_value = _cell_number(table, ours_row, col)
+                if ours_value is None:
+                    continue
+                for row in range(1, len(table.rows)):
+                    if row == ours_row:
+                        continue
+                    value = _cell_number(table, row, col)
+                    if value is not None and (value < ours_value if lower else value > ours_value):
+                        return table, row, col, ours_value, value, (metric or is_full), lower
+        return None
 
-def _ours_row(table) -> int | None:
-    for row in range(1, len(table.rows)):
-        if table.rows[row] and OURS_ROW_RE.search(_row_label(table.rows[row][0])):
-            return row
-    return None
+
+def _ours_row(table, proposed=()) -> int | None:
+    """本文方法所在行：行名是 “Ours/本文方法” 一类，或者是正文中认出的本文方法名（如 “MFF”）。"""
+    names = {p.lower() for p in proposed}
+    rows = [row for row in range(1, len(table.rows))
+            if table.rows[row] and (OURS_ROW_RE.search(_row_label(table.rows[row][0]))
+                                    or _row_label(table.rows[row][0]).lower() in names)]
+    return rows[0] if len(rows) == 1 else None      # 本文方法占多行（按数据集分组的表）时不确定比哪一行，不比
+
+
+def _ours_spans(text: str, proposed=()) -> list[tuple[int, int, str]]:
+    """句子中指代本文方法的位置：“本文方法”“our method” 等说法，以及本文方法的名字。"""
+    spans = [(m.start(), m.end(), "ours") for m in OURS_RE.finditer(text)]
+    spans += [(a, b, "ours") for a, b, _ in _mentions(text, list(proposed))]
+    return sorted(spans)
+
+
+def _proposed_names(doc, tables) -> tuple[str, ...]:
+    """从正文中认出本文方法的名字：表格行名在 “所提/本文/提出一种……（X）/we propose/our X/X (ours)” 后面出现。"""
+    labels = set()
+    for t in tables:
+        for row in t.rows[1:]:
+            label = _row_label(row[0]) if row else ""
+            if len(label) >= 2 and not NUMBER_RE.fullmatch(label) and not OURS_ROW_RE.search(label):
+                labels.add(label)
+    found = []
+    texts = [s.text for s in doc.sentences]
+    for label in sorted(labels, key=len, reverse=True):
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])", re.I)
+        for t in texts:
+            if any(PROPOSE_BEFORE_RE.search(t[max(0, m.start() - 60):m.start()])
+                   or re.match(r"\s*[(（]\s*(?:ours|本文)", t[m.end():m.end() + 12], re.I)
+                   for m in pattern.finditer(t)):
+                found.append(label)
+                break
+    return tuple(found)
+
+
+def _columns_near(position: int, mentioned, clauses) -> list[str]:
+    """说法所在分句点名的列；没有时取前面最近一个点名了列的分句。"""
+    ci = _clause_index(position, clauses)
+    for j in range(ci, -1, -1):
+        a, b = clauses[j]
+        names = [name for s0, e0, name in mentioned if a <= s0 and e0 <= b]
+        if names:
+            return names
+    return []
+
+
+def _same_value(cell: str, raw: str, percent: bool) -> bool:
+    """单元格与文中数值是否一致（按原文小数位）；允许一边写 0.987、一边写 98.7(%)。"""
+    value = to_decimal(cell)
+    if within_rounding(value, raw):
+        return True
+    return within_rounding(value * 100, raw) or within_rounding(value / 100, raw)
 
 
 def _row_label(text: str) -> str:
@@ -213,11 +316,11 @@ def _column_names(tables) -> list[str]:
                   key=len, reverse=True)
 
 
-def _method_names(tables) -> list[str]:
+def _method_names(tables, proposed=()) -> list[str]:
     """表格中对比方法的行名（不含本文方法行），用于判断数值说的是哪个方法。"""
     names = set()
     for t in tables:
-        ours = _ours_row(t)
+        ours = _ours_row(t, proposed)
         for row in range(1, len(t.rows)):
             label = _row_label(t.rows[row][0]) if t.rows[row] else ""
             if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label):
@@ -235,18 +338,21 @@ def _mentions(text: str, names: list[str]) -> list[tuple[int, int, str]]:
     return sorted(found)
 
 
-def _subject_is_other(text: str, position: int, methods: list[str]) -> bool:
+def _subject_is_other(text: str, position: int, methods: list[str], proposed=()) -> bool:
     """“ViT在BloodCell上最优”说的是对比方法，不能拿来核对本文方法。"""
-    spans = _mentions(text, methods) + [(m.start(), m.end(), "ours") for m in OURS_RE.finditer(text)]
+    spans = _mentions(text, methods) + _ours_spans(text, proposed)
     spans.sort()
     before = [span for span in spans if span[1] <= position]
     return bool(before) and before[-1][2] != "ours"
 
 
-def _claims(text: str, columns: list[str], methods: list[str]):
-    """找出句子中可以与表格比较的结果数值：[(数值的匹配, 方法, 列名)]，方法为 "ours" 或对比方法的行名。"""
+def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
+    """找出句子中可以与表格比较的结果数值：[(数值的匹配, 方法, 列名)]，方法为 "ours" 或对比方法的行名。
+
+    数值是百分数，或至少两位小数的数（“检测概率为0.9870”）。
+    """
     col_spans = _mentions(text, columns)
-    method_spans = _mentions(text, methods) + [(m.start(), m.end(), "ours") for m in OURS_RE.finditer(text)]
+    method_spans = _mentions(text, methods) + _ours_spans(text, proposed)
     method_spans.sort()
     taken = [(a, b) for a, b, _ in col_spans + method_spans]
 
@@ -255,16 +361,18 @@ def _claims(text: str, columns: list[str], methods: list[str]):
 
     numbers = [m for m in NUMBER_RE.finditer(text) if outside(m)]
     percents = [m for m in PERCENT_RE.finditer(text) if outside(m)]
+    decimals = [m for m in DECIMAL_RE.finditer(text) if outside(m)]
     clauses = _clauses(text)
     cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
     out = []
-    for m in percents:
+    values = sorted(percents + decimals, key=lambda x: x.start())
+    for m in values:
         if _is_delta(text, m):
             continue
         method = _method_for(m, method_spans, clauses)
         if method is None:
             continue
-        column = _column_for(m, text, col_spans, numbers, percents, clauses, cjk)
+        column = _column_for(m, text, col_spans, numbers, values, clauses, cjk)
         if column is not None:
             out.append((m, method, column))
     return out
@@ -329,14 +437,14 @@ def _column_for(m, text, col_spans, numbers, percents, clauses, cjk) -> str | No
     return None
 
 
-def _matching_cells(tables, method: str, column: str):
+def _matching_cells(tables, method: str, column: str, proposed=()):
     """方法所在行与列名对应的单元格；method 为 "ours" 时取本文方法行。"""
     matches = []
     for table in tables:
         if not table.rows:
             continue
         if method == "ours":
-            row = _ours_row(table)
+            row = _ours_row(table, proposed)
         else:
             row = next((r for r in range(1, len(table.rows))
                         if table.rows[r] and _row_label(table.rows[r][0]).lower() == method.lower()), None)
