@@ -18,6 +18,7 @@ from decimal import Decimal
 
 from ..models import Evidence, Location, Severity, Status
 from ..parser import locate_text
+from ..parser.text import canonical_label
 from ._numbers import to_decimal, within_rounding
 from .base import Check, CheckContext, CheckOutcome, register
 
@@ -107,9 +108,10 @@ class ResultConsistencyCheck(Check):
         proposed = self.proposed
         columns = _column_names(tables)
         methods = _method_names(tables, proposed)
-        for s in doc.sentences:
+        for index, s in enumerate(doc.sentences):
+            scope = _referenced_tables(doc.sentences, index, tables) or tables   # 句子（或上一句）点名了表格时只查那几张
             for m, method, column in _claims(s.text, columns, methods, proposed):
-                matches = _matching_cells(tables, method, column, proposed)
+                matches = _matching_cells(scope, method, column, proposed)
                 if len(matches) != 1:
                     continue
                 claims += 1
@@ -151,10 +153,11 @@ class ResultConsistencyCheck(Check):
         proposed = self.proposed
         methods = _method_names(tables, proposed)
         columns = _column_names(tables)
-        for s in doc.sentences:
+        for index, s in enumerate(doc.sentences):
             text = s.text
             if not _ours_spans(text, proposed):
                 continue
+            scope = _referenced_tables(doc.sentences, index, tables) or tables   # 句子（或上一句）点名了表格时只查那几张
             mentioned = _mentions(text, columns)
             clauses = _clauses(text)
             claims = []                     # (说法, 要查的列名或 None 表示全部列, 是否全面最优)
@@ -177,12 +180,12 @@ class ResultConsistencyCheck(Check):
             violation = None
             for word, wanted, is_full in claims:
                 if isinstance(wanted, tuple):
-                    subset = [t for t in tables if wanted[1].lower() in (t.caption or "").lower()]
+                    subset = [t for t in scope if wanted[1].lower() in (t.caption or "").lower()]
                     if len(subset) != 1:
                         continue          # 指标对应不到唯一的表，不判断
                     violation = self._find_violation(subset, word.group(0), None, True, proposed, metric=wanted[1])
                 else:
-                    violation = self._find_violation(tables, word.group(0), wanted, is_full, proposed)
+                    violation = self._find_violation(scope, word.group(0), wanted, is_full, proposed)
                 if violation:
                     break
             if not violation:
@@ -248,6 +251,26 @@ class ResultConsistencyCheck(Check):
                     if value is not None and (value < ours_value if lower else value > ours_value):
                         return table, row, col, ours_value, value, (metric or is_full), lower
         return None
+
+
+TABLE_MENTION_RE = re.compile(r"(?:表|Table|Tab\.)\s*([A-Z]?\d+(?:[.\-–]\d+)?|[IVX]+\b)")
+
+
+def _referenced_tables(sentences, index: int, tables) -> list:
+    """句子点名的表格（“从表5可以看到……”）；句子没点名时看同一段的上一句（“……结果如表5所示。”）。"""
+    by_label = {canonical_label(t.label): t for t in tables if t.label}
+    for k in (index, index - 1):
+        if k < 0:
+            break
+        if k < index and (sentences[k].location.page != sentences[index].location.page
+                          or sentences[k].section != sentences[index].section):
+            break
+        found = [by_label[label] for label in dict.fromkeys(canonical_label(m.group(1))
+                                                              for m in TABLE_MENTION_RE.finditer(sentences[k].text))
+                 if label in by_label]
+        if found:
+            return found
+    return []
 
 
 def _ours_row(table, proposed=()) -> int | None:
@@ -471,7 +494,11 @@ def _cell_number(table, row: int, col: int) -> Decimal | None:
     if row >= len(table.rows) or col >= len(table.rows[row]):
         return None
     text = table.rows[row][col].strip()
-    return to_decimal(text) if re.fullmatch(r"\d+(?:\.\d+)?", text) else None
+    # “08630” 这类以 0 开头的多位整数是漏写小数点的排印错误（numeric_accuracy 会单独报告），
+    # 不能当成 8630 参与比较，否则会派生出 “某方法高于本文方法” 的误报
+    if not re.fullmatch(r"\d+(?:\.\d+)?", text) or re.fullmatch(r"0\d+", text):
+        return None
+    return to_decimal(text)
 
 
 def _where(sentence) -> str:

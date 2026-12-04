@@ -17,11 +17,14 @@ import re
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Optional
 
 import pymupdf
 
 from ..models import BBox, Line, Page
 from .text import is_cjk, normalize_text, tighten_cjk_spaces
+
+DENSE_DRAWINGS = 3000   # 一页矢量图形超过这个数（散点图、密集曲线），按“密集页”处理
 
 
 @dataclass
@@ -64,14 +67,24 @@ class _Row:
 # 入口
 # ---------------------------------------------------------------------------
 
-def read_document(pdf: pymupdf.Document) -> list[Page]:
-    """读出所有页面的视觉行（按阅读顺序），去掉页眉页脚，并分好段落。"""
+def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list]] = None) -> list[Page]:
+    """读出所有页面的视觉行（按阅读顺序），去掉页眉页脚，并分好段落。
+
+    dense_drawings：传入一个字典时，矢量图形特别多的页（见 DENSE_DRAWINGS）的图形列表会存进去
+    （页码 → 列表），供表格检测复用，避免同一页的几万个图形读两遍。
+    """
     pages = [Page(number=i + 1, width=pg.rect.width, height=pg.rect.height) for i, pg in enumerate(pdf)]
     all_rows = [_merge_rows(_fragments(pg), pg.rect.width) for pg in pdf]
     _drop_running_lines(all_rows, [p.height for p in pages])
     next_block = 0
     for page, pg, rows in zip(pages, pdf, all_rows):
-        figure_rows = _rows_in_figures(rows, _figure_regions(pg))
+        try:
+            drawings = pg.get_drawings()
+        except Exception:
+            drawings = []
+        if dense_drawings is not None and len(drawings) > DENSE_DRAWINGS:
+            dense_drawings[page.number] = drawings
+        figure_rows = _rows_in_figures(rows, _figure_regions(pg, drawings))
         ordered, columns = _reading_order(rows, page.width)
         page.lines, next_block = _paragraphs(ordered, columns, page.number, next_block, figure_rows)
     return pages
@@ -258,10 +271,11 @@ def _belongs_to(frag: _Frag, row: _Row, mid: float) -> bool:
 # 3. 图内文字
 # ---------------------------------------------------------------------------
 
-def _figure_regions(pg: pymupdf.Page) -> list[pymupdf.Rect]:
+def _figure_regions(pg: pymupdf.Page, drawings: Optional[list] = None) -> list[pymupdf.Rect]:
     """页面上的图：图片，以及成团的矢量图形（坐标轴、曲线、示意图）。
 
     只由水平线（三线表、分数线、页眉线）或细长横竖线（表格边框）组成的图形团不算图。
+    drawings：已经读出的 pg.get_drawings() 结果（不传则在这里读）。
     """
     page_area = pg.rect.width * pg.rect.height
     boxes: list[pymupdf.Rect] = []
@@ -273,15 +287,23 @@ def _figure_regions(pg: pymupdf.Page) -> list[pymupdf.Rect]:
         r = pymupdf.Rect(info["bbox"]) & pg.rect
         if r.width >= 30 and r.height >= 30 and r.width * r.height < 0.8 * page_area:
             boxes.append(r)
+    if drawings is None:
+        try:
+            drawings = pg.get_drawings()
+        except Exception:
+            drawings = []
+    rects = [pymupdf.Rect(d["rect"]) for d in drawings]
     try:
-        drawings = pg.get_drawings()
-        clusters = pg.cluster_drawings(drawings=drawings) if drawings else []
+        if len(drawings) > DENSE_DRAWINGS:     # 几万个散点：PyMuPDF 的聚类要好几秒，改用网格聚类
+            clusters = _grid_clusters(rects)
+        else:
+            clusters = pg.cluster_drawings(drawings=drawings) if drawings else []
     except Exception:
-        drawings, clusters = [], []
+        clusters = []
     for c in clusters:
         if c.width < 40 or c.height < 25 or c.width * c.height > 0.8 * page_area:
             continue
-        items = [d for d in drawings if pymupdf.Rect(d["rect"]).intersects(c)]
+        items = [d for d, r in zip(drawings, rects) if r.intersects(c)]
         if _lines_only(items):
             continue
         boxes.append(pymupdf.Rect(c))
@@ -295,6 +317,42 @@ def _figure_regions(pg: pymupdf.Page) -> list[pymupdf.Rect]:
         else:
             merged.append(pymupdf.Rect(b))
     return merged
+
+
+def _grid_clusters(rects: list[pymupdf.Rect], tolerance: float = 3.0, cell: float = 6.0) -> list[pymupdf.Rect]:
+    """把相距不超过约 tolerance 的图形聚成团（网格 + 并查集，线性时间），返回各团的外框。
+
+    与 PyMuPDF 的 cluster_drawings 作用相同，用在图形特别多的页上。
+    """
+    parent = list(range(len(rects)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner: dict[tuple[int, int], int] = {}
+    for i, r in enumerate(rects):
+        gx0, gx1 = int((r.x0 - tolerance) // cell), int((r.x1 + tolerance) // cell)
+        gy0, gy1 = int((r.y0 - tolerance) // cell), int((r.y1 + tolerance) // cell)
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 20000:      # 整页大小的底框：不参与聚类
+            continue
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                j = owner.setdefault((gx, gy), i)
+                if j != i:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+    groups: dict[int, pymupdf.Rect] = {}
+    for i, r in enumerate(rects):
+        root = find(i)
+        if root in groups:
+            groups[root].include_rect(r)
+        else:
+            groups[root] = pymupdf.Rect(r)
+    return list(groups.values())
 
 
 def _lines_only(items: list[dict]) -> bool:
@@ -390,17 +448,62 @@ def _reading_order(rows: list[_Row], page_width: float) -> tuple[list[tuple[_Row
 
     first_y = min((r.bbox[1] for r, c in cols if c >= 0), default=0)
     last_y = max((r.bbox[3] for r, c in cols if c >= 0), default=0)
+    breaks = _band_breaks(cols, first_y, last_y)
 
     def key(rc: tuple[_Row, int]) -> tuple:
         r, c = rc
         y = r.bbox[1]
         if c == -1:
-            return (0 if y < first_y else 3 if y > last_y - 1 else 1, y)   # 栏中间的跨栏内容（如通栏表格）随左栏
-        return (1 + c, y)
+            if y < first_y:
+                return (0, 0, 0, y)
+            if y > last_y - 1:
+                return (3, 0, 0, y)
+            band = sum(1 for b in breaks if b < y - 0.5)
+            if any(abs(b - y) <= 0.5 for b in breaks):
+                return (1, band, 2, y)       # 分隔行：排在本带左右两栏之后、下一带之前
+            return (1, band, 0, y)           # 栏中间其他跨栏内容（如通栏表格的行）随本带左栏
+        band = sum(1 for b in breaks if b <= y + 0.5)
+        return (1, band, c, y)
 
     ordered = sorted(cols, key=key)
     bounds = {c: _bounds([r for r, cc in cols if cc == c]) for c in (-1, 0, 1) if any(cc == c for _, cc in cols)}
     return ordered, bounds
+
+
+_BAND_HEADING_RE = re.compile(r"^(?:作者简介|作者介绍|作者信息|通讯作者简介|aboutthe?authors?|authorbiograph(?:y|ies)|biograph(?:y|ies))[:：]?$",
+                              re.I)
+
+
+def _band_breaks(cols: list[tuple[_Row, int]], first_y: float, last_y: float) -> list[float]:
+    """双栏页中间的分隔行（返回其上沿 y）。
+
+    例：上半页双栏参考文献，中间一个居中的通栏标题“作 者 简 介”，下半页双栏作者简介。
+    阅读顺序应是：上半左栏 → 上半右栏 → 标题 → 下半左栏 → 下半右栏。
+    只有左右两栏在它上方、下方都有内容，且同一高度上没有任何栏内的行时才算分隔
+    （左栏某行略微超出中线也会被判为跨栏，但它旁边有右栏的行，不是分隔）。
+    """
+    left = [r.bbox for r, c in cols if c == 0]
+    right = [r.bbox for r, c in cols if c == 1]
+    breaks: list[float] = []
+    for r, c in cols:
+        if c != -1 or not (first_y <= r.bbox[1] <= last_y - 1):
+            continue
+        top, bottom = r.bbox[1], r.bbox[3]
+        if any(min(b[3], bottom) - max(b[1], top) > 1 for b in left + right):
+            continue
+        if all(any(b[3] <= top + 1 for b in side) and any(b[1] >= bottom - 1 for b in side) for side in (left, right)):
+            breaks.append(top)
+    # 栏内的文末标题（“作 者 简 介” 居中在左栏上方，下面另起一个双栏区）：另一栏同一高度是空白时，从这里横切
+    for r, c in cols:
+        if c not in (0, 1) or not _BAND_HEADING_RE.match(re.sub(r"\s+", "", r.text())):
+            continue
+        top = r.bbox[1]
+        this_side, other_side = (left, right) if c == 0 else (right, left)
+        if any(b[1] < top - 1 < b[3] for b in other_side):          # 另一栏这一高度上有行：不是分区
+            continue
+        if any(b[3] <= top + 1 for b in this_side if b != r.bbox) and any(b[3] <= top + 1 for b in other_side):
+            breaks.append(top)
+    return sorted(set(breaks))
 
 
 def _continue_spanning(cols: list[tuple[_Row, int]]) -> list[tuple[_Row, int]]:

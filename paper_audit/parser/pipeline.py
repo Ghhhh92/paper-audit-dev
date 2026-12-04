@@ -16,10 +16,11 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
     """依次：读出视觉行并分段 → 标注区域 → 检测表格区域 → 切句子、找引用 → 参考文献 → 图表公式对象。"""
     path = Path(path)
     with pymupdf.open(path) as pdf:
-        pages = layout.read_document(pdf)
+        dense: dict[int, list] = {}            # 矢量图形特别多的页：版面阶段读出的图形，表格检测复用
+        pages = layout.read_document(pdf, dense)
         lines = [ln for p in pages for ln in p.lines]
         title = regions.mark_regions(lines, layout.body_font_size(lines), {p.number: p.height for p in pages})
-        page_tables = objects.detect_tables(pdf, lines)
+        page_tables = objects.detect_tables(pdf, lines, dense)
     sents, citations = sentences.build_sentences(lines)
     refs = references.parse_references(lines)
     figures, tables, equations = objects.build_objects(lines)
