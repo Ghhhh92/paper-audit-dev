@@ -233,7 +233,6 @@ def client(tmp_path, monkeypatch):
 DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
-@TODO_T13
 def test_t13_docx_upload(client, monkeypatch):
     from paper_audit import convert
 
@@ -248,7 +247,6 @@ def test_t13_docx_upload(client, monkeypatch):
     assert resp.json()["filename"] == "论文.docx" and resp.json()["page_count"] == 3
 
 
-@TODO_T13
 def test_t13_rejects_other_types(client):
     resp = client.post("/api/reviews", files={"file": ("notes.txt", b"hello", "text/plain")})
     assert resp.status_code == 400 and "PDF" in resp.json()["detail"] and "Word" in resp.json()["detail"]
@@ -256,7 +254,6 @@ def test_t13_rejects_other_types(client):
     assert resp.status_code == 400 and "扩展名" in resp.json()["detail"]
 
 
-@TODO_T13
 def test_t13_libreoffice_missing(client, monkeypatch):
     from paper_audit import convert
     monkeypatch.setattr(convert.shutil, "which", lambda name: None)
@@ -264,7 +261,6 @@ def test_t13_libreoffice_missing(client, monkeypatch):
     assert resp.status_code == 400 and "LibreOffice" in resp.json()["detail"]
 
 
-@TODO_T13
 @pytest.mark.skipif(shutil.which("soffice") is None and shutil.which("libreoffice") is None,
                     reason="本机未安装 LibreOffice")
 def test_t13_real_conversion(tmp_path):

@@ -1,9 +1,10 @@
-"""命令行：python -m paper_audit.cli 论文.pdf [--offline] [--json 结果.json] [--checks numbering,numeric_accuracy]"""
+"""命令行：python -m paper_audit.cli 论文.pdf|论文.docx [--offline] [--json 结果.json] [--checks numbering,numeric_accuracy]"""
 
 from __future__ import annotations
 
 import argparse
 import os
+import tempfile
 from pathlib import Path
 
 from .models import STATUS_LABELS
@@ -19,9 +20,25 @@ def main() -> None:
     if args.offline:
         os.environ["PA_OFFLINE"] = "1"
 
+    suffix = args.pdf.suffix.lower()
+    if suffix not in {".pdf", ".docx", ".doc"}:
+        parser.error("目前只支持 PDF 和 Word（.docx/.doc）文件")
+
     from .review import review_pdf   # 设置好环境变量后再导入，config 才能读到
 
-    result, doc = review_pdf(args.pdf, check_ids=args.checks.split(",") if args.checks else None)
+    temp_dir = None
+    pdf_path = args.pdf
+    if suffix in {".docx", ".doc"}:
+        from . import convert
+        temp_dir = tempfile.TemporaryDirectory()
+        try:
+            pdf_path = convert.to_pdf(args.pdf, Path(temp_dir.name))
+        except convert.ConversionError as exc:
+            temp_dir.cleanup()
+            parser.error(str(exc))
+
+    result, doc = review_pdf(pdf_path, filename=args.pdf.name,
+                             check_ids=args.checks.split(",") if args.checks else None)
     print(f"{doc.filename}：{doc.page_count} 页，{len(doc.sentences)} 句，{len(doc.references)} 条参考文献\n")
     for run in result.checks:
         mark = {"done": "✓", "failed": "✗", "not_implemented": "·"}[run.status]
@@ -35,6 +52,8 @@ def main() -> None:
     if args.json:
         args.json.write_text(result.model_dump_json(indent=1), encoding="utf-8")
         print(f"\n结果已保存到 {args.json}")
+    if temp_dir is not None:
+        temp_dir.cleanup()
 
 
 if __name__ == "__main__":

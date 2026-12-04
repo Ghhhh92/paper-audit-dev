@@ -74,9 +74,9 @@
 <main>
   <section id="start">
     <h1>审查一篇论文</h1>
-    <p class="lead">上传 PDF，系统检查文献编号、数值计算等问题，并在原文中标出位置。其余核查项正在开发，会显示为“尚未实现”。</p>
+    <p class="lead">上传 PDF 或 Word 文档，系统检查文献编号、数值计算等问题，并在原文中标出位置。</p>
     <form class="upload" id="form">
-      <input type="file" id="file" accept=".pdf,application/pdf" required>
+      <input type="file" id="file" accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" required>
       <button class="primary" id="submit" type="submit">开始审查</button>
       <span id="message" role="status"></span>
     </form>

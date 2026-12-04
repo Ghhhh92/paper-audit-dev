@@ -1,6 +1,6 @@
 # 学术论文可信性审查系统（最小可运行版）
 
-上传一篇 PDF 论文，系统解析全文，逐项核查，并在原文页面上标出每个问题的位置。
+上传 PDF 或 Word（.docx/.doc）论文，系统解析全文，逐项核查，并在原文页面上标出每个问题的位置。
 
 当前状态：框架、PDF 解析、网页、命令行和六项核查均已完成；任务卡 T1–T8 已全部实现并通过测试。
 第二阶段：支持中文期刊论文和学位论文（Word 或 LaTeX 导出的 PDF，GB/T 7714 参考文献、按章编号、目录和页眉页脚）；中文规则补充等任务见 `TRAE_GUIDE.md` 第 4.2 节。
@@ -35,6 +35,8 @@ python -m paper_audit.cli tests/fixtures/sample_paper.pdf --offline
 # 查看解析结果（调试用）
 python -m paper_audit.parser tests/fixtures/sample_paper.pdf
 ```
+
+上传 Word 文件需要安装 LibreOffice（Ubuntu：`apt install libreoffice-writer fonts-noto-cjk`；中文字体不装会乱码或排版错位）。没有 LibreOffice 时，网页会提示“请上传 PDF”。
 
 样例论文中预埋的错误及各自由哪个任务负责，见 [tests/fixtures/EXPECTED.md](tests/fixtures/EXPECTED.md)；中文样例见 [tests/fixtures/zh/EXPECTED_zh.md](tests/fixtures/zh/EXPECTED_zh.md)。
 
