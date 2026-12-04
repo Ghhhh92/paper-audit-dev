@@ -112,7 +112,6 @@ def _findings_csv(tmp_path: Path) -> Path:
     return path
 
 
-@TODO_T16
 def test_t16_label_templates(tmp_path):
     from paper_audit.benchmark import make_label_templates
     out = tmp_path / "labels"
@@ -124,7 +123,6 @@ def test_t16_label_templates(tmp_path):
     assert not (out / "b.labels.json").exists()          # 只有“无法评估”的论文不生成模板
 
 
-@TODO_T16
 def test_t16_score(tmp_path):
     from paper_audit.benchmark import make_label_templates, score, write_benchmark
     out = tmp_path / "labels"
@@ -146,7 +144,6 @@ def test_t16_score(tmp_path):
     assert "figure_number_missing" in text and "33.3%" in text
 
 
-@TODO_T16
 def test_t16_unlabeled_counted_separately(tmp_path):
     from paper_audit.benchmark import make_label_templates, score
     out = tmp_path / "labels"
