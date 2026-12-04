@@ -26,3 +26,15 @@ dist/
 # 本地审查输出与日志
 audit_output/
 *.log
+
+# 真实论文语料（下载的 PDF、评测报告、解析缓存）
+corpus/pdfs/
+corpus/reports*/
+corpus/cache/
+
+# 生成样例时的 LaTeX 中间文件
+tests/fixtures/zh/src/*.aux
+tests/fixtures/zh/src/*.log
+tests/fixtures/zh/src/*.out
+tests/fixtures/zh/src/*.tex
+tests/fixtures/zh/src/*.pdf

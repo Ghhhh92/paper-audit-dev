@@ -3,6 +3,7 @@
 上传 PDF 或 Word（.docx/.doc）论文，系统解析全文，逐项核查，并在原文页面上标出每个问题的位置。
 
 当前状态：框架、PDF 解析、网页、命令行和六项核查均已完成；任务卡 T1–T8 已全部实现并通过测试。
+第三阶段：在真实中英文论文上批量测试并修复了一批误报（见 `tests/test_real_papers.py`），评测工具任务见 `TRAE_GUIDE.md` 第 4.3 节。
 第二阶段：支持中文期刊论文和学位论文（Word 或 LaTeX 导出的 PDF，GB/T 7714 参考文献、按章编号、目录和页眉页脚）；中文规则补充等任务见 `TRAE_GUIDE.md` 第 4.2 节。
 
 技术方案见 [docs/technical-proposal-v1.docx](docs/technical-proposal-v1.docx)（[Markdown 版](docs/technical-proposal-v1.md)）。
@@ -23,7 +24,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：第二阶段开始时应显示 72 passed, 44 skipped（skipped 是任务 T9–T14 的验收测试）
+# 测试：第三阶段开始时应显示 145 passed, 8 skipped（skipped 是任务 T15–T17 的验收测试）
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试

@@ -1,7 +1,8 @@
 # 开发说明书（给 Trae）
 
 本项目是“学术论文可信性审查系统”的最小可运行版本。框架、解析、网页和六项核查已经完成；T1–T8 任务卡均已实现并通过测试。
-第二阶段（中文论文支持）：解析器已重写，中文期刊和学位论文可以正确解析；剩下的规则补充和工具类工作是任务卡 T9–T14（第 4.2 节）。
+第二阶段（中文论文支持）：解析器已重写，中文期刊和学位论文可以正确解析；规则补充和工具类工作是任务卡 T9–T14（第 4.2 节），已完成。
+第三阶段（真实论文评测）：真实论文上发现的问题已修复；评测工具是任务卡 T15–T17（第 4.3 节）。
 
 - **第 0 节写给人**：怎么用 Trae 一张张完成任务卡。
 - **第 1–3 节写给 Trae**：项目结构、开发规则、结论类型的选择原则。每个任务开始前都要读。
@@ -16,7 +17,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 第二阶段开始时应显示 72 passed, 44 skipped（skipped 是 T9–T14 的验收测试）
+   pytest                       # 第三阶段开始时应显示 145 passed, 8 skipped（skipped 是 T15–T17 的验收测试）
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -93,10 +94,12 @@ tests/
   test_parser.py / test_checks.py / test_api.py   已实现部分的测试
   test_tasks.py      第一阶段任务验收测试（T1–T8，已全部启用）
   test_zh.py         中文支持的测试（必须一直通过）
-  test_tasks_zh.py   第二阶段任务验收测试（T9–T14，先 skip，完成任务时删掉 @TODO_Tn）
+  test_tasks_zh.py   第二阶段任务验收测试（T9–T14，已全部启用）
+  test_real_papers.py  真实论文上发现的问题的回归测试（必须一直通过）
+  test_tasks_p3.py   第三阶段任务验收测试（T15–T17，先 skip，完成任务时删掉 @TODO_Tn）
   fake_crossref.py   模拟的 Crossref 和 doi.org 接口
   fixtures/          样例论文、干净论文、EXPECTED.md（预埋错误清单）
-  fixtures/zh/       中文样例（期刊、学位论文、完整学位论文结构）、EXPECTED_zh.md、生成脚本 src/
+  fixtures/zh/       中文样例（期刊、学位论文、完整学位论文结构、仿《雷达学报》排版）、EXPECTED_zh.md、生成脚本 src/
 ```
 
 ### 数据模型要点（paper_audit/models.py）
@@ -104,9 +107,9 @@ tests/
 | 对象 | 主要字段 |
 |---|---|
 | `PaperDoc` | `pages`、`sentences`、`references`、`citations`、`figures`、`tables`、`equations`；`doc.lines(kind)` 取某区域的全部文本行；`doc.sentence(id)` |
-| `Line` | `text`、`page`、`bbox`、`block`（文本块编号）、`kind`（front / abstract / heading / body / caption / table / references）、`section`、`size`（字号）、`bold` |
+| `Line` | `text`、`page`、`bbox`、`block`（文本块编号）、`kind`（front / abstract / heading / body / caption / table / figure 图内文字 / references / back 文末作者简介等）、`section`、`size`（字号）、`bold` |
 | `Sentence` | `id`、`text`、`kind`（abstract / body）、`section`（如 "4 Conclusion"）、`location` |
-| `Reference` | `label`、`raw`、`authors`、`title`、`venue`、`year`、`doi`、`arxiv_id`、`volume`、`issue`、`pages`、`doc_type`（GB/T 7714 类型：J/C/M/D…）、`location` |
+| `Reference` | `label`、`raw`、`authors`、`title`、`venue`、`year`、`doi`、`arxiv_id`、`volume`、`issue`、`pages`、`doc_type`（GB/T 7714 类型：J/C/M/D…）、`numbered`（是否顺序编码制；著者-出版年制为 False）、`location` |
 | `Citation` | `raw`（"[5, 7]"）、`labels`（["5", "7"]）、`sentence_id`、`location` |
 | `Figure` / `Table` / `Equation` | `label` 是原文编号（“2”“2-1”“S1”）；比较编号时用 `canonical_label()`，“2.1”与“2-1”视为同一个 |
 | `Location` | `page`（从 1 开始）、`bboxes`（PDF 坐标，单位为点，左上角为原点）、`quote` |
@@ -796,6 +799,146 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 
 ---
 
+## 4.3 第三阶段任务卡：真实论文评测（T15–T17）
+
+第二阶段完成后，用真实论文测试发现了一批问题（作者简介被当成参考文献、图注与图内文字粘连导致“图 8 不存在”、
+补充材料被当成参考文献、著者-出版年制论文大量误报“从未被引用”等），已经修复，测试见 `tests/test_real_papers.py`。
+这类问题只有在大量真实论文上运行才能发现，所以第三阶段的任务是把“收集论文 → 批量运行 → 人工判断 → 统计准确率”
+这条流程做成工具。验收测试在 `tests/test_tasks_p3.py`。
+
+**第三阶段的额外规则**（第 4.2 节的规则继续有效）：
+
+- 仍然不要修改 `paper_audit/parser/`。
+- `tests/test_real_papers.py` 必须一直通过。
+- 下载的论文 PDF、评测报告不要提交到仓库（已在 `.gitignore` 中排除 `corpus/pdfs/`、`corpus/reports/`）。
+  只下载公开发表、可以免费获取的论文；**未公开的稿件不要放进来**。
+
+| 任务 | 内容 | 难度 | 依赖 |
+|---|---|---|---|
+| T15 | 公开论文语料下载脚本，以及一份起步用的论文清单 | 易 | — |
+| T16 | 人工标注模板与准确率统计 | 易 | T14 |
+| T17 | 解析结果缓存（批量评测反复运行时省时间） | 易 | T14 |
+
+三张卡都完成后，请按本节最后的“交付”一节在 50–100 篇真实论文上运行，把结果发回来，用于下一轮改进。
+
+### T15 公开论文语料下载
+
+**背景**：批量评测需要大量真实论文。手动一篇篇下载费时，也容易混进需要登录的网页。
+
+**要改的文件**：新建 `paper_audit/corpus.py`、`corpus/sources.example.csv`；`.gitignore` 加入 `corpus/pdfs/`、`corpus/reports/`
+
+**实现要点**：
+
+1. 清单格式（CSV，UTF-8 带 BOM，Excel 可编辑）：`id, url, lang, venue, note`。`id` 用作文件名（`<id>.pdf`），`lang` 为 `zh` 或 `en`。
+2. `download_corpus(manifest: Path, out_dir: Path, http: httpx.Client | None = None, max_mb: float = 50) -> list[dict]`：
+   - 逐行下载，每行返回 `{"id", "url", "lang", "venue", "status", "sha256", "bytes"}`；
+   - `status`：`ok`（下载成功）、`skipped`（`out_dir/manifest.json` 中已有这一条且文件存在，不再请求）、
+     `not_pdf`（内容不是以 `%PDF` 开头，常见于需要登录的网页）、`too_large`（超过 `max_mb`）、
+     `error: HTTP 404` / `error: <异常类型>: <信息>`（其他错误，信息中要有状态码）；
+   - 只有 `ok` 的才保存为 `out_dir/<id>.pdf`；
+   - 全部处理完后把结果写入 `out_dir/manifest.json`（列表，`ensure_ascii=False`），之前已有的条目保留；
+   - `http` 为 `None` 时自己建 `httpx.Client(follow_redirects=True, timeout=60)`，User-Agent 写明项目名（与 config.py 中的一致）；
+   - 每次请求之间停 1 秒（`time.sleep`），不要给对方网站造成压力。
+3. 命令行：`python -m paper_audit.corpus corpus/sources.csv --out corpus/pdfs [--max-mb 50]`，打印每篇的结果和汇总。
+4. `corpus/sources.example.csv`：至少 10 条，中英文都有，`id` 不重复，`url` 都是 https。英文可以用 arXiv
+   （如 `https://arxiv.org/pdf/1706.03762`）；中文选开放获取的期刊（例如《雷达学报》网站提供 PDF 免费下载，
+   地址形如 `https://radars.ac.cn/cn/article/pdf/preview/10.12000/JR22228.pdf`）。每条链接都先在浏览器中打开确认能下载 PDF，
+   不要编造链接。
+
+**验收**：删除 T15 的三个 `@TODO_T15`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.3 节的任务 T15（公开论文语料下载）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节和第 4.3 节开头的额外规则、任务卡 T15，再读 tests/test_tasks_p3.py 中 T15 的测试。
+2. 新建 paper_audit/corpus.py，按任务卡实现 download_corpus 和命令行入口；.gitignore 加入 corpus/pdfs/、corpus/reports/。
+3. 新建 corpus/sources.example.csv，至少 10 条中英文公开论文，每条链接都要实际确认能下载到 PDF，不要编造。
+4. 删除 tests/test_tasks_p3.py 中 T15 测试上方的 @TODO_T15，不要修改测试内容，不要修改 paper_audit/parser/。运行 pytest 直到全部通过。
+5. 在 TRAE_GUIDE.md 第 6 节把 T15 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T16 人工标注与准确率统计
+
+**背景**：要知道系统报告的问题有多少是真的（准确率），漏了多少（召回率），需要人看过每条发现项并判断。
+这一步的工具很简单，但没有它，改进就只能凭感觉。
+
+**要改的文件**：新建 `paper_audit/benchmark.py`
+
+**实现要点**：
+
+1. `make_label_templates(findings_csv: Path, out_dir: Path)`：读 T14 生成的 `findings.csv`，每篇论文生成一个
+   `<论文名去掉 .pdf>.labels.json`：
+   `{"file": "a.pdf", "findings": [{"check_id", "status", "reason_code", "title", "page", "verdict": "", "note": ""}, …], "missed": []}`。
+   `status` 为 `not_assessable` 的发现项不放进去；一篇论文没有剩下的发现项就不生成文件。已存在的标注文件不覆盖（人可能已经标了一半）。
+2. 人来填写：`verdict` 填 `"true"`（属实）或 `"false"`（误报）；系统漏掉的问题写进 `missed`：`{"reason_code", "page", "note"}`。
+3. `score(labels_dir: Path) -> dict`：汇总所有标注文件，返回
+   `{"overall": {...}, "by_reason": {原因代码: {...}}}`，每组的键为 `true`、`false`、`unlabeled`（verdict 为空）、`missed`、
+   `precision`（true /(true + false)，分母为 0 时为 None）、`recall`（true /(true + missed)，分母为 0 时为 None）。
+4. `write_benchmark(result, path: Path)`：写一个 Markdown 表格，每个原因代码一行，准确率、召回率写成百分数（保留一位小数，如 `33.3%`），最后一行是总计。
+5. 命令行：`python -m paper_audit.benchmark template 报告/findings.csv --out corpus/labels`、
+   `python -m paper_audit.benchmark score corpus/labels --out corpus/benchmark.md`。
+
+**验收**：删除 T16 的三个 `@TODO_T16`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.3 节的任务 T16（人工标注与准确率统计）。
+1. 先读 TRAE_GUIDE.md 第 4.3 节开头的额外规则和任务卡 T16，再读 paper_audit/evaluate.py（findings.csv 的格式）和 tests/test_tasks_p3.py 中 T16 的测试。
+2. 新建 paper_audit/benchmark.py，按任务卡实现 make_label_templates、score、write_benchmark 和命令行入口。
+3. 删除 tests/test_tasks_p3.py 中 T16 测试上方的 @TODO_T16，不要修改测试内容。运行 pytest 直到全部通过。
+4. 在 README 中加一段“如何标注、如何统计准确率”，在 TRAE_GUIDE.md 第 6 节把 T16 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T17 解析结果缓存
+
+**背景**：在上百篇论文上反复运行批量评测时，大部分时间花在解析 PDF 上，而解析结果只在解析器改动后才会变。
+
+**要改的文件**：新建 `paper_audit/cache.py`；修改 `paper_audit/evaluate.py`
+
+**实现要点**：
+
+1. `cache.py`：模块顶部 `from .parser import PARSER_VERSION, parse_pdf`（测试会替换这两个名字，所以函数里要通过模块内的这两个名字调用，不要在函数里重新 import）。
+2. `parse_cached(path: Path, cache_dir: Path) -> PaperDoc`：缓存键 = 文件内容的 sha256 + `PARSER_VERSION`；
+   命中时从 `cache_dir/<键>.json` 读出（`PaperDoc.model_validate_json`），否则调用 `parse_pdf` 并写入（`doc.model_dump_json()`）。
+   `filename` 字段按本次的文件名设置（同一内容可能换了文件名）。
+3. `evaluate_paths(paths, online=False, workers=1, cache_dir=None)`：`cache_dir` 不为 None 时用 `parse_cached` 代替 `parse_pdf`；命令行加 `--cache 目录`。
+4. 解析器改动后由负责解析器的人把 `PARSER_VERSION` 加一，旧缓存自然失效；不要手动删缓存。
+
+**验收**：删除 T17 的两个 `@TODO_T17`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.3 节的任务 T17（解析结果缓存）。
+1. 先读 TRAE_GUIDE.md 第 4.3 节开头的额外规则和任务卡 T17，再读 paper_audit/evaluate.py、paper_audit/models.py 中的 PaperDoc，以及 tests/test_tasks_p3.py 中 T17 的测试。
+2. 新建 paper_audit/cache.py，实现 parse_cached；evaluate_paths 增加 cache_dir 参数，命令行增加 --cache。注意按任务卡第 1 条的方式引用 parse_pdf 和 PARSER_VERSION。
+3. 删除 tests/test_tasks_p3.py 中 T17 测试上方的 @TODO_T17，不要修改测试内容，不要修改 paper_audit/parser/。运行 pytest 直到全部通过。
+4. 在 TRAE_GUIDE.md 第 6 节把 T17 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### 交付（人来做，T15–T17 完成后）
+
+这一步要花几个小时的计算和人工，但正是它决定下一轮改什么：
+
+1. 准备清单：复制 `corpus/sources.example.csv` 为 `corpus/sources.csv`，补到 50–100 篇：中文期刊至少 30 篇
+   （尽量覆盖不同期刊：通信、计算机、医学、管理类各几篇）、英文 20 篇以上，再加几篇已公开的往届学位论文。
+2. 下载：`python -m paper_audit.corpus corpus/sources.csv --out corpus/pdfs`。
+3. 离线评测：`python -m paper_audit.evaluate corpus/pdfs --out corpus/reports --workers 4 --cache corpus/cache`；
+   再在线运行一次（核验参考文献，速度较慢）：加 `--online`，输出到 `corpus/reports_online`。
+4. 标注：`python -m paper_audit.benchmark template corpus/reports/findings.csv --out corpus/labels`，
+   挑 10–20 篇，打开论文逐条判断，填写 `verdict`；看论文时发现系统漏掉的问题写进 `missed`。
+5. 统计：`python -m paper_audit.benchmark score corpus/labels --out corpus/benchmark.md`。
+6. 发回：`corpus/reports/summary.csv`、`corpus/reports/anomalies.md`、`corpus/benchmark.md`、标注文件，
+   以及 `anomalies.md` 中列出的论文和误报最多的几篇论文（只限已公开的）的 PDF 和
+   `python -m paper_audit.parser 论文.pdf` 的输出。
+
+---
+
 ## 5. 后续可选任务（没有验收测试，按需要做）
 
 完成这些任务时同样遵守第 2 节规则，并**自己补测试**（至少一个“该报的报了”、一个“不该报的没报”）。
@@ -833,6 +976,11 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | T12 Crossref 并发与重试 | ✅ | 2026-12-04 | |
 | T13 上传 Word 文档 | ✅ | 2026-12-04 | |
 | T14 批量评测脚本 | ✅ | 2026-12-04 | 完成后在真实论文上运行，报告发回 |
+| 真实论文测试与修复（作者简介、图内文字、参考文献切分、著者-出版年制、指标方向等） | ✅ | 2026-12-04 | 测试见 tests/test_real_papers.py |
+| T15 公开论文语料下载 | ⬜ | | |
+| T16 人工标注与准确率统计 | ⬜ | | |
+| T17 解析结果缓存 | ⬜ | | |
+| 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3 节“交付” |
 
 ---
 
