@@ -35,7 +35,6 @@ TABLE = [["方法", "CellBench", "BloodCell"], ["ResNet", "80.4", "88.9"], ["ViT
 # T9 中文图表编号提及：复合词误报、并列写法
 # ---------------------------------------------------------------------------
 
-@TODO_T9
 @pytest.mark.parametrize("text, expected", [
     ("该数据集代表3种细胞，发表2篇论文，选取视图4作为参照，地图5与意图6无关，列表7项。", []),
     ("按以下方式(1)处理，其格式(2)见式(3)。", [("equation", "3", [])]),
@@ -55,7 +54,6 @@ def test_t9_extract_mentions(text, expected):
     assert extract_mentions(text) == expected
 
 
-@TODO_T9
 def test_t9_no_compound_word_false_positives(zh_doc, zh_thesis_clean_doc):
     findings = run(zh_doc, "numbering", pdf=ZH_SAMPLE_PDF)
     assert [f.title for f in by_reason(findings, "figure_number_missing")] == ["正文提到的图 3 不存在"]   # 不再有 “视图4”

@@ -10,6 +10,8 @@
     equation_number_missing   确认问题  一般       正文提到的公式编号不存在
     figure_not_mentioned      提示      一般       图在正文中没有被提及
     table_not_mentioned       提示      一般       表在正文中没有被提及
+
+中文支持：复合词（视图/代表/方式）不当作编号前缀；支持“图2、3”“图1(a)和(b)”等并列写法。
 """
 
 from __future__ import annotations
@@ -24,13 +26,22 @@ from .base import Check, CheckContext, CheckOutcome, register
 # 编号：1、S1（附录）、2-1 / 2.1（学位论文按章编号）。比较时用 canonical_label，“2.1”“2-1”视为同一个
 LABEL = r"S?\d+(?:[.\-–—]\d+)?"
 
-# 正文中的图、表、公式提及
-FIGURE_RE = re.compile(rf"(?:Figs?\.|Figures?)\s*({LABEL})([a-z])?(?![a-z])", re.I)
-TABLE_RE = re.compile(rf"(?:Tables?|Tab\.)\s*({LABEL})", re.I)
-EQUATION_RE = re.compile(rf"(?:Eqs?\.|Equations?)\s*\(({LABEL})\)", re.I)
-CN_FIGURE_RE = re.compile(rf"图\s*({LABEL})\s*(?:[（(]([a-z])[)）])?")
-CN_TABLE_RE = re.compile(rf"表\s*({LABEL})")
-CN_EQUATION_RE = re.compile(rf"(?:式|公式)\s*[（(]({LABEL})[)）]")
+# 图、表、公式的前缀；英文和中文分开处理，中文还要排除复合词
+PREFIX_RE = re.compile(
+    r"(?P<en_fig>Figs?\.|Figures?)|(?P<en_tab>Tables?|Tab\.)|(?P<en_eq>Eqs?\.|Equations?)|"
+    r"(?P<cn_fig>图)|(?P<cn_tab>表)|(?P<cn_eq>公式|式)",
+    re.I,
+)
+# “视图/代表/方式”这类复合词里的 图/表/式 不是编号前缀（只列会出现在前面的字）
+COMPOUND_PREFIXES = {
+    "图": set("视地试意企构草蓝截制绘版拼"),
+    "表": set("代发列外仪报年课图"),
+    "式": set("方模形格样范仪程正"),
+}
+SEPARATOR_RE = re.compile(r"\s*(?:,|，|、|and|&|和|与|及)\s*", re.I)
+PAREN_SUB_RE = re.compile(r"\s*[（(]\s*([a-z])\s*[)）]", re.I)
+EN_SUB_RE = re.compile(r"([a-z])(?![a-z])", re.I)
+QUANTIFIERS = set("个种类项篇张例人名年月日次组倍")
 
 
 @dataclass
@@ -40,6 +51,14 @@ class _Mention:
     subfigures: list[str]
     raw: str
     sentence: Sentence
+
+
+@dataclass
+class _ParsedMention:
+    kind: str
+    label: str
+    subfigures: list[str]
+    raw: str
 
 
 @register
@@ -114,20 +133,8 @@ class NumberingCheck(Check):
     def _raw_mentions(doc: PaperDoc) -> list[_Mention]:
         mentions: list[_Mention] = []
         for s in doc.sentences:
-            for m in FIGURE_RE.finditer(s.text):
-                mentions.append(_Mention("figure", m.group(1),
-                                         [m.group(2)] if m.group(2) else [], m.group(0), s))
-            for m in CN_FIGURE_RE.finditer(s.text):
-                mentions.append(_Mention("figure", m.group(1),
-                                         [m.group(2)] if m.group(2) else [], m.group(0), s))
-            for m in TABLE_RE.finditer(s.text):
-                mentions.append(_Mention("table", m.group(1), [], m.group(0), s))
-            for m in CN_TABLE_RE.finditer(s.text):
-                mentions.append(_Mention("table", m.group(1), [], m.group(0), s))
-            for m in EQUATION_RE.finditer(s.text):
-                mentions.append(_Mention("equation", m.group(1), [], m.group(0), s))
-            for m in CN_EQUATION_RE.finditer(s.text):
-                mentions.append(_Mention("equation", m.group(1), [], m.group(0), s))
+            for m in _scan_mentions(s.text):
+                mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
         return mentions
 
     def _check_figures(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
@@ -208,6 +215,112 @@ class NumberingCheck(Check):
     @staticmethod
     def _locate(doc: PaperDoc, mention: _Mention):
         return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
+
+
+def extract_mentions(text: str) -> list[tuple[str, str, list[str]]]:
+    """从一句话里提取图、表、公式提及，返回 (类型, 编号, 子图列表)，按出现顺序排列。"""
+    return [(m.kind, m.label, m.subfigures) for m in _scan_mentions(text)]
+
+
+def _scan_mentions(text: str) -> list[_ParsedMention]:
+    out: list[_ParsedMention] = []
+    pos = 0
+    while True:
+        prefix = PREFIX_RE.search(text, pos)
+        if not prefix:
+            break
+        kind, chinese, marker = _prefix_info(prefix)
+        if chinese and marker and _is_compound(text, prefix.start(), marker):
+            pos = prefix.end()
+            continue
+
+        if kind == "equation":
+            m = re.match(rf"\s*[（(]\s*({LABEL})\s*[)）]", text[prefix.end():])
+            if not m:
+                pos = prefix.end()
+                continue
+            end = prefix.end() + m.end()
+            out.append(_ParsedMention(kind, canonical_label(m.group(1)), [], text[prefix.start():end]))
+            pos = end
+            continue
+
+        first = _parse_label(text, prefix.end(), kind)
+        if first is None:
+            pos = prefix.end()
+            continue
+
+        run_start = len(out)
+        label, subs, end = first
+        out.append(_ParsedMention(kind, canonical_label(label), subs, text[prefix.start():end]))
+        while True:
+            separator = SEPARATOR_RE.match(text, end)
+            if not separator:
+                break
+            next_pos = separator.end()
+            if kind == "figure":
+                sub = PAREN_SUB_RE.match(text, next_pos)
+                if sub:
+                    out[-1].subfigures.append(sub.group(1).lower())
+                    end = sub.end()
+                    continue
+            nxt = _parse_label(text, next_pos, kind)
+            if nxt is None:
+                break
+            label2, subs2, end2 = nxt
+            if chinese and _is_quantifier(text, end2):
+                break
+            out.append(_ParsedMention(kind, canonical_label(label2), subs2, text[prefix.start():end2]))
+            end = end2
+
+        raw = text[prefix.start():end]
+        for mention in out[run_start:]:
+            mention.raw = raw
+        pos = end
+    return out
+
+
+def _prefix_info(prefix: re.Match) -> tuple[str, bool, str | None]:
+    if prefix.group("en_fig"):
+        return "figure", False, None
+    if prefix.group("en_tab"):
+        return "table", False, None
+    if prefix.group("en_eq"):
+        return "equation", False, None
+    if prefix.group("cn_fig"):
+        return "figure", True, "图"
+    if prefix.group("cn_tab"):
+        return "table", True, "表"
+    marker = "式" if prefix.group("cn_eq") == "式" else None
+    return "equation", True, marker
+
+
+def _is_compound(text: str, start: int, marker: str) -> bool:
+    return start > 0 and text[start - 1] in COMPOUND_PREFIXES[marker]
+
+
+def _is_quantifier(text: str, end: int) -> bool:
+    m = re.match(r"\s*([个种类项篇张例人名年月日次组倍])", text[end:])
+    return bool(m)
+
+
+def _parse_label(text: str, pos: int, kind: str) -> tuple[str, list[str], int] | None:
+    m = re.match(rf"\s*({LABEL})", text[pos:])
+    if not m:
+        return None
+    label = m.group(1)
+    end = pos + m.end()
+    subs: list[str] = []
+    if kind == "figure":
+        sub = EN_SUB_RE.match(text, end)
+        if sub:
+            subs = [sub.group(1).lower()]
+            end = sub.end()
+        else:
+            sub = PAREN_SUB_RE.match(text, end)
+            if sub:
+                subs = [sub.group(1).lower()]
+                end = sub.end()
+    return label, subs, end
 
 
 def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
