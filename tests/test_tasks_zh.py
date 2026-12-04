@@ -191,7 +191,6 @@ class FlakyCrossref(FakeCrossref):
         return super().__call__(request)
 
 
-@TODO_T12
 def test_t12_resolve_all_in_parallel(sample_doc):
     from paper_audit.checks import _crossref
     fake = SlowCrossref()
@@ -202,7 +201,6 @@ def test_t12_resolve_all_in_parallel(sample_doc):
     assert fake.max_inflight >= 2
 
 
-@TODO_T12
 def test_t12_retry_on_429(sample_doc, monkeypatch):
     from paper_audit.checks import _crossref
     monkeypatch.setattr(_crossref.time, "sleep", lambda seconds: None)
@@ -210,7 +208,6 @@ def test_t12_retry_on_429(sample_doc, monkeypatch):
     assert _crossref.resolve(http, sample_doc.references[0]).status == "verified"
 
 
-@TODO_T12
 def test_t12_give_up_after_retries(sample_doc, monkeypatch):
     from paper_audit.checks import _crossref
     monkeypatch.setattr(_crossref.time, "sleep", lambda seconds: None)

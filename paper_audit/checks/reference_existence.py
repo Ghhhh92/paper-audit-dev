@@ -15,7 +15,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
-from ._crossref import _has_cjk, resolve
+from ._crossref import _has_cjk, resolve, resolve_all
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
 UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
@@ -29,6 +29,7 @@ class ReferenceExistenceCheck(Check):
     name = "参考文献真实性"
     description = "按 DOI 或题名、作者核实文献是否存在，查不到可靠记录的标为“待核实”。"
     order = 10
+    default_config = {"workers": 4}
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         refs = ctx.doc.references
@@ -36,6 +37,7 @@ class ReferenceExistenceCheck(Check):
             return self.not_applicable("论文没有参考文献表")
         if ctx.services.http is None:
             return self.not_assessable("offline", "离线模式，未核验参考文献")
+        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4))
 
         findings = []
         verified = to_verify = errors = uncovered = 0

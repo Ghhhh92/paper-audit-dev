@@ -12,7 +12,10 @@ DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
 from __future__ import annotations
 
 import re
+import threading
+import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Optional
@@ -43,11 +46,16 @@ class Resolution:
 # 每个 http 客户端（即每次审查）一份缓存。用弱引用：客户端关闭回收后缓存随之消失；
 # 不能用 id(http) 作键，旧客户端回收后新客户端可能拿到相同的 id，读到上一次审查的结果
 _CACHE: "weakref.WeakKeyDictionary[Any, dict[tuple[str, str], Resolution]]" = weakref.WeakKeyDictionary()
+_CACHE_LOCK = threading.Lock()
+
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+MAX_RETRIES = 3
 
 
 def resolve(http, ref) -> Resolution:
     """核验一条参考文献；同一条文献在同一个 http 客户端下只请求一次。"""
-    cache = _CACHE.setdefault(http, {})
+    with _CACHE_LOCK:
+        cache = _CACHE.setdefault(http, {})
     key = ((ref.doi or "").lower(), _normalize(ref.title) + "|" + ref.year)
     if key in cache:
         return cache[key]
@@ -57,6 +65,42 @@ def resolve(http, ref) -> Resolution:
         result = Resolution(status="error", error=f"{type(exc).__name__}: {exc}")
     cache[key] = result
     return result
+
+
+def resolve_all(http, refs, workers: int = 4) -> dict[str, Resolution]:
+    """并发核验一组文献，返回 {ref.label: Resolution}；后续 resolve 会命中缓存。"""
+    if not refs:
+        return {}
+    workers = max(1, min(int(workers or 1), 8))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda ref: resolve(http, ref), refs))
+    return {ref.label: result for ref, result in zip(refs, results)}
+
+
+def _get(http, url: str, params: Optional[dict] = None):
+    """所有 Crossref / doi.org 请求都走这里；429 和 5xx 最多重试 3 次。"""
+    delay = 1
+    for attempt in range(MAX_RETRIES + 1):
+        kwargs = {"params": params} if params is not None else {}
+        resp = http.get(url, **kwargs)
+        if resp.status_code not in RETRY_STATUSES:
+            return resp
+        if attempt >= MAX_RETRIES:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        wait = _retry_after(resp)
+        time.sleep(wait if wait is not None else delay)
+        delay = min(delay * 2, 8)
+    raise RuntimeError("HTTP 请求失败")
+
+
+def _retry_after(resp) -> Optional[float]:
+    raw = resp.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
 
 
 def _resolve(http, ref) -> Resolution:
@@ -96,7 +140,7 @@ def _resolve(http, ref) -> Resolution:
 
 def _lookup_doi(http, doi: str) -> Optional[dict[str, Any]]:
     url = f"{CROSSREF_WORKS}/{quote(doi, safe='/')}"
-    resp = http.get(url)
+    resp = _get(http, url)
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
@@ -105,7 +149,7 @@ def _lookup_doi(http, doi: str) -> Optional[dict[str, Any]]:
 
 def _doi_registered(http, doi: str) -> bool:
     """问 doi.org：这个 DOI 是否存在（任何注册机构登记的都算）。responseCode 1 表示存在，100 表示不存在。"""
-    resp = http.get(f"{DOI_HANDLES}/{quote(doi, safe='/')}")
+    resp = _get(http, f"{DOI_HANDLES}/{quote(doi, safe='/')}")
     if resp.status_code == 404:
         return False
     resp.raise_for_status()
@@ -128,7 +172,7 @@ def _cross_language_match(ref, record: dict[str, Any]) -> bool:
 def _search(http, ref) -> list[tuple[float, dict[str, Any]]]:
     author = author_surname(ref.authors[0]) if ref.authors else ""
     query = " ".join(part for part in (ref.title, author, ref.year) if part)
-    resp = http.get(CROSSREF_WORKS, params={"query.bibliographic": query, "rows": 5})
+    resp = _get(http, CROSSREF_WORKS, params={"query.bibliographic": query, "rows": 5})
     resp.raise_for_status()
     items = resp.json().get("message", {}).get("items", [])
     scored = [(_score(ref, item), item) for item in items if isinstance(item, dict)]

@@ -10,7 +10,7 @@ import re
 from difflib import SequenceMatcher
 
 from ..models import Evidence, Severity, Status
-from ._crossref import _has_cjk, _normalize, _surname, _title, _title_similarity, _titles, _year, resolve
+from ._crossref import _has_cjk, _normalize, _surname, _title, _title_similarity, _titles, _year, resolve, resolve_all
 from .base import Check, CheckContext, CheckOutcome, register
 
 PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—]+\s*(\d+)", re.I)
@@ -23,6 +23,7 @@ class CitationMetadataCheck(Check):
     name = "引用信息准确性"
     description = "核对题名、作者、年份、发表来源和页码是否与 Crossref 记录一致。"
     order = 20
+    default_config = {"workers": 4}
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         refs = ctx.doc.references
@@ -30,6 +31,7 @@ class CitationMetadataCheck(Check):
             return self.not_applicable("论文没有参考文献表")
         if ctx.services.http is None:
             return self.not_assessable("offline", "离线模式，未核对引用信息")
+        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4))
 
         findings = []
         compared = 0
