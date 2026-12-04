@@ -70,7 +70,6 @@ def _numeric(*sentences):
     return run(text_doc(*sentences), "numeric_accuracy")
 
 
-@TODO_T10
 @pytest.mark.parametrize("sentence", [
     "在参与标注的120名人员中，专家45人（37.5%），学生30人（26.0%）。",
     "本研究共纳入受试者120例，其中男性45例（37.5%），女性30例（26.0%）。",
@@ -83,12 +82,10 @@ def test_t10_zh_ratio(sentence):
     assert findings[0].status == Status.CONFIRMED            # 同句 “45例（37.5%）” 用同一个分母算对了
 
 
-@TODO_T10
 def test_t10_zh_ratio_correct_not_reported():
     assert _numeric("本研究共纳入受试者120例，其中男性45例（37.5%），女性75例（62.5%）。") == []
 
 
-@TODO_T10
 @pytest.mark.parametrize("sentence", [
     "共采集图像200张，其中训练集120张，测试集70张。",
     "共收集200张图像，其中120张用于训练，70张用于测试。",
@@ -98,12 +95,10 @@ def test_t10_zh_sum(sentence):
     assert [f.computation for f in findings] == ["120 + 70 = 190，文中总数为 200"]
 
 
-@TODO_T10
 def test_t10_zh_sum_correct_not_reported():
     assert _numeric("共收集200张图像，其中120张用于训练，80张用于测试。") == []
 
 
-@TODO_T10
 def test_t10_zh_change_you_tisheng_zhi():
     findings = by_reason(_numeric("与最强基线相比，准确率由82.1%提升至87.6%，相对提高了5.5%。"), "relative_vs_pp_mixup")
     assert len(findings) == 1 and findings[0].status == Status.CONFIRMED
@@ -111,7 +106,6 @@ def test_t10_zh_change_you_tisheng_zhi():
     assert _numeric("准确率由82.1%提升至87.6%，相对提高了6.7%。") == []
 
 
-@TODO_T10
 def test_t10_years_are_not_changes():
     assert _numeric("Data were collected from 2019 to 2021, an increase of 3%.") == []
     assert _numeric("数据采集时间由2019年至2021年，样本量增加了3%。") == []
@@ -120,7 +114,6 @@ def test_t10_years_are_not_changes():
     assert [f.reason_code for f in findings] == ["relative_vs_pp_mixup"]
 
 
-@TODO_T10
 def test_t10_zh_fixtures(zh_doc, zh_thesis_doc):
     for doc, pdf in ((zh_doc, ZH_SAMPLE_PDF), (zh_thesis_doc, ZH_THESIS_PDF)):
         findings = run(doc, "numeric_accuracy", pdf=pdf)

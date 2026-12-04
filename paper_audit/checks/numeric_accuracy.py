@@ -14,6 +14,9 @@
 
 新增一种写法：写一个 _detect_xxx(self, doc, sentence) 方法，返回 (发现项列表, 核算了几处)，
 再把方法名加到 SENTENCE_DETECTORS。
+
+中文支持：量词（45人/120例）、总数说法（在……中/共……）、单位相同的合计、“由……提升至……”，
+以及年份不参与变化幅度核算。
 """
 
 from __future__ import annotations
@@ -28,22 +31,32 @@ from .base import Check, CheckContext, CheckOutcome, register
 
 NUM = r"\d+(?:\.\d+)?"
 
+
+def _is_year(value: Decimal) -> bool:
+    return value == value.to_integral_value() and Decimal(1900) <= value <= Decimal(2100)
+
 # “45/120 (37.5%)”
 EXPLICIT_RATIO_RE = re.compile(rf"(?<![\d.])(?P<n>\d+)\s*/\s*(?P<N>\d+)\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]")
 # “45 (37.5%)”，n 只取整数；前面是 “/” 的属于上一种写法
-COUNT_PERCENT_RE = re.compile(rf"(?<![\d./])(?P<n>\d+)\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]")
+COUNT_PERCENT_RE = re.compile(
+    rf"(?<![\d./])(?P<n>\d+)\s*(?:[人名例个张份只篇所家次项位])?\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]"
+)
 # 句中的总数（分母）
 TOTAL_PATTERNS = [
     re.compile(r"\bof (?:the |all |these )?(?P<N>\d+)\b", re.I),
     re.compile(r"\b(?P<N>\d+) (?:participants|patients|subjects|respondents|samples|images|cases)\b", re.I),
-    re.compile(r"共\s*(?P<N>\d+)\s*(?:例|人|名|个|张|份)"),
+    re.compile(r"在[^，。；]{0,20}?(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)[^，。；]{0,10}?中"),
+    re.compile(r"共[^，。；]{0,8}?(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)"),
+    re.compile(r"(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)[^，。；]{0,8}?中"),
+    re.compile(r"\b[nN]\s*=\s*(?P<N>\d+)"),
 ]
 
 # “from 82.1% to 87.6%”“从 82.1% 提高到 87.6%”
 CHANGE_RE = re.compile(
-    rf"(?:from|从)\s*(?P<a>{NUM})\s*[%％]?\s*"
-    rf"(?:to|提高到|提升到|增加到|上升到|降低到|下降到|减少到|到|至)\s*"
-    rf"(?P<b>{NUM})\s*[%％]?",
+    rf"(?:from|从|由)\s*(?P<a>{NUM})\s*(?P<a_pct>[%％])?\s*"
+    rf"(?:to|提高到|提升到|增加到|上升到|降低到|下降到|减少到|"
+    rf"提升至|提高至|增加至|增至|上升至|降低至|下降至|减少至|降至|到|至)\s*"
+    rf"(?P<b>{NUM})\s*(?P<b_pct>[%％])?",
     re.I,
 )
 # “relative improvement of 5.5%”“相对提高 5.5%”
@@ -67,6 +80,7 @@ PLAIN_CHANGE_RE = re.compile(
 
 # “A total of 200 …”“200 in total”“共 200 例”
 SUM_TOTAL_PATTERNS = [
+    re.compile(r"共[^，。；]{0,8}?(?P<N>\d+)\s*(?P<unit>张|例|名|人|个|份|篇|只|项)"),
     re.compile(r"(?:a\s+total\s+of|in\s+total\s+of|total\s+of)\s+(?P<N>\d+)", re.I),
     re.compile(r"(?P<N>\d+)\s+in\s+total", re.I),
     re.compile(r"(?:共|总计|合计)\s*(?P<N>\d+)"),
@@ -172,6 +186,10 @@ class NumericAccuracyCheck(Check):
         a, b = to_decimal(a_raw), to_decimal(b_raw)
         if a == 0:
             return [], 0
+        # “from 2019 to 2021”这类年份不是变化；带 % 的数值仍然核算
+        if (not change.group("a_pct") and not change.group("b_pct")
+                and (_is_year(a) or _is_year(b))):
+            return [], 0
 
         # 只比较幅度，不比较升降方向：降低类表述同样可能写成“降低 5%”。
         diff = abs(b - a)
@@ -275,6 +293,7 @@ class NumericAccuracyCheck(Check):
             return [], 0
 
         total = to_decimal(total_match.group("N"))
+        unit = total_match.groupdict().get("unit")
         parts: list[tuple[str, Decimal]] = []
         parts_text = s.text[parts_start.end():]
         for m in re.finditer(r"\d+(?:\.\d+)?", parts_text):
@@ -283,6 +302,8 @@ class NumericAccuracyCheck(Check):
                 continue  # 小数不是计数
             if re.match(r"\s*[%％]", parts_text[m.end():]):
                 continue  # 百分比不是计数
+            if unit and not re.match(rf"\s*{re.escape(unit)}", parts_text[m.end():]):
+                continue  # 总数带单位时，只取同单位的部分
             value = to_decimal(raw)
             if Decimal(1900) <= value <= Decimal(2099):
                 continue  # 年份不是样本数
