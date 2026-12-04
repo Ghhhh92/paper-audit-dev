@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -66,7 +67,8 @@ async def create_review(file: UploadFile = File(...)) -> dict:
     upload = tmp / f"{uuid.uuid4().hex}.pdf"     # 每次上传用不同的临时文件名，避免同时上传时互相覆盖
     upload.write_bytes(content)
 
-    result, _doc = review_pdf(upload, filename=file.filename or "paper.pdf")
+    # 审查要访问外部数据库，可能持续几十秒；放到线程里执行，避免阻塞其他请求
+    result, _doc = await asyncio.to_thread(review_pdf, upload, filename=file.filename or "paper.pdf")
     folder = config.DATA_DIR / "reviews" / result.review_id
     folder.mkdir(parents=True)
     upload.replace(folder / "paper.pdf")

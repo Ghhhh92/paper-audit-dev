@@ -18,16 +18,19 @@ import re
 from dataclasses import dataclass
 
 from ..models import Evidence, Finding, PaperDoc, Sentence, Severity, Status
-from ..parser import locate_text
+from ..parser import canonical_label, locate_text
 from .base import Check, CheckContext, CheckOutcome, register
 
+# 编号：1、S1（附录）、2-1 / 2.1（学位论文按章编号）。比较时用 canonical_label，“2.1”“2-1”视为同一个
+LABEL = r"S?\d+(?:[.\-–—]\d+)?"
+
 # 正文中的图、表、公式提及
-FIGURE_RE = re.compile(r"(?:Figs?\.|Figures?)\s*(\d+)([a-z])?", re.I)
-TABLE_RE = re.compile(r"(?:Tables?|Tab\.)\s*(\d+)", re.I)
-EQUATION_RE = re.compile(r"(?:Eqs?\.|Equations?)\s*\((\d+)\)", re.I)
-CN_FIGURE_RE = re.compile(r"图\s*(\d+)\s*(?:[（(]([a-z])[)）])?")
-CN_TABLE_RE = re.compile(r"表\s*(\d+)")
-CN_EQUATION_RE = re.compile(r"(?:式|公式)\s*[（(](\d+)[)）]")
+FIGURE_RE = re.compile(rf"(?:Figs?\.|Figures?)\s*({LABEL})([a-z])?(?![a-z])", re.I)
+TABLE_RE = re.compile(rf"(?:Tables?|Tab\.)\s*({LABEL})", re.I)
+EQUATION_RE = re.compile(rf"(?:Eqs?\.|Equations?)\s*\(({LABEL})\)", re.I)
+CN_FIGURE_RE = re.compile(rf"图\s*({LABEL})\s*(?:[（(]([a-z])[)）])?")
+CN_TABLE_RE = re.compile(rf"表\s*({LABEL})")
+CN_EQUATION_RE = re.compile(rf"(?:式|公式)\s*[（(]({LABEL})[)）]")
 
 
 @dataclass
@@ -97,6 +100,18 @@ class NumberingCheck(Check):
 
     @staticmethod
     def _collect_mentions(doc: PaperDoc) -> list[_Mention]:
+        raw = NumberingCheck._raw_mentions(doc)
+        known = {"figure": {canonical_label(f.label) for f in doc.figures},
+                 "table": {canonical_label(t.label) for t in doc.tables},
+                 "equation": {canonical_label(e.label) for e in doc.equations}}
+        mentions: list[_Mention] = []
+        for m in raw:
+            m.label = canonical_label(m.label)
+            mentions += _expand_range(m, known[m.kind])
+        return mentions
+
+    @staticmethod
+    def _raw_mentions(doc: PaperDoc) -> list[_Mention]:
         mentions: list[_Mention] = []
         for s in doc.sentences:
             for m in FIGURE_RE.finditer(s.text):
@@ -116,7 +131,7 @@ class NumberingCheck(Check):
         return mentions
 
     def _check_figures(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
-        figures = {f.label: f for f in doc.figures}
+        figures = {canonical_label(f.label): f for f in doc.figures}
         if not figures:
             return []        # 一个图注都没解析出来时跳过，避免把所有提及都报成“不存在”
         findings: list[Finding] = []
@@ -129,7 +144,7 @@ class NumberingCheck(Check):
                 reported_missing.add(m.label)
                 findings.append(self.finding(
                     Status.CONFIRMED, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
-                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('图', figures)}。",
+                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('图', [f.label for f in figures.values()])}。",
                     location=self._locate(doc, m)))
                 continue
             fig = figures[m.label]
@@ -137,7 +152,7 @@ class NumberingCheck(Check):
                 if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
                     reported_sub.add((m.label, letter))
                     findings.append(self.finding(
-                        Status.CONFIRMED, "subfigure_missing", f"图 {m.label} 没有子图 {letter}",
+                        Status.CONFIRMED, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
                         severity=Severity.MINOR,
                         message=f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。",
                         location=self._locate(doc, m)))
@@ -146,12 +161,12 @@ class NumberingCheck(Check):
         for label, fig in figures.items():
             if label not in mentioned:
                 findings.append(self.finding(
-                    Status.ADVISORY, "figure_not_mentioned", f"图 {label} 在正文中没有被提及",
+                    Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=fig.location))
         return findings
 
     def _check_tables(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
-        tables = {t.label: t for t in doc.tables}
+        tables = {canonical_label(t.label): t for t in doc.tables}
         if not tables:
             return []
         findings: list[Finding] = []
@@ -163,19 +178,19 @@ class NumberingCheck(Check):
                 reported_missing.add(m.label)
                 findings.append(self.finding(
                     Status.CONFIRMED, "table_number_missing", f"正文提到的表 {m.label} 不存在",
-                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('表', tables)}。",
+                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('表', [t.label for t in tables.values()])}。",
                     location=self._locate(doc, m)))
 
         mentioned = {m.label for m in mentions if m.kind == "table" and m.label in tables}
         for label, table in tables.items():
             if label not in mentioned:
                 findings.append(self.finding(
-                    Status.ADVISORY, "table_not_mentioned", f"表 {label} 在正文中没有被提及",
+                    Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=table.location))
         return findings
 
     def _check_equations(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
-        equations = {e.label: e for e in doc.equations}
+        equations = {canonical_label(e.label): e for e in doc.equations}
         if not equations:
             return []
         findings: list[Finding] = []
@@ -186,7 +201,7 @@ class NumberingCheck(Check):
                 findings.append(self.finding(
                     Status.CONFIRMED, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
                     severity=Severity.MINOR,
-                    message=f"识别到的公式编号：{'、'.join(_ordered_labels(equations))}。",
+                    message=f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。",
                     location=self._locate(doc, m)))
         return findings
 
@@ -195,8 +210,25 @@ class NumberingCheck(Check):
         return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
 
 
+def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
+    """“Figs. 2-4” 在按章编号的论文里是图 2-4，在普通论文里是图 2 到图 4。
+
+    编号本身存在、或论文用的就是按章编号（有带“-”的编号）时，按一个编号处理；否则按区间展开。
+    """
+    if "-" not in m.label or m.label in known or any("-" in k for k in known):
+        return [m]
+    a, b = m.label.split("-", 1)
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 20:
+        return [m]
+    return [_Mention(m.kind, str(n), [], m.raw, m.sentence) for n in range(int(a), int(b) + 1)]
+
+
+def _label_key(label: str) -> tuple:
+    return tuple(int(part) if part.isdigit() else 10 ** 6 for part in re.split(r"[.\-]", label.lstrip("S")))
+
+
 def _ordered_labels(labels) -> list[str]:
-    return sorted(labels, key=lambda x: (not x.isdigit(), int(x) if x.isdigit() else 0, x))
+    return sorted(labels, key=lambda x: (x.startswith("S"), _label_key(x), x))
 
 
 def _label_text(prefix: str, labels) -> str:

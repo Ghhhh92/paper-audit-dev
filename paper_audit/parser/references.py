@@ -1,0 +1,215 @@
+"""参考文献：切分条目，解析作者、题名、出处、年份、卷期页、DOI。
+
+支持三类常见格式：
+1. GB/T 7714（中文论文的标准格式），以文献类型标识 [J][C][M][D] 等为特征：
+       [1] HE K, ZHANG X, REN S, et al. Deep residual learning for image recognition[C]//Proceedings of CVPR. 2016: 770-778.
+       [5] 张三, 李四. 显微图像分类方法综述[J]. 计算机学报, 2022, 12(3): 45-67.
+   注意：GB/T 中英文作者写作 “姓 名首字母”（HE K），姓在前，取姓氏要用 author_surname()。
+2. 顺序编码的英文格式（IEEE 等）：[1] K. He, X. Zhang, … Deep residual learning … In CVPR, pages 770–778, 2016.
+3. 著者-出版年格式（APA 等）：He, K., & Sun, J. (2016). Title. Venue, 1(2), 3–4.
+"""
+
+from __future__ import annotations
+
+import re
+
+from ..models import Line, Location, Reference
+from .text import ABBREVIATIONS, TextStream, has_cjk
+
+REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Z\u4e00-\u9fff])")
+DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
+ARXIV_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5})", re.I)
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+# GB/T 7714 文献类型标识：J 期刊、C 会议论文集、M 专著、D 学位论文、R 报告、S 标准、P 专利、N 报纸、
+# A 析出文献、G 汇编、Z 其他、EB 电子公告、DB 数据库、CP 计算机程序，可带 /OL（联机）
+GBT_TYPE_RE = re.compile(r"\[(?P<type>J|C|M|D|R|S|P|N|A|G|Z|EB|DB|CP)(?:/OL)?\]")
+VOL_ISSUE_PAGES_RE = re.compile(
+    r"(?P<vol>\d{1,4})\s*(?:\((?P<issue>[^)]{1,12})\))?\s*:\s*(?P<pages>[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?)")
+# APA 作者表以 “姓, 名缩写.” 开头；IEEE 以名缩写开头（“K. He, X. Zhang”），两者都含 “, X.”，只能看开头
+APA_AUTHORS_RE = re.compile(r"\s*(?:[a-z]+\s+)*[A-Z][\w'’\-]+(?:\s+[a-z]+)*,\s*(?:[A-Z]\.\s*-?)+")
+PAGES_WORD_RE = re.compile(r"(?:pages?|pp\.?)\s*(?P<pages>\d+\s*[-–]\s*\d+)", re.I)
+
+
+def parse_references(lines: list[Line]) -> list[Reference]:
+    entries = _split_entries([ln for ln in lines if ln.kind == "references"])
+    refs = []
+    for i, entry in enumerate(entries, start=1):
+        stream = TextStream.from_lines(entry)
+        m = REF_START_RE.match(stream.text)
+        label = (m.group(1) or m.group(2)) if m else str(i)
+        refs.append(parse_reference(stream.text, label, stream.locate(0, len(stream.text))))
+    return refs
+
+
+def _split_entries(lines: list[Line]) -> list[list[Line]]:
+    """有编号（[1] 或 1.）时按编号切分；没有编号时按悬挂缩进切分（每条第一行顶格，续行缩进）。"""
+    if not lines:
+        return []
+    if sum(1 for ln in lines if REF_START_RE.match(ln.text)) >= max(2, len(lines) // 6):
+        entries: list[list[Line]] = []
+        for ln in lines:
+            if REF_START_RE.match(ln.text) or not entries:
+                entries.append([ln])
+            else:
+                entries[-1].append(ln)
+        return entries
+    entries = []
+    margins: dict[tuple[int, int], float] = {}
+    for ln in lines:
+        key = (ln.page, int(ln.bbox[0] > 300))           # 每页每栏的左边界
+        margins[key] = min(margins.get(key, ln.bbox[0]), ln.bbox[0])
+    for ln in lines:
+        key = (ln.page, int(ln.bbox[0] > 300))
+        starts = ln.bbox[0] - margins[key] < 0.5 * max(ln.size, 6)
+        if starts or not entries:
+            entries.append([ln])
+        else:
+            entries[-1].append(ln)
+    return entries
+
+
+def parse_reference(raw: str, label: str, location: Location) -> Reference:
+    body = REF_START_RE.sub("", raw).strip()
+    body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)   # DOI 在斜杠后折行时会多出空格：“10.1038/ nature14539”
+    doi_m = DOI_RE.search(body)
+    doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
+    arxiv_m = ARXIV_RE.search(body)
+    without_doi = re.sub(r"\s*(?:DOI|doi)\s*[:：]?\s*$", "", DOI_RE.sub("", body).strip())
+    years = YEAR_RE.findall(without_doi)
+    fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
+    return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
+                     year=years[-1] if years else "", location=location, **fields)
+
+
+# ---------------------------------------------------------------------------
+# GB/T 7714
+# ---------------------------------------------------------------------------
+
+def _parse_gbt(text: str) -> dict:
+    m = GBT_TYPE_RE.search(text)
+    before, after = text[:m.start()].strip(), text[m.end():].strip()
+    # 作者与题名之间是最后一个 “. ”（英文作者以 “et al.” 或姓名首字母结尾，中文作者后是 “.” 或 “．”）
+    cut = max(before.rfind(". "), before.rfind("．"), before.rfind("。"))
+    if cut >= 0:
+        authors_text, title = before[:cut], before[cut + 1:].strip()
+    else:
+        authors_text, title = "", before
+    venue = ""
+    if after.startswith("//"):                              # [C]//论文集名. 出版地: 出版者, 年: 页码.
+        venue = re.split(r"\.\s|[.．]$|,\s*(?:19|20)\d{2}", after[2:], maxsplit=1)[0]
+    else:
+        rest = after.lstrip(".．。 ")
+        if m.group("type") in ("M", "D", "R", "S"):          # 专著、学位论文等：出版地: 出版者, 年.
+            pm = re.match(r"[^:：,，]{1,20}[:：]\s*(?P<pub>[^,，]+)", rest)
+            venue = pm.group("pub") if pm else re.split(r"[,，]", rest, maxsplit=1)[0]
+        else:                                                # 期刊等：刊名, 年, 卷(期): 页码.
+            venue = re.split(r"[,，]", rest, maxsplit=1)[0]
+    vip = VOL_ISSUE_PAGES_RE.search(after)
+    pages = vip.group("pages") if vip else ""
+    if not pages:
+        pm = re.search(r"(?:19|20)\d{2}\s*[:：]\s*(\d+\s*-\s*\d+)", after)
+        pages = pm.group(1) if pm else ""
+    return {
+        "authors": split_authors(authors_text),
+        "title": title,
+        "venue": venue.strip(" .．"),
+        "volume": vip.group("vol") if vip and m.group("type") == "J" else "",
+        "issue": (vip.group("issue") or "") if vip and m.group("type") == "J" else "",
+        "pages": re.sub(r"\s+", "", pages),
+        "doc_type": m.group("type"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 其他格式（IEEE、APA 等）
+# ---------------------------------------------------------------------------
+
+def _parse_other(text: str) -> dict:
+    apa = re.search(r"\((?:19|20)\d{2}[a-z]?\)\.?", text)
+    if apa and apa.start() < 200:                            # 著者-出版年：作者 (年). 题名. 出处
+        authors_text = text[:apa.start()]
+        segments = _split_segments(text[apa.end():])
+        title = segments[0] if segments else ""
+        venue_raw = segments[1] if len(segments) > 1 else ""
+    else:
+        segments = _split_segments(text)
+        authors_text = segments[0] if len(segments) > 1 else ""
+        title = segments[1] if len(segments) > 1 else ""
+        venue_raw = segments[2] if len(segments) > 2 else ""
+    venue = re.split(r",\s*(?:\d|pages|vol|pp)", re.sub(r"^In\s+", "", venue_raw).strip(), flags=re.I)[0].strip()
+    vip = VOL_ISSUE_PAGES_RE.search(text)
+    pages_m = PAGES_WORD_RE.search(text) or vip
+    return {
+        "authors": split_authors(authors_text),
+        "title": title.strip(),
+        "venue": venue,
+        "volume": vip.group("vol") if vip else "",
+        "issue": (vip.group("issue") or "") if vip else "",
+        "pages": re.sub(r"\s+", "", pages_m.group("pages")).replace("–", "-") if pages_m else "",
+        "doc_type": "",
+    }
+
+
+def _split_segments(text: str) -> list[str]:
+    """按 “. ” 切分，跳过人名首字母（“K. He”）和缩写。"""
+    segments, start = [], 0
+    for m in re.finditer(r"\.\s+", text):
+        token = re.search(r"(\S+)$", text[start:m.start()])
+        word = token.group(1) if token else ""
+        if re.fullmatch(r"[A-Z]|[A-Z]\.[A-Z]|[A-Z][a-z]?\.[A-Z]", word) or word.lower() in ABBREVIATIONS - {"al"}:
+            continue
+        segments.append(text[start:m.start()].strip())
+        start = m.end()
+    tail = text[start:].strip().rstrip(".")
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+# ---------------------------------------------------------------------------
+# 作者
+# ---------------------------------------------------------------------------
+
+def split_authors(text: str) -> list[str]:
+    text = re.sub(r"[,，]?\s*(?:et\s+al\.?|等)\s*$", "", (text or "").strip())
+    if "&" in text or APA_AUTHORS_RE.match(text):              # APA：“He, K., & Sun, J.”
+        parts = re.split(r",?\s*&\s*|(?<=\.),\s*(?=[A-Z][a-z])", text)
+        return [p.strip(" ,") for p in parts if p.strip(" ,")]
+    parts = re.split(r",\s*(?:and\s+)?|\s+and\s+|，|、|;|；", text)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def author_surname(name: str) -> str:
+    """从一个作者名中取姓氏，兼容各种写法：
+
+        "K. He" / "Kaiming He"     → He        （名在前）
+        "HE K" / "He K" / "LeCun Y" → HE / He / LeCun（GB/T、Vancouver：姓在前，名缩写在后）
+        "HE Kaiming"               → HE         （全大写的是姓）
+        "He, K."                   → He         （APA：逗号前是姓）
+        "van der Maaten L"         → van der Maaten
+        "张三"                      → 张三       （中文姓名整体比较）
+    """
+    name = (name or "").strip().strip(",.")
+    if not name:
+        return ""
+    if has_cjk(name):
+        return re.sub(r"\s+", "", name)
+    if "," in name:
+        return name.split(",")[0].strip()
+    tokens = name.replace(".", ". ").split()
+    if len(tokens) >= 2:
+        caps_word = re.fullmatch(r"[A-Z][A-Z'’\-]+", tokens[0]) is not None
+        if caps_word and all(_is_initials(t) for t in tokens[1:]):
+            return tokens[0]                                  # GB/T：HE K、LECUN Y、WU JH
+        if _is_initials(tokens[-1]) and not _is_initials(tokens[0]):
+            k = len(tokens)
+            while k > 1 and _is_initials(tokens[k - 1]):
+                k -= 1
+            return " ".join(tokens[:k])                       # He K、Smith JA、van der Maaten L
+        if caps_word and not tokens[-1].isupper():
+            return tokens[0]                                  # HE Kaiming
+    return tokens[-1]                                         # K. He、Kaiming He
+
+
+def _is_initials(token: str) -> bool:
+    return re.fullmatch(r"(?:[A-Z]\.?){1,3}", token) is not None

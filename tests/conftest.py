@@ -2,6 +2,7 @@
 
 样例论文 fixtures/sample_paper.pdf 中预埋的错误见 fixtures/EXPECTED.md；
 fixtures/clean_paper.pdf 是改正了全部错误的版本，任何核查项都不应在上面报告问题。
+中文样例在 fixtures/zh/，预埋的错误见 fixtures/zh/EXPECTED_zh.md。
 """
 
 from __future__ import annotations
@@ -11,13 +12,19 @@ from pathlib import Path
 import pytest
 
 from paper_audit.checks import Services
-from paper_audit.models import Finding, PaperDoc
+from paper_audit.models import Finding, Location, PaperDoc, Sentence, Table
 from paper_audit.parser import parse_pdf
 from paper_audit.review import run_checks
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SAMPLE_PDF = FIXTURES / "sample_paper.pdf"
 CLEAN_PDF = FIXTURES / "clean_paper.pdf"
+ZH = FIXTURES / "zh"
+ZH_SAMPLE_PDF = ZH / "zh_sample.pdf"                  # 中文期刊（xelatex 双栏），含预埋错误
+ZH_CLEAN_PDF = ZH / "zh_clean.pdf"
+ZH_THESIS_PDF = ZH / "zh_thesis_sample.pdf"           # 学位论文（Word 导出），含预埋错误
+ZH_THESIS_CLEAN_PDF = ZH / "zh_thesis_clean.pdf"
+ZH_THESIS_FULL_PDF = ZH / "zh_thesis_full.pdf"        # 完整学位论文结构（封面、目录、页眉页脚），内容无错误
 
 
 @pytest.fixture(scope="session")
@@ -28,6 +35,46 @@ def sample_doc() -> PaperDoc:
 @pytest.fixture(scope="session")
 def clean_doc() -> PaperDoc:
     return parse_pdf(CLEAN_PDF)
+
+
+@pytest.fixture(scope="session")
+def zh_doc() -> PaperDoc:
+    return parse_pdf(ZH_SAMPLE_PDF)
+
+
+@pytest.fixture(scope="session")
+def zh_clean_doc() -> PaperDoc:
+    return parse_pdf(ZH_CLEAN_PDF)
+
+
+@pytest.fixture(scope="session")
+def zh_thesis_doc() -> PaperDoc:
+    return parse_pdf(ZH_THESIS_PDF)
+
+
+@pytest.fixture(scope="session")
+def zh_thesis_clean_doc() -> PaperDoc:
+    return parse_pdf(ZH_THESIS_CLEAN_PDF)
+
+
+@pytest.fixture(scope="session")
+def zh_thesis_full_doc() -> PaperDoc:
+    return parse_pdf(ZH_THESIS_FULL_PDF)
+
+
+def text_doc(*sentences: str, kind: str = "body", section: str = "", tables: list[list[list[str]]] | None = None,
+             **objects) -> PaperDoc:
+    """用几句话（和可选的表格）构造一个最小的 PaperDoc，用来单独测试某种写法。
+
+    tables 中每个表是二维列表，第 0 行为表头，表号依次为 1、2……；
+    objects 可以传 figures=[Figure(...)] 等其他对象。
+    """
+    loc = Location(page=1, bboxes=[(0, 0, 100, 10)])
+    sents = [Sentence(id=f"s-{i + 1}", text=t, kind=kind, section=section, location=loc)
+             for i, t in enumerate(sentences)]
+    tbls = [Table(label=str(i + 1), caption=f"表 {i + 1}", location=loc, rows=rows, page=1)
+            for i, rows in enumerate(tables or [])]
+    return PaperDoc(filename="synthetic.pdf", page_count=1, sentences=sents, tables=tbls, **objects)
 
 
 def run(doc: PaperDoc, check_id: str, services: Services | None = None, pdf: Path = SAMPLE_PDF) -> list[Finding]:

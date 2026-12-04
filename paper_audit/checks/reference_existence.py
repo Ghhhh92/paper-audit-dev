@@ -2,12 +2,24 @@
 
 有 DOI 时先查 Crossref；DOI 查不到或题名不相符时，再按题名检索并打分。
 查不到可靠记录的标为“待核实”，不判定为编造。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
+
+Crossref 覆盖不到的文献不标“待核实”，而是“无法判断”，并说明原因：
+- 中文文献（多数中文期刊、学位论文、图书不在 Crossref 登记）；
+- 专著、学位论文、标准、专利、报告、报纸、网页等 Crossref 收录很少的类型（GB/T 7714 类型标识）；
+- DOI 存在但不是 Crossref 登记的（拿不到题名，无法比对）。
+DOI 在 doi.org 也查不到时，无论中英文都标“待核实”：这是可以确定的异常。
 """
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from ..models import Evidence, Severity, Status
-from ._crossref import resolve
+from ._crossref import _has_cjk, resolve
+
+# Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
+UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
+                   "G": "汇编", "Z": "其他文献", "EB": "网络资源", "DB": "数据库", "CP": "计算机程序"}
 from .base import Check, CheckContext, CheckOutcome, register
 
 
@@ -26,11 +38,28 @@ class ReferenceExistenceCheck(Check):
             return self.not_assessable("offline", "离线模式，未核验参考文献")
 
         findings = []
-        verified = to_verify = errors = 0
+        verified = to_verify = errors = uncovered = 0
         for ref in refs:
             result = resolve(ctx.services.http, ref)
             if result.status == "verified":
                 verified += 1
+                continue
+            if result.status == "doi_registered":
+                uncovered += 1
+                findings.append(self.finding(
+                    Status.NOT_ASSESSABLE, "doi_not_in_crossref", f"参考文献 [{ref.label}] 的 DOI 有效，但无法自动比对",
+                    severity=Severity.INFO, location=ref.location,
+                    message="该 DOI 已在 doi.org 登记，但不是 Crossref 登记的（中文期刊常见），"
+                            "系统拿不到它的题名和作者，请打开链接核对是否为同一篇文献。",
+                    evidence=[Evidence(label="DOI 链接", text=ref.doi, url=f"https://doi.org/{ref.doi}")]))
+                continue
+            if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
+                uncovered += 1
+                findings.append(self.finding(
+                    Status.NOT_ASSESSABLE, _uncovered_reason(ref)[0], f"参考文献 [{ref.label}] 无法自动核验",
+                    severity=Severity.INFO, location=ref.location, message=_uncovered_reason(ref)[1],
+                    evidence=[Evidence(label="在百度学术中检索", text=ref.title or ref.raw[:80],
+                                       url="https://xueshu.baidu.com/s?wd=" + quote(ref.title or ref.raw[:80]))]))
                 continue
             if result.status == "error":
                 errors += 1
@@ -65,8 +94,20 @@ class ReferenceExistenceCheck(Check):
             ))
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
+                   + (f"，无法自动核验 {uncovered} 条" if uncovered else "")
                    + (f"，查询失败 {errors} 条" if errors else "") + "。")
         return CheckOutcome(findings=findings, summary=summary)
+
+
+def _uncovered_reason(ref) -> tuple[str, str] | None:
+    """Crossref 覆盖不到这条文献的原因：(原因代码, 说明)；能覆盖时返回 None。"""
+    if _has_cjk(ref.title) or any(_has_cjk(a) for a in ref.authors[:1]):
+        return ("cjk_not_supported", "中文文献大多没有在 Crossref 登记，系统暂时无法自动核验。"
+                "这不代表文献有问题，请在中国知网、万方等数据库核对。")
+    if ref.doc_type in UNCOVERED_TYPES:
+        kind = UNCOVERED_TYPES[ref.doc_type]
+        return ("type_not_supported", f"该文献是{kind}，Crossref 对这类文献收录很少，系统无法自动核验，请人工核对。")
+    return None
 
 
 def _record_title(record: dict) -> str:

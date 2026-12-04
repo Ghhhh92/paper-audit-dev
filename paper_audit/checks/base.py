@@ -83,9 +83,13 @@ class Check:
                        evidence=evidence or [], computation=computation)
 
     def not_assessable(self, reason_code: str, title: str, message: str = "") -> CheckOutcome:
-        """条件不满足时直接返回“无法评估”。"""
+        """条件不满足、无法判断时返回“无法评估”（产生一条发现项，提醒人工处理）。"""
         f = self.finding(Status.NOT_ASSESSABLE, reason_code, title, severity=Severity.INFO, message=message)
         return CheckOutcome(findings=[f], summary=title)
+
+    def not_applicable(self, summary: str) -> CheckOutcome:
+        """论文中没有这一项要检查的对象（如没有参考文献表、没有表格）时返回，不产生发现项。"""
+        return CheckOutcome(findings=[], summary=summary)
 
 
 # ---------------------------------------------------------------------------

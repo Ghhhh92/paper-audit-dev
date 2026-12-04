@@ -10,7 +10,7 @@ import re
 from difflib import SequenceMatcher
 
 from ..models import Evidence, Severity, Status
-from ._crossref import _normalize, _surname, _title, _title_similarity, _year, resolve
+from ._crossref import _has_cjk, _normalize, _surname, _title, _title_similarity, _titles, _year, resolve
 from .base import Check, CheckContext, CheckOutcome, register
 
 PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—]+\s*(\d+)", re.I)
@@ -61,13 +61,18 @@ class CitationMetadataCheck(Check):
         diffs: list[tuple[str, str, str, str]] = []
 
         rec_title = _title(record)
-        if ref.title and rec_title and _title_similarity(ref.title, rec_title) < 0.85:
+        cross_language = _has_cjk(ref.title) and not any(_has_cjk(t) for t in _titles(record))
+        best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+        if ref.title and rec_title and not cross_language and best_title < 0.85:
             diffs.append(("题名", ref.title, rec_title, "major"))
 
         rec_authors = [str(a.get("family", "")) for a in (record.get("author") or []) if isinstance(a, dict)]
         if ref.authors and rec_authors:
             cited_first = _surname(ref.authors[0])
-            if cited_first.lower() != rec_authors[0].lower():
+            comparable = _has_cjk(cited_first) == _has_cjk(rec_authors[0])   # 中文姓名与拼音不比较
+            same = (cited_first.lower() == rec_authors[0].lower()
+                    or (_has_cjk(cited_first) and cited_first.startswith(rec_authors[0])))
+            if comparable and not same:
                 diffs.append(("第一作者", cited_first, rec_authors[0], "major"))
 
         rec_year = _year(record)
@@ -79,12 +84,12 @@ class CitationMetadataCheck(Check):
             diffs.append(("年份", ref.year, rec_year, "minor" if gap == 1 else "major"))
 
         rec_venue = _container_title(record)
-        if ref.venue and rec_venue:
+        if ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue):
             similarity = SequenceMatcher(None, _normalize(ref.venue), _normalize(rec_venue)).ratio()
             if similarity < 0.6:
                 diffs.append(("发表来源", ref.venue, rec_venue, "minor"))
 
-        cited_pages = _pages_from_raw(ref.raw)
+        cited_pages = ref.pages or _pages_from_raw(ref.raw)
         rec_pages = str(record.get("page") or "").strip()
         if cited_pages and rec_pages:
             cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)

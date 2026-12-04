@@ -1,0 +1,41 @@
+"""解析流程：把 PDF 变成 PaperDoc。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import pymupdf
+
+from ..models import Location, PaperDoc
+from . import layout, objects, references, regions, sentences
+from .text import TextStream
+
+
+def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
+    """依次：读出视觉行并分段 → 标注区域 → 检测表格区域 → 切句子、找引用 → 参考文献 → 图表公式对象。"""
+    path = Path(path)
+    with pymupdf.open(path) as pdf:
+        pages = layout.read_document(pdf)
+        lines = [ln for p in pages for ln in p.lines]
+        title = regions.mark_regions(lines, layout.body_font_size(lines))
+        page_tables = objects.detect_tables(pdf, lines)
+    sents, citations = sentences.build_sentences(lines)
+    refs = references.parse_references(lines)
+    figures, tables, equations = objects.build_objects(lines)
+    objects.fill_tables(tables, page_tables)
+    return PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
+                    sentences=sents, references=refs, citations=citations,
+                    figures=figures, tables=tables, equations=equations)
+
+
+def locate_text(doc: PaperDoc, text: str, page: Optional[int] = None) -> Optional[Location]:
+    """在原文中找一小段文字（不跨行），返回位置；找不到返回 None。可指定优先查找的页。"""
+    lines = doc.lines()
+    if page is not None:
+        lines = sorted(lines, key=lambda ln: ln.page != page)
+    for ln in lines:
+        i = ln.text.find(text)
+        if i >= 0:
+            return TextStream.from_lines([ln]).locate(i, i + len(text))
+    return None
