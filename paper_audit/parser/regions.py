@@ -52,11 +52,13 @@ ABSTRACT_RE = re.compile(r"^(?:abstract(?=$|[\s:：.—-])|摘\s*要)\s*[:：.�
 KEYWORDS_RE = re.compile(r"^(?:关\s*键\s*[词字]|key\s*words?|index\s+terms)\s*[:：]?", re.I)
 REFERENCES_RE = re.compile(r"^(?:\d+\.?\s*)?(?:references|bibliography|参考文献)$", re.I)
 # 参考文献之后可能还有附录、致谢等，遇到这些标题就离开参考文献区
-AFTER_REFERENCES_RE = re.compile(r"^(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
+AFTER_REFERENCES_RE = re.compile(r"^(?:[\d.]+\s*)?(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
+                                 r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
                                  r"appendix|acknowledg|supplementary|about the authors?|authors?\s*biograph|biograph)",
                                  re.I)
 # 其中属于文末附属内容（不是正文）的
-BACK_MATTER_RE = re.compile(r"^(?:作者简介|作者介绍|通讯作者简介|个人简历|作者简历|攻读|在学期间|"
+BACK_MATTER_RE = re.compile(r"^(?:[\d.]+\s*)?(?:作者简介|作者介绍|通讯作者简介|个人简历|作者简历|攻读|在学期间|"
+                            r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
                             r"about the authors?|authors?\s*biograph|biograph)", re.I)
 # 没有标题的作者简介：“王 一，博士生，主要研究方向为…”“张三(1980-)，男，…”
 CN_BIO_RE = re.compile(rf"^[{CJK_CHARS}]{{1,2}}\s*[{CJK_CHARS}]{{1,3}}\s*(?:[(（]\d{{4}}[-–—]?\s*[)）])?\s*[，,]\s*"
@@ -218,6 +220,12 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             ln.kind, ln.section = "heading", section
             continue
         ln.kind, ln.section = region, section
+    if not any(ln.kind in ("body", "abstract") for ln in lines):
+        # 一行正文都没有：没有 “Abstract” 字样、也没有章节标题的排版（杂志文章），前面的内容都停在 front。
+        # 字号与正文相同的 front 行按正文处理（题名、作者等字号不同的行不变）
+        for ln in lines:
+            if ln.kind == "front" and ln.size and abs(ln.size - body_size) <= 0.6:
+                ln.kind = "body"
     return guess_title(lines)
 
 

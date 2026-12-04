@@ -318,6 +318,7 @@ def _figure_regions(pg: pymupdf.Page, drawings: Optional[list] = None) -> list[p
             drawings = pg.get_drawings()
         except Exception:
             drawings = []
+    drawings = [d for d in drawings if not _invisible(d)]
     rects = [pymupdf.Rect(d["rect"]) for d in drawings]
     try:
         if len(drawings) > DENSE_DRAWINGS:     # 几万个散点：PyMuPDF 的聚类要好几秒，改用网格聚类
@@ -343,6 +344,13 @@ def _figure_regions(pg: pymupdf.Page, drawings: Optional[list] = None) -> list[p
         else:
             merged.append(pymupdf.Rect(b))
     return merged
+
+
+def _invisible(d: dict) -> bool:
+    """白色填充、没有描边的形状：杂志排版在每个文字栏后面画的白色底框，页面上看不见，不是图。"""
+    fill = d.get("fill")
+    stroked = d.get("color") is not None and (d.get("width") or 0) > 0
+    return fill is not None and len(fill) >= 3 and min(fill[:3]) >= 0.98 and not stroked
 
 
 def _grid_clusters(rects: list[pymupdf.Rect], tolerance: float = 3.0, cell: float = 6.0) -> list[pymupdf.Rect]:

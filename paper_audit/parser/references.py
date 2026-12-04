@@ -39,7 +39,7 @@ def parse_references(lines: list[Line]) -> list[Reference]:
         stream = TextStream.from_lines(entry)
         m = REF_START_RE.match(stream.text) if numbered else None
         label = (m.group(1) or m.group(2)) if m else str(i)
-        ref = parse_reference(stream.text, label, stream.locate(0, len(stream.text)))
+        ref = parse_reference(stream.text, label, stream.locate(0, len(stream.text)), first_year=not numbered)
         ref.numbered = numbered
         refs.append(ref)
     return refs
@@ -124,7 +124,9 @@ def _looks_numbered(labels: list[int]) -> bool:
     return steps >= 0.6 * (len(labels) - 1)
 
 
-def parse_reference(raw: str, label: str, location: Location) -> Reference:
+def parse_reference(raw: str, label: str, location: Location, first_year: bool = False) -> Reference:
+    """解析一条参考文献。first_year：著者-出版年制（年份紧跟著者，如 “达尔文. 1896. …译. 1996.”）取第一个年份，
+    顺序编码制（年份在出处中，如 “期刊, 2020, 36(12)”）取最后一个。"""
     body = REF_START_RE.sub("", raw).strip()
     body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)   # DOI 在斜杠后折行时会多出空格：“10.1038/ nature14539”
     doi_m = DOI_RE.search(body)
@@ -136,7 +138,16 @@ def parse_reference(raw: str, label: str, location: Location) -> Reference:
                                    without_doi))
     fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
     return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
-                     year=years[-1] if years else "", location=location, **fields)
+                     year=_year(body, years, first_year), location=location, **fields)
+
+
+def _year(body: str, years: list[str], first_year: bool) -> str:
+    """出版年。著者-出版年制中著者后紧跟 “n.d.”（无出版日期）时记为 “n.d.”，正文引用写作 “(邱泽奇, n.d.)”。"""
+    if first_year and re.search(r"^[^\[(（]{0,80}?[.,，．]\s*(?:n\.\s?d|N\.d|N\.D(?=\.\s*[^A-Z\s]))\.", body):  # “N. D.” 是名字缩写
+        return "n.d."
+    if not years:
+        return ""
+    return years[0] if first_year else years[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +259,7 @@ def author_surname(name: str) -> str:
         "张三"                      → 张三       （中文姓名整体比较）
     """
     name = (name or "").strip().strip(",.")
+    name = re.sub(r"[,\s]+(?:Jr|Sr|II|III|IV)\.?$", "", name)       # “Peebles P Z Jr”“Smith, J., Jr.”
     if not name:
         return ""
     if has_cjk(name):

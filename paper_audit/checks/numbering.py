@@ -88,6 +88,12 @@ class NumberingCheck(Check):
             return []    # 没有解析出参考文献表时不做判断，避免把所有引用都报成“不存在”
         if not any(r.numbered for r in doc.references):
             return self._check_author_year(doc)
+        cited_labels = {label for c in doc.citations for label in c.labels}
+        if len(cited_labels & {r.label for r in doc.references}) < 0.3 * len(doc.references):
+            # 参考文献表带编号，正文却几乎没有编号引用：可能正文用的是著者-出版年（“(Knuth, 1989)”），按著者和年份核对
+            author_year = self._check_author_year(doc, min_found=0.5)
+            if author_year is not None:
+                return author_year
         if not doc.citations:
             return []    # 一处 [n] 引用都没找到（可能是上标数字引用），不判断“从未被引用”
         known = {r.label for r in doc.references}
@@ -120,7 +126,7 @@ class NumberingCheck(Check):
                 ))
         return findings
 
-    def _check_author_year(self, doc: PaperDoc) -> list[Finding]:
+    def _check_author_year(self, doc: PaperDoc, min_found: float = 0.0) -> list[Finding] | None:
         """著者-出版年制：文中应出现第一作者姓氏和年份，如 (Smith et al., 2010)、Smith and Lee (2010a)、(张三等, 2020)。
 
         姓氏或年份解析不出来的条目不判断；全文一处都对不上时（多半是解析问题）整体不判断。
@@ -134,11 +140,15 @@ class NumberingCheck(Check):
                 continue
             pattern = (re.escape(surname) if re.search(r"[\u4e00-\u9fff]", surname)
                        else rf"(?<![a-z]){re.escape(surname.lower())}(?![a-z])")
-            found = any(re.search(rf"\b{ref.year}[a-z]?\b", text[m.end():m.end() + 120])
+            year_re = r"n\.\s?d\." if ref.year == "n.d." else rf"\b{re.escape(ref.year)}[a-z]?\b"
+            found = any(re.search(year_re, text[m.end():m.end() + 120], re.I)
                         for m in re.finditer(pattern, text if re.search(r"[\u4e00-\u9fff]", surname) else text.lower()))
             candidates.append((ref, surname, found))
         if not candidates or not any(found for _, _, found in candidates):
-            return []
+            return [] if not min_found else None
+        if min_found and sum(1 for *_, found in candidates) and \
+                sum(1 for *_, found in candidates if found) < min_found * len(candidates):
+            return None              # 按著者-出版年也大多对不上：不是这种情况，交回编号核对
         findings = []
         for ref, surname, found in candidates:
             if not found:
@@ -210,8 +220,9 @@ class NumberingCheck(Check):
                         location=self._locate(doc, m)))
 
         mentioned = {m.label for m in mentions if m.kind == "figure" and m.label in figures}
+        appendix = _appendix_start(doc)
         for label, fig in figures.items():
-            if label not in mentioned:
+            if label not in mentioned and not _in_appendix(fig.location, appendix):
                 findings.append(self.finding(
                     Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=fig.location))
@@ -234,8 +245,9 @@ class NumberingCheck(Check):
                     location=self._locate(doc, m)))
 
         mentioned = {m.label for m in mentions if m.kind == "table" and m.label in tables}
+        appendix = _appendix_start(doc)
         for label, table in tables.items():
-            if label not in mentioned:
+            if label not in mentioned and not _in_appendix(table.location, appendix):
                 findings.append(self.finding(
                     Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=table.location))
@@ -356,6 +368,21 @@ def _is_compound(text: str, start: int, marker: str) -> bool:
 def _is_quantifier(text: str, end: int) -> bool:
     m = re.match(r"\s*([个种类项篇张例人名年月日次组倍])", text[end:])
     return bool(m)
+
+
+def _appendix_start(doc: PaperDoc) -> tuple[int, float] | None:
+    """参考文献表结束的位置（页, y）。之后的图表在附录、补充材料里，常见的示例图集不在正文提及，不报“未被提及”。"""
+    if not doc.references:
+        return None
+    last = max(doc.references, key=lambda r: (r.location.page, max((b[3] for b in r.location.bboxes), default=0)))
+    return last.location.page, max((b[3] for b in last.location.bboxes), default=0)
+
+
+def _in_appendix(location: Location, appendix: tuple[int, float] | None) -> bool:
+    if appendix is None or not location.bboxes:
+        return False
+    page, y = appendix
+    return location.page > page or (location.page == page and location.bboxes[0][1] > y)
 
 
 def _in_citation(text: str, pos: int) -> bool:
