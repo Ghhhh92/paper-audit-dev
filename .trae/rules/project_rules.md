@@ -4,8 +4,8 @@
 
 ## 必须遵守
 
-1. 不要修改测试来让它通过。完成任务卡时只删除 `tests/test_tasks.py` 中对应的 `@TODO_Tn` 标记行。认为测试有误时，停下来说明理由。
-2. `tests/test_checks.py::test_no_false_positives_on_clean_paper` 必须一直通过；它失败说明新规则有误报，要收紧规则。
+1. 不要修改测试来让它通过。完成任务卡时只删除 `tests/test_tasks.py` 或 `tests/test_tasks_zh.py` 中对应的 `@TODO_Tn` 标记行。认为测试有误时，停下来说明理由。
+2. 误报测试必须一直通过：`tests/test_checks.py::test_no_false_positives_on_clean_paper` 和 `tests/test_zh.py::test_full_thesis_no_false_positives`；`tests/test_zh.py` 整个文件都必须通过。失败说明新规则有误报，要收紧规则。
 3. 数值计算一律用 `Decimal`（`paper_audit/checks/_numbers.py` 中的工具），比较用 `within_rounding`。
 4. 每条“确认问题”和“疑似问题”都必须有 `location`，且 `bboxes` 不为空。
 5. `paper_audit/models.py` 中的数据模型只能加字段（带默认值），不能删除或改名已有字段。
@@ -14,7 +14,7 @@
 8. 用户能看到的文字（标题、说明、计算过程、摘要）用中文；`reason_code` 用任务卡中给定的英文名，不要改名。
 9. 新增依赖要写进 `requirements.txt` 并说明理由；能用标准库、pymupdf、httpx 解决的不要加。
 10. 结论类型拿不准时降一级，宁可漏报，不要误报。某类对象一个都没解析出来时，跳过这类检查。
-11. 只做当前任务要求的事，不要顺手重构其他文件。
+11. 只做当前任务要求的事，不要顺手重构其他文件。不要修改 `paper_audit/parser/` 下的文件；解析结果不对时停下来，附上 `python -m paper_audit.parser 论文.pdf` 的输出说明问题。
 12. 改完运行 `pytest`，全部通过才算完成；同时更新被修改的核查项文件顶部文档中的“已实现”列表，并在 `TRAE_GUIDE.md` 第 6 节进度表中把该任务标为 ✅。
 
 ## 代码风格

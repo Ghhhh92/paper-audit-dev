@@ -1,18 +1,27 @@
 """Crossref 核验工具（T5 与 T6 共用）。
 
-只做最小实现：DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
+DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
 所有请求都通过调用方传入的 http（即 ctx.services.http），测试时会换成模拟接口。
+
+中文文献的特殊处理：
+- 很多中文期刊的 DOI 不在 Crossref 登记（由其他 DOI 注册机构登记），Crossref 查不到时
+  再问 doi.org 的 Handle 接口，DOI 存在就不算“DOI 无法解析”；
+- 中文期刊在 Crossref 登记的记录常常只有英文题名，此时按年份、卷期、页码比对。
 """
 
 from __future__ import annotations
 
 import re
+import weakref
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Optional
 from urllib.parse import quote
 
+from ..parser import author_surname
+
 CROSSREF_WORKS = "https://api.crossref.org/works"
+DOI_HANDLES = "https://doi.org/api/handles"
 DOI_TITLE_MATCH = 0.9
 ACCEPT_SCORE = 0.85
 REJECT_SCORE = 0.6
@@ -20,42 +29,48 @@ REJECT_SCORE = 0.6
 
 @dataclass
 class Resolution:
-    status: str                         # verified / weak_match / not_found / error
+    status: str                         # verified / doi_registered / weak_match / not_found / error
     record: Optional[dict[str, Any]] = None
     score: float = 0.0
-    doi_not_found: bool = False
+    doi_not_found: bool = False         # Crossref 和 doi.org 都查不到这个 DOI
+    doi_elsewhere: bool = False         # DOI 存在，但不是 Crossref 登记的（无法取得题名等信息）
     doi_record: Optional[dict[str, Any]] = None
     doi_points_elsewhere: bool = False
     candidates: list[tuple[float, dict[str, Any]]] = field(default_factory=list)
     error: str = ""
 
 
-_CACHE: dict[tuple[int, str, str], Resolution] = {}
+# 每个 http 客户端（即每次审查）一份缓存。用弱引用：客户端关闭回收后缓存随之消失；
+# 不能用 id(http) 作键，旧客户端回收后新客户端可能拿到相同的 id，读到上一次审查的结果
+_CACHE: "weakref.WeakKeyDictionary[Any, dict[tuple[str, str], Resolution]]" = weakref.WeakKeyDictionary()
 
 
 def resolve(http, ref) -> Resolution:
     """核验一条参考文献；同一条文献在同一个 http 客户端下只请求一次。"""
-    key = (id(http), (ref.doi or "").lower(), _normalize(ref.title) + "|" + ref.year)
-    if key in _CACHE:
-        return _CACHE[key]
+    cache = _CACHE.setdefault(http, {})
+    key = ((ref.doi or "").lower(), _normalize(ref.title) + "|" + ref.year)
+    if key in cache:
+        return cache[key]
     try:
         result = _resolve(http, ref)
     except Exception as exc:  # 网络或 JSON 解析错误：单项失败，不影响其他文献
         result = Resolution(status="error", error=f"{type(exc).__name__}: {exc}")
-    _CACHE[key] = result
+    cache[key] = result
     return result
 
 
 def _resolve(http, ref) -> Resolution:
     doi_record = None
-    doi_not_found = False
+    doi_not_found = doi_elsewhere = False
 
     if ref.doi:
         doi_record = _lookup_doi(http, ref.doi)
         if doi_record:
-            if _title_similarity(ref.title, _title(doi_record)) >= DOI_TITLE_MATCH:
-                return Resolution("verified", record=doi_record, score=1.0,
-                                  doi_record=doi_record)
+            if (_title_similarity(ref.title, _title(doi_record)) >= DOI_TITLE_MATCH
+                    or _cross_language_match(ref, doi_record)):
+                return Resolution("verified", record=doi_record, score=1.0, doi_record=doi_record)
+        elif _doi_registered(http, ref.doi):
+            doi_elsewhere = True
         else:
             doi_not_found = True
 
@@ -67,11 +82,13 @@ def _resolve(http, ref) -> Resolution:
                               doi_not_found=doi_not_found, doi_record=doi_record,
                               doi_points_elsewhere=bool(doi_record and doi_record is not best_record),
                               candidates=candidates)
-        if best_score >= REJECT_SCORE:
-            return Resolution("weak_match", score=best_score, doi_not_found=doi_not_found,
-                              doi_record=doi_record,
-                              doi_points_elsewhere=bool(doi_record and doi_record is not best_record),
-                              candidates=candidates)
+    if doi_elsewhere:      # DOI 有效但拿不到元数据：文献存在，只是无法比对题名
+        return Resolution("doi_registered", doi_elsewhere=True, candidates=candidates)
+    if candidates and candidates[0][0] >= REJECT_SCORE:
+        return Resolution("weak_match", score=candidates[0][0], doi_not_found=doi_not_found,
+                          doi_record=doi_record,
+                          doi_points_elsewhere=bool(doi_record and doi_record is not candidates[0][1]),
+                          candidates=candidates)
 
     return Resolution("not_found", doi_not_found=doi_not_found, doi_record=doi_record,
                       doi_points_elsewhere=bool(doi_record), candidates=candidates)
@@ -86,8 +103,30 @@ def _lookup_doi(http, doi: str) -> Optional[dict[str, Any]]:
     return resp.json()["message"]
 
 
+def _doi_registered(http, doi: str) -> bool:
+    """问 doi.org：这个 DOI 是否存在（任何注册机构登记的都算）。responseCode 1 表示存在，100 表示不存在。"""
+    resp = http.get(f"{DOI_HANDLES}/{quote(doi, safe='/')}")
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return resp.json().get("responseCode") == 1
+
+
+def _cross_language_match(ref, record: dict[str, Any]) -> bool:
+    """中文文献对应的 Crossref 记录只有英文题名时：年份一致，且起始页或卷期一致，就认为是同一篇。"""
+    if not _has_cjk(ref.title) or any(_has_cjk(t) for t in _titles(record)):
+        return False
+    if not ref.year or ref.year != _year(record):
+        return False
+    rec_page = _first_int(str(record.get("page") or ""))
+    if ref.pages and rec_page is not None and _first_int(ref.pages) == rec_page:
+        return True
+    return bool(ref.volume and ref.volume == str(record.get("volume") or "")
+                and ref.issue and ref.issue == str(record.get("issue") or ""))
+
+
 def _search(http, ref) -> list[tuple[float, dict[str, Any]]]:
-    author = _surname(ref.authors[0]) if ref.authors else ""
+    author = author_surname(ref.authors[0]) if ref.authors else ""
     query = " ".join(part for part in (ref.title, author, ref.year) if part)
     resp = http.get(CROSSREF_WORKS, params={"query.bibliographic": query, "rows": 5})
     resp.raise_for_status()
@@ -98,7 +137,7 @@ def _search(http, ref) -> list[tuple[float, dict[str, Any]]]:
 
 
 def _score(ref, record: dict[str, Any]) -> float:
-    title = _title_similarity(ref.title, _title(record))
+    title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
     author = 0.0
     if ref.authors:
         author = 1.0 if _same_surname(ref.authors[0], _record_authors(record)) else 0.0
@@ -120,13 +159,30 @@ def _normalize(text: str) -> str:
 
 
 def _surname(name: str) -> str:
-    parts = re.findall(r"[A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff'’-]*", name or "")
-    return parts[-1] if parts else (name or "").strip()
+    """作者姓氏（兼容 “K. He”“HE K”“He, K.”“张三” 等写法），见 parser.author_surname。"""
+    return author_surname(name)
 
 
 def _same_surname(cited: str, record_authors: list[str]) -> bool:
     surname = _surname(cited).lower()
-    return any(_surname(author).lower() == surname for author in record_authors)
+    if not surname or (_has_cjk(surname) and not any(_has_cjk(a) for a in record_authors)):
+        return False   # 中文姓名与拼音记录无法可靠比较
+    for author in record_authors:
+        a = author.lower()
+        if a == surname or _surname(author).lower() == surname:
+            return True
+        if _has_cjk(a) and surname.startswith(a):      # 记录只登记了姓 “张”，文中写全名 “张三”
+            return True
+    return False
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+def _first_int(text: str) -> Optional[int]:
+    m = re.search(r"\d+", text or "")
+    return int(m.group(0)) if m else None
 
 
 def _record_authors(record: dict[str, Any]) -> list[str]:
@@ -137,6 +193,14 @@ def _record_authors(record: dict[str, Any]) -> list[str]:
 def _title(record: dict[str, Any]) -> str:
     titles = record.get("title") or [""]
     return str(titles[0]) if titles else ""
+
+
+def _titles(record: dict[str, Any]) -> list[str]:
+    """记录中的所有题名：Crossref 的中文期刊记录可能同时有中英文题名，或把原文题名放在 original-title。"""
+    out: list[str] = []
+    for key in ("title", "original-title", "short-title"):
+        out += [str(t) for t in (record.get(key) or []) if t]
+    return out or [""]
 
 
 def _year(record: dict[str, Any]) -> str:

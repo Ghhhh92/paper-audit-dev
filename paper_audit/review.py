@@ -56,8 +56,13 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
 def review_pdf(pdf_path: Path, filename: Optional[str] = None, services: Optional[Services] = None,
                check_ids: Optional[list[str]] = None) -> tuple[ReviewResult, PaperDoc]:
     doc = parse_pdf(pdf_path, filename)
+    own_services = services is None
     services = services or default_services(pdf_path)
-    runs, findings = run_checks(doc, services, check_ids)
+    try:
+        runs, findings = run_checks(doc, services, check_ids)
+    finally:
+        if own_services and services.http is not None:
+            services.http.close()      # 自己创建的 HTTP 客户端用完关闭
     result = ReviewResult(review_id=uuid.uuid4().hex[:12], filename=doc.filename, page_count=doc.page_count,
                           checks=runs, findings=findings)
     return result, doc

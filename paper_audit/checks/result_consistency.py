@@ -1,6 +1,13 @@
 """实验结果前后一致性：摘要、正文、结论中的结果数值是否与表格一致。
 
-只在“本文方法 + 表格列名”唯一对应到一个单元格时比较；对应关系由规则推断，结论最多到“疑似”。
+数值与单元格的对应规则（结论最多到“疑似”）：
+- 方法（行）：数值前面最近提到的方法，可以是本文方法（“本文方法”“our method”等），
+  也可以是表格里的某个对比方法（“ResNet”）；
+- 数据集或指标（列）：按分句找。中文 “在 CellBench 上的准确率为 84.27%” 列名在数值前，
+  英文 “84.27% on CellBench” 列名在数值后；分句里没有时，看前面不含数值的分句（“在 CellBench 上，……”）；
+  “分别为 x% 和 y%” / “respectively” 按顺序配对；
+- 提升量、差值（“提高了 5.5%”“by 3.9%”“from 82.1%”）不是表格里的结果，跳过。
+只有方法和列都唯一对应到一个单元格时才比较。
 同时检查“在所有数据集上最优”这类表述是否与表格中的其他方法矛盾。
 """
 
@@ -15,13 +22,34 @@ from ._numbers import to_decimal, within_rounding
 from .base import Check, CheckContext, CheckOutcome, register
 
 PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-OURS_RE = re.compile(r"\b(?:our method|ours|we|proposed)\b|本文|我们", re.I)
+NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+# 指代本文方法的说法。单独的 “we”“我们” 不算：“我们比较了 ResNet（80.4%）” 里的数值不是本文方法的
+OURS_RE = re.compile(
+    r"\b(?:our\s+(?:method|model|approach|network|framework|system)s?|ours|"
+    r"the\s+proposed\s+(?:method|model|approach|network|framework)|proposed\s+(?:method|model|approach))\b|"
+    r"本文(?:提出的|所提的?)?(?:方法|模型|网络|算法|框架)|本文|所提(?:出的)?(?:方法|模型|网络|算法)|本方法|"
+    r"我们(?:提出)?的(?:方法|模型|网络|算法)",
+    re.I,
+)
 SUPERLATIVE_RE = re.compile(
     r"outperform\w*\s+all|best\s+(?:on|across)\s+(?:all|every)|state-of-the-art\s+on\s+all|"
     r"在所有.*(?:最优|最好)|均优于",
     re.I,
 )
-OURS_ROW_NAMES = {"ours", "our method", "proposed", "本文方法", "本文"}
+OURS_ROW_RE = re.compile(
+    r"^(?:ours|our\s+method|our\s+model|proposed(?:\s+method|\s+model)?|本文方法|本文模型|本文|本方法|"
+    r"所提方法|我们的方法)$|[(（]\s*(?:ours|本文|本文方法)\s*[)）]",
+    re.I,
+)
+CLAUSE_SPLIT_RE = re.compile(r"[,;，；]")
+RESPECTIVELY_RE = re.compile(r"分别|respectively", re.I)
+# 数值前后出现这些词时，它是提升量、差值或变化前的数值，不是表格中的结果
+DELTA_BEFORE_RE = re.compile(
+    r"(?:\bby|\bfrom|improvement\s+of|gain\s+of|increase\s+of|decrease\s+of|margin\s+of|"
+    r"提高了?|提升了?|增加了?|增长了?|降低了?|下降了?|减少了?|高出|低于|高于|领先|超出|超过|相差|差距为?|由|从)\s*$",
+    re.I,
+)
+DELTA_AFTER_RE = re.compile(r"^\s*(?:%\s*)?(?:higher|lower|more|less|better|worse|improvement|gain|个百分点|百分点)", re.I)
 
 
 @register
@@ -47,28 +75,24 @@ class ResultConsistencyCheck(Check):
     def _text_vs_table(self, doc, tables) -> tuple[list, int]:
         findings = []
         claims = 0
+        columns = _column_names(tables)
+        methods = _method_names(tables)
         for s in doc.sentences:
-            if not OURS_RE.search(s.text):
-                continue
-            for m in PERCENT_RE.finditer(s.text):
-                raw = m.group(1)
-                column = _nearest_column(s.text, m.start(), tables)
-                if column is None:
-                    continue
-                matches = _matching_cells(tables, column)
+            for m, method, column in _claims(s.text, columns, methods):
+                matches = _matching_cells(tables, method, column)
                 if len(matches) != 1:
                     continue
                 claims += 1
-                table, ours_row, col_index, cell = matches[0]
-                cell_value = to_decimal(cell)
-                if within_rounding(cell_value, raw):
+                raw = m.group(1)
+                table, row, col_index, cell = matches[0]
+                if within_rounding(to_decimal(cell), raw):
                     continue
-                ours_label = table.rows[ours_row][0].strip()
+                row_label = table.rows[row][0].strip()
                 name = f"表 {table.label}" if table.label else "表格"
                 where = _where(s)
                 bbox = None
-                if ours_row < len(table.cell_bboxes) and col_index < len(table.cell_bboxes[ours_row]):
-                    bbox = table.cell_bboxes[ours_row][col_index]
+                if row < len(table.cell_bboxes) and col_index < len(table.cell_bboxes[row]):
+                    bbox = table.cell_bboxes[row][col_index]
                 cell_location = Location(
                     page=table.page or 1,
                     bboxes=[bbox] if bbox else table.location.bboxes,
@@ -76,12 +100,12 @@ class ResultConsistencyCheck(Check):
                 )
                 findings.append(self.finding(
                     Status.SUSPECTED, "text_table_mismatch",
-                    f"{where}中的 {raw}% 与{name} “{ours_label} / {column}” 的 {cell} 不一致",
+                    f"{where}中的 {raw}% 与{name} “{row_label} / {table.rows[0][col_index].strip()}” 的 {cell} 不一致",
                     severity=Severity.MAJOR,
                     message="数值与表格单元格的对应关系由规则推断，请人工确认是否为同一实验设置。",
                     location=locate_text(doc, m.group(0), page=s.location.page) or s.location,
                     evidence=[Evidence(label=f"{name}单元格", text=cell, location=cell_location)],
-                    computation=f"{name} 中 {ours_label} / {column} = {cell}，文中为 {raw}%",
+                    computation=f"{name} 中 {row_label} / {table.rows[0][col_index].strip()} = {cell}，文中为 {raw}%",
                 ))
         return findings, claims
 
@@ -143,37 +167,149 @@ class ResultConsistencyCheck(Check):
 
 def _ours_row(table) -> int | None:
     for row in range(1, len(table.rows)):
-        if table.rows[row] and table.rows[row][0].strip().lower() in OURS_ROW_NAMES:
+        if table.rows[row] and OURS_ROW_RE.search(_row_label(table.rows[row][0])):
             return row
     return None
 
 
-def _matching_cells(tables, column: str):
+def _row_label(text: str) -> str:
+    """行名去掉文献引用和多余空白：“ResNet [3]” → “ResNet”。"""
+    return re.sub(r"\s*\[[\d,\s\-–]+\]\s*$", "", " ".join((text or "").split()))
+
+
+def _column_names(tables) -> list[str]:
+    return sorted({name.strip() for t in tables if t.rows for name in t.rows[0][1:] if name.strip()},
+                  key=len, reverse=True)
+
+
+def _method_names(tables) -> list[str]:
+    """表格中对比方法的行名（不含本文方法行），用于判断数值说的是哪个方法。"""
+    names = set()
+    for t in tables:
+        ours = _ours_row(t)
+        for row in range(1, len(t.rows)):
+            label = _row_label(t.rows[row][0]) if t.rows[row] else ""
+            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label):
+                names.add(label)
+    return sorted(names, key=len, reverse=True)
+
+
+def _mentions(text: str, names: list[str]) -> list[tuple[int, int, str]]:
+    """文中出现的名称 (起, 止, 名称)，长名称优先，互不重叠。"""
+    found: list[tuple[int, int, str]] = []
+    for name in names:
+        for m in re.finditer(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.I):
+            if all(m.end() <= a or m.start() >= b for a, b, _ in found):
+                found.append((m.start(), m.end(), name))
+    return sorted(found)
+
+
+def _claims(text: str, columns: list[str], methods: list[str]):
+    """找出句子中可以与表格比较的结果数值：[(数值的匹配, 方法, 列名)]，方法为 "ours" 或对比方法的行名。"""
+    col_spans = _mentions(text, columns)
+    method_spans = _mentions(text, methods) + [(m.start(), m.end(), "ours") for m in OURS_RE.finditer(text)]
+    method_spans.sort()
+    taken = [(a, b) for a, b, _ in col_spans + method_spans]
+
+    def outside(m) -> bool:          # 列名、方法名里的数字（CIFAR-10、ResNet-50）不算数值
+        return all(m.end() <= a or m.start() >= b for a, b in taken)
+
+    numbers = [m for m in NUMBER_RE.finditer(text) if outside(m)]
+    percents = [m for m in PERCENT_RE.finditer(text) if outside(m)]
+    clauses = _clauses(text)
+    cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
+    out = []
+    for m in percents:
+        if _is_delta(text, m):
+            continue
+        method = _method_for(m, method_spans, clauses)
+        if method is None:
+            continue
+        column = _column_for(m, text, col_spans, numbers, percents, clauses, cjk)
+        if column is not None:
+            out.append((m, method, column))
+    return out
+
+
+def _clauses(text: str) -> list[tuple[int, int]]:
+    bounds, start = [], 0
+    for m in CLAUSE_SPLIT_RE.finditer(text):
+        bounds.append((start, m.start()))
+        start = m.end()
+    bounds.append((start, len(text)))
+    return bounds
+
+
+def _clause_index(pos: int, clauses: list[tuple[int, int]]) -> int:
+    return next((i for i, (a, b) in enumerate(clauses) if a <= pos <= b), len(clauses) - 1)
+
+
+def _is_delta(text: str, m) -> bool:
+    before = text[max(0, m.start() - 16):m.start()]
+    return bool(DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12]))
+
+
+def _method_for(m, method_spans, clauses) -> str | None:
+    """数值前面最近提到的方法；前面没有时，取同一分句中数值后面第一个。"""
+    before = [name for a, b, name in method_spans if b <= m.start()]
+    if before:
+        return before[-1]
+    a, b = clauses[_clause_index(m.start(), clauses)]
+    after = [name for s, e, name in method_spans if m.end() <= s <= b]
+    return after[0] if after else None
+
+
+def _column_for(m, text, col_spans, numbers, percents, clauses, cjk) -> str | None:
+    ci = _clause_index(m.start(), clauses)
+    a, b = clauses[ci]
+    in_clause = [(s, e, name) for s, e, name in col_spans if a <= s and e <= b]
+
+    # “在 A 和 B 上分别为 x% 和 y%” / “x% and y% on A and B, respectively”：按顺序配对
+    tail = text[a:clauses[ci + 1][1]] if ci + 1 < len(clauses) else text[a:b]
+    if RESPECTIVELY_RE.search(tail):
+        clause_percents = [p for p in percents if a <= p.start() <= b and not _is_delta(text, p)]
+        if len(in_clause) == len(clause_percents) >= 2:
+            return in_clause[[p.start() for p in clause_percents].index(m.start())][2]
+
+    prev_num = max((n.end() for n in numbers if a <= n.end() <= m.start()), default=a)
+    next_num = min((n.start() for n in numbers if m.end() <= n.start() <= b), default=b)
+    before = [name for s, e, name in in_clause if prev_num <= s and e <= m.start()]
+    after = [name for s, e, name in in_clause if m.end() <= s and e <= next_num]
+    first, second = (before[-1:], after[:1]) if cjk else (after[:1], before[-1:])
+    if first or second:
+        return (first or second)[0]
+
+    # 分句里没有列名：往前找不含数值的分句（“在 CellBench 数据集上，本文方法的准确率达到 85.3%”）
+    for j in range(ci - 1, -1, -1):
+        pa, pb = clauses[j]
+        if any(pa <= n.start() < pb for n in numbers):
+            break
+        names = [name for s, e, name in col_spans if pa <= s and e <= pb]
+        if names:
+            return names[-1]
+    return None
+
+
+def _matching_cells(tables, method: str, column: str):
+    """方法所在行与列名对应的单元格；method 为 "ours" 时取本文方法行。"""
     matches = []
     for table in tables:
-        ours_row = _ours_row(table)
-        if ours_row is None or not table.rows:
+        if not table.rows:
+            continue
+        if method == "ours":
+            row = _ours_row(table)
+        else:
+            row = next((r for r in range(1, len(table.rows))
+                        if table.rows[r] and _row_label(table.rows[r][0]).lower() == method.lower()), None)
+        if row is None:
             continue
         for col, name in enumerate(table.rows[0]):
             if col == 0 or name.strip().lower() != column.lower():
                 continue
-            cell = table.rows[ours_row][col] if col < len(table.rows[ours_row]) else ""
+            cell = table.rows[row][col] if col < len(table.rows[row]) else ""
             if re.fullmatch(r"\d+(?:\.\d+)?", cell.strip()):
-                matches.append((table, ours_row, col, cell.strip()))
+                matches.append((table, row, col, cell.strip()))
     return matches
-
-
-def _nearest_column(text: str, position: int, tables) -> str | None:
-    names = {name.strip() for table in tables if table.rows for name in table.rows[0][1:] if name.strip()}
-    after, before = [], []
-    for name in names:
-        for m in re.finditer(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.I):
-            if m.start() >= position:
-                after.append((m.start() - position, name))
-            else:
-                before.append((position - m.end(), name))
-    candidates = after or before
-    return min(candidates)[1] if candidates else None
 
 
 def _columns_in_text(table, text: str) -> bool:
@@ -195,6 +331,6 @@ def _where(sentence) -> str:
     section = (sentence.section or "").lower()
     if sentence.kind == "abstract":
         return "摘要"
-    if "conclusion" in section or "结论" in sentence.section:
+    if "conclusion" in section or any(word in sentence.section for word in ("结论", "总结", "结束语")):
         return "结论"
     return "正文"

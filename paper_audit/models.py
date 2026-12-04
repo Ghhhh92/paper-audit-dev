@@ -32,7 +32,7 @@ class Location(BaseModel):
 
 
 # 文本行所属的区域
-LineKind = Literal["front", "abstract", "heading", "body", "caption", "references"]
+LineKind = Literal["front", "abstract", "heading", "body", "caption", "references", "table"]
 
 
 class Line(BaseModel):
@@ -42,6 +42,8 @@ class Line(BaseModel):
     block: int                            # 所在文本块编号（全文递增），同一段落通常在同一块
     kind: LineKind = "body"
     section: str = ""                     # 所在章节标题，如 "2 Methods"
+    size: float = 0.0                     # 字号（这一行中字数最多的那段文字）
+    bold: bool = False                    # 是否粗体（含黑体等标题字体）
 
 
 class Sentence(BaseModel):
@@ -62,6 +64,10 @@ class Reference(BaseModel):
     year: str = ""
     doi: str = ""                         # 小写，不含 https://doi.org/
     arxiv_id: str = ""
+    volume: str = ""
+    issue: str = ""
+    pages: str = ""                       # 如 "436-444"
+    doc_type: str = ""                    # GB/T 7714 文献类型标识：J 期刊、C 会议、M 专著、D 学位论文等
     location: Location
 
 

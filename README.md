@@ -3,6 +3,7 @@
 上传一篇 PDF 论文，系统解析全文，逐项核查，并在原文页面上标出每个问题的位置。
 
 当前状态：框架、PDF 解析、网页、命令行和六项核查均已完成；任务卡 T1–T8 已全部实现并通过测试。
+第二阶段：支持中文期刊论文和学位论文（Word 或 LaTeX 导出的 PDF，GB/T 7714 参考文献、按章编号、目录和页眉页脚）；中文规则补充等任务见 `TRAE_GUIDE.md` 第 4.2 节。
 
 技术方案见 [docs/technical-proposal-v1.docx](docs/technical-proposal-v1.docx)（[Markdown 版](docs/technical-proposal-v1.md)）。
 
@@ -10,7 +11,7 @@
 |---|---|
 | 文中编号对应 | 已实现：文献编号、图号、表号、子图号、公式号 |
 | 数值计算准确性 | 已实现：占比、百分点/相对变化、合计、表格合计 |
-| 参考文献真实性 | 已实现（Crossref） |
+| 参考文献真实性 | 已实现（Crossref + doi.org）；中文文献和图书、学位论文等 Crossref 收录很少的类型标为“无法判断” |
 | 引用信息准确性 | 已实现 |
 | 图片是否疑似 AI 生成 | 已实现（接口未配置时返回无法评估） |
 | 实验结果前后一致性 | 已实现 |
@@ -22,7 +23,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 32 passed
+# 测试：第二阶段开始时应显示 72 passed, 44 skipped（skipped 是任务 T9–T14 的验收测试）
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
@@ -35,7 +36,7 @@ python -m paper_audit.cli tests/fixtures/sample_paper.pdf --offline
 python -m paper_audit.parser tests/fixtures/sample_paper.pdf
 ```
 
-样例论文中预埋的错误及各自由哪个任务负责，见 [tests/fixtures/EXPECTED.md](tests/fixtures/EXPECTED.md)。
+样例论文中预埋的错误及各自由哪个任务负责，见 [tests/fixtures/EXPECTED.md](tests/fixtures/EXPECTED.md)；中文样例见 [tests/fixtures/zh/EXPECTED_zh.md](tests/fixtures/zh/EXPECTED_zh.md)。
 
 ## 结论类型
 
@@ -52,13 +53,13 @@ python -m paper_audit.parser tests/fixtures/sample_paper.pdf
 ```
 paper_audit/
   models.py      数据模型（PaperDoc 解析结果、Finding 发现项）
-  parser.py      PDF 解析
+  parser/        PDF 解析（版面、区域、图表公式、句子、参考文献）
   checks/        核查项，一个文件一项；新增判定依据就是在这里加文件
   review.py      运行全部核查项
   api.py         Web 接口；static/index.html 是网页
   cli.py         命令行
   config.py      配置
-tests/           测试；test_tasks.py 是任务卡的验收测试
+tests/           测试；test_tasks.py、test_tasks_zh.py 是任务卡的验收测试，test_zh.py 是中文支持的测试
 TRAE_GUIDE.md    开发说明书（任务卡）
 .trae/rules/     Trae 的项目规则
 ```

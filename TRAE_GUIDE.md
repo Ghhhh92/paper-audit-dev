@@ -1,10 +1,11 @@
 # 开发说明书（给 Trae）
 
 本项目是“学术论文可信性审查系统”的最小可运行版本。框架、解析、网页和六项核查已经完成；T1–T8 任务卡均已实现并通过测试。
+第二阶段（中文论文支持）：解析器已重写，中文期刊和学位论文可以正确解析；剩下的规则补充和工具类工作是任务卡 T9–T14（第 4.2 节）。
 
 - **第 0 节写给人**：怎么用 Trae 一张张完成任务卡。
 - **第 1–3 节写给 Trae**：项目结构、开发规则、结论类型的选择原则。每个任务开始前都要读。
-- **第 4 节是任务卡**：每张卡最后有一段“提示词”，整段复制给 Trae 即可。
+- **第 4 节是任务卡**：每张卡最后有一段“提示词”，整段复制给 Trae 即可。第一阶段 T1–T8 已完成，第二阶段 T9–T14 在 4.2 节。
 
 ---
 
@@ -15,7 +16,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 应显示 17 passed, 15 skipped
+   pytest                       # 第二阶段开始时应显示 72 passed, 44 skipped（skipped 是 T9–T14 的验收测试）
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -23,18 +24,19 @@
 
 ### 每张任务卡的流程
 
-1. 新开一个 Trae 对话（每张卡一个对话，避免上下文混乱），使用智能体模式（Builder / SOLO 等能改文件、能运行命令的模式）。
+1. 新开一个 Trae 对话（每张卡一个对话，避免上下文混乱），使用智能体模式（Builder / SOLO 等能改文件、能运行命令的模式）。第二阶段的任务卡在第 4.2 节，测试在 `tests/test_tasks_zh.py`。
 2. 复制任务卡最后的“提示词”整段发给 Trae。
 3. Trae 改完后，自己在终端运行 `pytest`：
    - **全部通过**（只剩后面任务的测试显示 skipped）→ 确认第 6 节进度表已打勾（Trae 会更新），`git commit`。
    - **有失败** → 把 pytest 的错误输出原样贴给 Trae，说“请修复，不要修改测试”。
    - **连续三轮修不好** → `git checkout .` 回退，新开对话重做；或者先让 Trae 只做任务卡中的第一步。
-4. 检查 Trae 有没有改测试：`git diff tests/` 中只应看到删掉的 `@TODO_Tn` 那一行。如果改了别的，让它恢复。
+4. 检查 Trae 有没有改测试：`git diff tests/` 中只应看到删掉的 `@TODO_Tn` 那一行。如果改了别的，让它恢复。第二阶段还要检查 `git diff paper_audit/parser/` 为空（解析器不交给 Trae 改）。
 5. 再用网页上传样例论文看一眼，新功能找出的问题应该出现在列表里，点击能在页面上看到高亮框。
 
 ### 顺序
 
 按 T1 → T8 做。依赖关系：T4、T7 依赖 T3（需要图表对象），T8 依赖 T4（需要表格内容），T6 依赖 T5（复用核验结果）。
+第一阶段 T1–T8 已全部完成。第二阶段 T9–T14 的顺序和依赖见第 4.2 节。
 
 | 任务 | 内容 | 难度 | 依赖 |
 |---|---|---|---|
@@ -66,25 +68,35 @@ PDF ──parser.parse_pdf()──► PaperDoc ──review.run_checks()──�
 ```
 paper_audit/
   models.py          数据模型：PaperDoc（解析结果）、Finding（发现项）等。只能加字段，不能删改已有字段
-  parser.py          PDF 解析：文本行、区域、句子、引用、参考文献；locate_text() 原文定位
+  parser/            PDF 解析（不要修改，见第 4.2 节）。python -m paper_audit.parser 论文.pdf 打印解析结果
+    layout.py        视觉行（合并上标、拆开的行）、页眉页脚、阅读顺序与分栏、段落
+    regions.py       区域：题名作者、摘要、目录、章节标题、正文、图表注、参考文献
+    objects.py       图、表、公式对象；表格检测（有线、三线表、无线表）
+    sentences.py     句子与文献引用
+    references.py    参考文献条目（GB/T 7714、IEEE、APA），作者姓氏 author_surname()
+    text.py          字符规范化、中文判断、句子切分、canonical_label() 编号比较
+    pipeline.py      parse_pdf()、locate_text()
   checks/
     base.py          核查项基类 Check、CheckContext、Services、@register
     _numbers.py      数值工具：to_decimal、decimals_of、within_rounding、fmt
-    numbering.py         ✅ 文中编号对应（文献编号已实现，图表公式是 T3）
-    numeric_accuracy.py  ✅ 数值计算准确性（占比已实现，T1/T2/T4 往这里加）
-    reference_existence.py  ⬜ T5
-    citation_metadata.py    ⬜ T6
-    ai_image.py             ⬜ T7
-    result_consistency.py   ⬜ T8
+    numbering.py         ✅ 文中编号对应（按章编号 2-1 已支持；中文复合词和并列写法是 T9）
+    numeric_accuracy.py  ✅ 数值计算准确性（中文写法补充是 T10）
+    reference_existence.py  ✅ 参考文献真实性（中文文献、Crossref 覆盖不到的类型标为“无法判断”）
+    citation_metadata.py    ✅ 引用信息准确性
+    ai_image.py             ✅ 图片是否疑似 AI 生成
+    result_consistency.py   ✅ 实验结果前后一致性（中文语序、方法归属；“最优”说法补充是 T11）
   review.py          依次运行核查项；default_services() 准备外部能力
   api.py             Web 接口；static/index.html 网页
   cli.py             命令行
   config.py          配置（环境变量、各核查项参数）
 tests/
   test_parser.py / test_checks.py / test_api.py   已实现部分的测试
-  test_tasks.py      任务验收测试（先 skip，完成任务时删掉 @TODO_Tn）
-  fake_crossref.py   模拟的 Crossref 接口（T5、T6 用）
+  test_tasks.py      第一阶段任务验收测试（T1–T8，已全部启用）
+  test_zh.py         中文支持的测试（必须一直通过）
+  test_tasks_zh.py   第二阶段任务验收测试（T9–T14，先 skip，完成任务时删掉 @TODO_Tn）
+  fake_crossref.py   模拟的 Crossref 和 doi.org 接口
   fixtures/          样例论文、干净论文、EXPECTED.md（预埋错误清单）
+  fixtures/zh/       中文样例（期刊、学位论文、完整学位论文结构）、EXPECTED_zh.md、生成脚本 src/
 ```
 
 ### 数据模型要点（paper_audit/models.py）
@@ -92,15 +104,15 @@ tests/
 | 对象 | 主要字段 |
 |---|---|
 | `PaperDoc` | `pages`、`sentences`、`references`、`citations`、`figures`、`tables`、`equations`；`doc.lines(kind)` 取某区域的全部文本行；`doc.sentence(id)` |
-| `Line` | `text`、`page`、`bbox`、`block`（文本块编号）、`kind`（front / abstract / heading / body / caption / references）、`section` |
+| `Line` | `text`、`page`、`bbox`、`block`（文本块编号）、`kind`（front / abstract / heading / body / caption / table / references）、`section`、`size`（字号）、`bold` |
 | `Sentence` | `id`、`text`、`kind`（abstract / body）、`section`（如 "4 Conclusion"）、`location` |
-| `Reference` | `label`、`raw`、`authors`、`title`、`venue`、`year`、`doi`、`arxiv_id`、`location` |
+| `Reference` | `label`、`raw`、`authors`、`title`、`venue`、`year`、`doi`、`arxiv_id`、`volume`、`issue`、`pages`、`doc_type`（GB/T 7714 类型：J/C/M/D…）、`location` |
 | `Citation` | `raw`（"[5, 7]"）、`labels`（["5", "7"]）、`sentence_id`、`location` |
-| `Figure` / `Table` / `Equation` | 已定义好字段，但解析器还没有填充（T3、T4） |
+| `Figure` / `Table` / `Equation` | `label` 是原文编号（“2”“2-1”“S1”）；比较编号时用 `canonical_label()`，“2.1”与“2-1”视为同一个 |
 | `Location` | `page`（从 1 开始）、`bboxes`（PDF 坐标，单位为点，左上角为原点）、`quote` |
 | `Finding` | `status`、`severity`、`reason_code`、`title`、`message`、`location`、`evidence`、`computation` |
 
-注意：表格的文字行（如 “Ours 84.27 91.2”）和公式行的 `kind` 也是 `body`，但它们不构成句子；`doc.sentences` 里只有正文段落和摘要的句子。图注、表注的 `kind` 是 `caption`，也不在句子里。
+注意：检测到的表格区域内的文字行 `kind` 是 `table`；公式行的 `kind` 是 `body`，但不构成句子；`doc.sentences` 里只有正文段落和摘要的句子。图注、表注的 `kind` 是 `caption`，也不在句子里。
 
 ### 已有的工具，直接用
 
@@ -124,8 +136,8 @@ tests/
 
 ## 2. 开发规则（给 Trae，必须遵守）
 
-1. **不要修改测试来让它通过。** 完成任务时只删除 `tests/test_tasks.py` 中对应的 `@TODO_Tn` 标记行。如果认为测试有误，停下来说明理由。
-2. **`tests/test_checks.py::test_no_false_positives_on_clean_paper` 必须一直通过。** 它在改正了全部错误的论文上运行所有核查项，要求没有任何问题。失败说明新规则有误报，要收紧规则。
+1. **不要修改测试来让它通过。** 完成任务时只删除 `tests/test_tasks.py` 或 `tests/test_tasks_zh.py` 中对应的 `@TODO_Tn` 标记行。如果认为测试有误，停下来说明理由。
+2. **误报测试必须一直通过**：`tests/test_checks.py::test_no_false_positives_on_clean_paper`（英文干净论文）和 `tests/test_zh.py::test_full_thesis_no_false_positives`（完整学位论文）。失败说明新规则有误报，要收紧规则。
 3. **数值计算一律用 `Decimal`**（`_numbers.py` 的工具），不要用 `float`；比较时用 `within_rounding`，按原文的小数位判断。
 4. **每条“确认问题”和“疑似问题”都必须有 `location`**，而且 `bboxes` 不能为空。优先用 `locate_text` 精确到出错的文字，找不到时用句子、图注或参考文献条目的位置。
 5. **数据模型只加不改**：可以给 `models.py` 中的类加新字段（必须有默认值），不能删除或改名已有字段。
@@ -135,6 +147,7 @@ tests/
 9. **新增依赖要写进 `requirements.txt`**，并说明理由。能用标准库或已有依赖（pymupdf、httpx）解决的就不要加。
 10. **改完要运行 `pytest`**，全部通过才算完成；同时更新被修改的核查项文件顶部文档说明中的“已实现”列表。
 11. 只做当前任务卡要求的事，不要顺手重构其他文件。
+12. **不要修改 `paper_audit/parser/`**。解析结果不对时停下来说明（附上 `python -m paper_audit.parser` 的输出），不要在核查项里绕过。
 
 ---
 
@@ -551,16 +564,250 @@ tests/
 
 ---
 
+## 4.2 第二阶段任务卡：中文论文（T9–T14）
+
+第二阶段之前，解析器已经重写为 `paper_audit/parser/` 包，支持中文期刊、Word 导出的学位论文和完整的学位论文结构；参考文献核验、结果一致性、按章编号也已改好（测试见 `tests/test_zh.py`）。剩下的是规则补充和工具类工作，验收测试在 `tests/test_tasks_zh.py`，中文样例中预埋的错误见 `tests/fixtures/zh/EXPECTED_zh.md`。
+
+**第二阶段的额外规则**（同时写进了 `.trae/rules/project_rules.md`）：
+
+- 不要修改 `paper_audit/parser/` 下的文件。解析结果不对时，把论文和 `python -m paper_audit.parser 论文.pdf` 的输出记下来交给负责解析器的人，不要在核查项里绕过解析问题。
+- `tests/test_zh.py` 必须一直通过，特别是 `test_full_thesis_no_false_positives`（完整学位论文上不能有误报）。
+- 中文规则的写法：正则里的汉字直接写，不用 `\u` 转义；解析器已经去掉了中文和数字之间的空格（“120 名” 会变成 “120名”），规则里不必考虑这种空格。
+
+| 任务 | 内容 | 难度 | 依赖 |
+|---|---|---|---|
+| T9 | 中文图表编号提及：复合词误报、并列写法 | 易 | — |
+| T10 | 中文数值写法：量词、总数说法、“由……提升至……”、年份 | 易 | — |
+| T11 | “最优”类表述：更多说法、只点名某个数据集 | 易 | — |
+| T12 | Crossref 并发与重试 | 中 | — |
+| T13 | 上传 Word 文档 | 中 | — |
+| T14 | 批量评测脚本（需要大量真实论文和计算时间） | 中 | T13 可选 |
+
+T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“交付”一节在真实论文上运行，把报告发回来，用来决定下一轮解析器的改进。
+
+### T9 中文图表编号提及
+
+**背景**：中文样例里 “该数据集**代表3**种细胞” 被当成 “表3”，“选取**视图4**作为参照” 被当成 “图4”，学位论文里 “**发表2**篇论文” 被当成 “表2”，都误报为“不存在”。另外 “Figs. 2 and 3”“图2、3”“表1和2” 只认出了第一个编号，“图1(a)和(b)” 只认出了子图 a。
+
+**要改的文件**：`paper_audit/checks/numbering.py`
+
+**实现要点**：
+
+1. 新增模块级函数 `extract_mentions(text: str) -> list[tuple[str, str, list[str]]]`，返回句子中的图表公式提及：`(类型, 编号, 子图列表)`，类型为 `figure` / `table` / `equation`，编号经过 `canonical_label`（“3.2” → “3-2”），按在文中出现的顺序排列。`NumberingCheck._raw_mentions` 改为使用它（`_Mention.raw` 仍然是匹配到的原文片段，用于 `locate_text` 定位，可以写一个内部函数同时返回 raw，`extract_mentions` 去掉 raw）。
+2. 复合词：中文 “图”“表”“式” 和前一个字组成词时不算提及。词表写成模块级常量，至少包括：视图 地图 试图 意图 企图 构图 草图 蓝图 截图 制图 绘图 版图 拼图；代表 发表 列表 外表 仪表 报表 年表 课表 图表；方式 模式 形式 格式 样式 范式 仪式 程式 正式。“公式”“等式” 后面的编号是公式提及，要保留。“示意图3” 仍然算图 3（“意图” 前面是 “示” 时不排除）。
+3. 并列编号：英文 “Figs. 2 and 3”“Figures 2, 3 and 5”“Tables 1 and 2”，中文 “图2、3”“表1和2”“图2、3和5”。后面的编号与前一个同类型。中文并列编号后面紧跟量词（个 种 类 项 篇 张 例 人 名 年 月 日 次 组 倍）时不算，例如 “如图2和3种方法” 中的 3 不是图号。
+4. 子图并列：“图1(a)和(b)”“图1（a）、（b）” 的子图为 a、b。
+5. 区间（“Figs. 2-4”）保持原样返回 “2-4”，检查时由已有的 `_expand_range` 按论文的编号方式处理，不要在 `extract_mentions` 里展开。
+
+**输出约定**：不新增原因代码；已有的 `figure_number_missing` 等标题格式不变。
+
+**验收**：删除 `tests/test_tasks_zh.py` 中 T9 的两个 `@TODO_T9`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.2 节的任务 T9（中文图表编号提及）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节开头的额外规则和任务卡 T9，再读 paper_audit/checks/numbering.py 和 tests/test_tasks_zh.py 中 T9 的测试。
+2. 在 numbering.py 中新增 extract_mentions(text)，按任务卡第 2–5 步处理复合词、并列编号和子图并列，并让 _raw_mentions 使用它。词表写成模块级常量。
+3. 删除 tests/test_tasks_zh.py 中 T9 两个测试上方的 @TODO_T9，不要修改测试内容，不要修改 paper_audit/parser/ 下的文件。运行 pytest 直到全部通过。
+4. 更新 numbering.py 顶部文档，并在 TRAE_GUIDE.md 第 6 节把 T9 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T10 中文数值写法
+
+**背景**：中文样例里的三处数值错误目前都漏报了：
+
+- “在参与标注的120名人员中，专家45人（37.5%），学生30人（26.0%）”：数值和括号之间有量词 “人”，总数的说法是 “在……120名人员中”
+- “共收集200张图像，其中120张用于训练，70张用于测试”：“共” 后面先是动词，再是数字
+- “准确率由82.1%提升至87.6%，相对提高了5.5%”：变化的说法是 “由……提升至……”
+
+另外英文 “from 2019 to 2021, an increase of 3%” 被当成数值变化，误报 `change_mismatch`。
+
+**要改的文件**：`paper_audit/checks/numeric_accuracy.py`（主要是模块顶部的正则常量和 `_find_total`）
+
+**实现要点**：
+
+1. `COUNT_PERCENT_RE`：数字和括号之间允许一个量词：例 人 名 个 张 份 只 篇 所 家 次 项 位。
+2. `TOTAL_PATTERNS` 增加中文总数说法（拿测试中的句子逐条验证）：
+   - “在参与标注的120名人员中”：`在` + 不含逗号句号的若干字 + 数字 + 量词 + 若干字 + `中`
+   - “本研究共纳入受试者120例”“共收集200张”：`共` + 可选的动词和名词（不超过 6 个汉字）+ 数字 + 量词
+   - “120例患者中”：数字 + 例/名/位 + 不超过 6 个汉字 + `中`
+   - “n=120”“N = 120”
+   总数的数值要和比例中的部分数区分开：“其中男性45例（37.5%）” 里的 45 不是总数。
+3. `SUM_TOTAL_PATTERNS` 增加 “共收集200张图像”“共采集图像200张” 这类说法（`共` 后面先有动词或名词）。部分数值只取 “其中” 之后、与总数**单位相同**的数（总数是 “200张” 时只取 “120张”“70张”）；总数后面没有单位时保持现在的做法。
+4. `CHANGE_RE` 增加 “由……提升至/提高至/增加至/增至/上升至/降低至/下降至/减少至/降至……”。
+5. 年份不是变化：变化前后两个数都不带 % 且其中一个是 1900–2100 之间的整数时，不核算。不带 % 的普通数值（“from 82.1 to 87.6”）仍然核算。
+6. 只改规则，不改判定逻辑和输出格式；`ratio_mismatch` 的“确认/疑似”判断沿用现有做法（同句另有一处比例用同一分母算对了才是确认问题）。
+
+**输出约定**：不新增原因代码，计算过程格式不变：`30 / 120 × 100 = 25.0%，文中为 26.0%`、`120 + 70 = 190，文中总数为 200`。
+
+**验收**：删除 T10 的全部 `@TODO_T10`，`pytest` 全部通过（包括 `tests/test_checks.py` 和 `tests/test_zh.py` 中的误报测试）。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.2 节的任务 T10（中文数值写法）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节开头的额外规则和任务卡 T10，再读 paper_audit/checks/numeric_accuracy.py 和 tests/test_tasks_zh.py 中 T10 的测试。
+2. 按任务卡第 1–5 步修改 numeric_accuracy.py 顶部的正则常量和 _find_total、_detect_sum、_detect_change 中必要的部分。每加一条规则，就用测试中的句子验证一次，注意不要让 “其中男性45例” 被当成总数。
+3. 删除 tests/test_tasks_zh.py 中 T10 测试上方的 @TODO_T10，不要修改测试内容，不要修改 paper_audit/parser/ 下的文件。运行 pytest 直到全部通过，特别注意误报测试。
+4. 更新 numeric_accuracy.py 顶部文档，并在 TRAE_GUIDE.md 第 6 节把 T10 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T11 “最优”类表述
+
+**背景**：结果一致性只认得 “在所有……最优”“均优于”“outperform all” 等少数说法，“均取得了最优结果”“全面优于”“best performance on all datasets” 都漏掉了。另外 “本文方法在 BloodCell 上取得了最高的准确率” 这种只点名一个数据集的说法也可以核对，而 “本文方法在 CellBench 上取得了最优结果” 不应因为 BloodCell 列而报错。
+
+**要改的文件**：`paper_audit/checks/result_consistency.py`（`SUPERLATIVE_RE` 和 `_superlatives`）
+
+**实现要点**：
+
+1. 把 “最优”类说法分成两种，写成两个模块级正则：
+   - 全面最优：在所有/各/两个……上 + 均/都/全面 + 最优/最好/最佳/优于；best/superior/outperform + all/every/each 等
+   - 最优（不带“所有”）：最优 最好 最佳 最高 最低（错误率类）、best、highest
+2. 句子必须提到本文方法（用已有的 `OURS_RE`），而且 “最优” 说的是本文方法：句中本文方法之前没有其他方法名作主语（例如 “ViT在BloodCell上取得了最优结果” 不报）。可以用已有的 `_method_names` 和 `_mentions` 判断最近的主语。
+3. 要检查的列：句中点名了列名（数据集）时，只检查这些列；没有点名、但是全面最优说法时，检查所有列；没有点名、也不是全面最优说法时，不检查。
+4. 标题：全面最优沿用现有标题；只点名某个数据集时写 `“在 BloodCell 上最优”与表 1 不符：BloodCell 上 ViT（92.0）高于本文方法（91.2）`。计算过程格式不变。
+
+**输出约定**：原因代码仍为 `superlative_contradicted`，结论“疑似问题”，严重程度“重要”，`computation`：`表 1 中 BloodCell：ViT = 92.0，本文方法 = 91.2`。
+
+**验收**：删除 T11 的两个 `@TODO_T11`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.2 节的任务 T11（“最优”类表述）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节开头的额外规则和任务卡 T11，再读 paper_audit/checks/result_consistency.py（特别是 OURS_RE、_method_names、_mentions、_superlatives）和 tests/test_tasks_zh.py 中 T11 的测试。
+2. 按任务卡第 1–4 步修改 SUPERLATIVE_RE 和 _superlatives，不要改动 _text_vs_table 及其辅助函数。
+3. 删除 tests/test_tasks_zh.py 中 T11 测试上方的 @TODO_T11，不要修改测试内容，不要修改 paper_audit/parser/ 下的文件。运行 pytest 直到全部通过。
+4. 在 TRAE_GUIDE.md 第 6 节把 T11 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T12 Crossref 并发与重试
+
+**背景**：参考文献是一条一条按顺序查的，一篇 60 条参考文献的论文要请求一两百次，要等一两分钟；Crossref 繁忙时返回 429（请求过多）或 5xx，目前直接算作“查询失败”。
+
+**要改的文件**：`paper_audit/checks/_crossref.py`、`reference_existence.py`、`citation_metadata.py`
+
+**实现要点**：
+
+1. `_crossref.py` 中所有请求（`_lookup_doi`、`_doi_registered`、`_search`）都经过一个新函数 `_get(http, url, params=None)`：遇到 429、500、502、503、504 时最多重试 3 次，等待时间优先用响应头 `Retry-After`（秒），没有时依次等 1、2、4 秒；等待用 `time.sleep`（模块顶部 `import time`，测试会替换它）。重试用完仍失败时抛出异常，异常信息中包含状态码（如 “HTTP 429”），由 `resolve` 记为 `status="error"`。
+2. 新增 `resolve_all(http, refs, workers: int = 4) -> dict[str, Resolution]`：用 `concurrent.futures.ThreadPoolExecutor` 并发调用 `resolve`，返回以 `ref.label` 为键的结果。`resolve` 已有按客户端的缓存，`resolve_all` 之后再调用 `resolve` 会直接命中缓存。
+3. `reference_existence.py` 和 `citation_metadata.py` 的 `run()` 开头先调用 `resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers"))` 预取结果，`default_config` 中加 `"workers": 4`。后面的逻辑不变。
+4. 并发数不要超过 8：Crossref 对没有填联系邮箱的请求限制更严。`config.py` 中的 `PA_CROSSREF_MAILTO` 已经会加到 User-Agent 里，在 README 中提醒填写。
+
+**输出约定**：不新增原因代码。
+
+**验收**：删除 T12 的三个 `@TODO_T12`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.2 节的任务 T12（Crossref 并发与重试）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节开头的额外规则和任务卡 T12，再读 paper_audit/checks/_crossref.py、reference_existence.py、citation_metadata.py 和 tests/test_tasks_zh.py 中 T12 的测试。
+2. 按任务卡第 1–3 步实现 _get（重试）和 resolve_all（并发），并在两个核查项中预取。不要改变核验和打分逻辑。
+3. 删除 tests/test_tasks_zh.py 中 T12 测试上方的 @TODO_T12，不要修改测试内容。运行 pytest 直到全部通过。
+4. 在 README 中提醒填写 PA_CROSSREF_MAILTO，在 TRAE_GUIDE.md 第 6 节把 T12 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T13 上传 Word 文档
+
+**背景**：学位论文大多是 Word 文件，目前网页只能上传 PDF。
+
+**要改的文件**：新建 `paper_audit/convert.py`；修改 `paper_audit/api.py`、`paper_audit/cli.py`、`static/index.html`（文件选择框允许 .docx/.doc）
+
+**实现要点**：
+
+1. `convert.py`：
+   - `class ConversionError(Exception)`，异常信息是给用户看的中文。
+   - `to_pdf(src: Path, out_dir: Path) -> Path`：用 LibreOffice 无界面模式转换：`soffice --headless --convert-to pdf --outdir <out_dir> <src>`，超时 120 秒。用 `shutil.which("soffice") or shutil.which("libreoffice")` 找程序，找不到时抛出 `ConversionError("服务器未安装 LibreOffice，无法处理 Word 文件，请上传 PDF")`。转换失败或超时也抛出 `ConversionError`。
+   - 同时转换多个文件时 LibreOffice 会互相冲突：每次转换用单独的配置目录，加参数 `-env:UserInstallation=file:///<临时目录>`（临时目录用 `tempfile.mkdtemp()`，用完删除）。
+2. `api.py` 的上传接口：
+   - 按扩展名判断类型：`.pdf`、`.docx`、`.doc`，其他扩展名返回 400 “目前只支持 PDF 和 Word（.docx/.doc）文件”。
+   - 检查文件头与扩展名一致：PDF 以 `%PDF` 开头，.docx 以 `PK\x03\x04` 开头，.doc 以 `\xD0\xCF\x11\xE0` 开头；不一致返回 400 “文件内容与扩展名不符”。
+   - Word 文件先保存到临时目录，调用 `convert.to_pdf(...)` 转成 PDF（**通过 `convert.to_pdf` 调用，不要 `from .convert import to_pdf`**，测试会替换它），`ConversionError` 返回 400 和异常信息。转换放进 `asyncio.to_thread`。
+   - 审查结果中的 `filename` 是用户上传的原文件名；保存的 `paper.pdf` 是转换后的 PDF（网页高亮用）。
+3. `cli.py` 同样支持 Word 文件。
+4. `requirements.txt` 不需要新增依赖；README 写明需要安装 LibreOffice（Ubuntu：`apt install libreoffice-writer fonts-noto-cjk`，中文字体不装会乱码或排版错位）。
+
+**输出约定**：见上面的错误信息文字（测试检查其中的 “PDF”“Word”“扩展名”“LibreOffice”）。
+
+**验收**：删除 T13 的四个 `@TODO_T13`，`pytest` 全部通过（本机没装 LibreOffice 时 `test_t13_real_conversion` 显示 skipped，这是正常的）。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.2 节的任务 T13（上传 Word 文档）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节开头的额外规则和任务卡 T13，再读 paper_audit/api.py、paper_audit/cli.py、tests/test_api.py 和 tests/test_tasks_zh.py 中 T13 的测试。
+2. 新建 paper_audit/convert.py，按任务卡实现 to_pdf 和 ConversionError；修改上传接口支持 .docx/.doc，注意通过 convert.to_pdf 调用；命令行同样支持；网页文件选择框允许 Word 文件。
+3. 删除 tests/test_tasks_zh.py 中 T13 测试上方的 @TODO_T13，不要修改测试内容。运行 pytest 直到全部通过。
+4. README 写明需要安装 LibreOffice 和中文字体；在 TRAE_GUIDE.md 第 6 节把 T13 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T14 批量评测脚本
+
+**背景**：样例论文只覆盖了典型写法。要知道系统在真实论文上的效果，需要一次处理几十上百篇论文，统计解析结果和发现项，自动找出“看起来解析失败”的论文。这一步计算量大、耗时长，但规则简单。
+
+**要改的文件**：新建 `paper_audit/evaluate.py`
+
+**实现要点**：
+
+1. `evaluate_paths(paths: list[Path], online: bool = False, workers: int = 1) -> list[dict]`：每个文件一行，按文件名排序。每行的键：
+   `file`（文件名）、`pages`、`seconds`（float，解析加核查用时）、`sentences`、`abstract_sentences`、`headings`、`references`、`citations`、`max_citation_label`（正文引用的最大编号，没有为 0）、`figures`、`tables`、`equations`、`confirmed`、`suspected`、`to_verify`、`advisory`、`not_assessable`（各结论的发现项数）、`error`（出错信息，没出错为空字符串）、`anomalies`（异常提示列表）、`findings`（发现项列表，每项是 `{"check_id", "status", "reason_code", "title", "page"}`）。
+2. 默认离线：`online=False` 时用 `Services(http=None, forensics=None, pdf_path=...)`，**不访问任何网络**；`online=True` 时用 `review.default_services()`。
+3. 一个文件出错（打不开、解析异常）不影响其他文件：捕获异常，`error` 写异常信息，`anomalies` 包含 “处理失败”，其余数值为 0。
+4. `workers > 1` 时用 `concurrent.futures.ProcessPoolExecutor` 并行处理；结果与 `workers=1` 相同（除了 `seconds`）。
+5. 异常提示（文字必须照写）：
+   - `未识别到参考文献`：references 为 0
+   - `未识别到正文句子`：sentences 为 0
+   - `未识别到章节标题`：headings 为 0
+   - `引用编号超出参考文献数量`：max_citation_label 大于 references（references 大于 0 时）
+   - `大量编号不存在（可能是解析问题）`：figure/table/equation_number_missing 合计不少于 3 条
+   - `存在超长句子（可能混入了表格或页眉）`：有句子超过 300 个字符
+6. `write_report(rows, out_dir: Path)`：写出三个文件（UTF-8 带 BOM，Excel 打开不乱码）：
+   - `summary.csv`：每篇一行，列为第 1 步中除 `findings` 外的键，`anomalies` 用 “；” 连接；
+   - `findings.csv`：每个发现项一行，列为 `file, check_id, status, reason_code, title, page`；
+   - `anomalies.md`：只列出有异常提示的论文和提示内容，最后统计各原因代码出现的次数。
+7. 命令行：`python -m paper_audit.evaluate 论文文件夹 --out 报告目录 [--online] [--workers 4]`，递归查找文件夹中的 PDF，处理时打印进度（第几篇 / 共几篇、文件名、用时）。
+
+**交付（人来做，在真实论文上运行）**：
+
+1. 收集 30–100 篇**中文** PDF：实验室往届学位论文、已公开发表的中文期刊论文（知网、万方下载的），尽量覆盖不同学校模板、不同期刊、Word 和 LaTeX 两种来源。**未公开的稿件不要放进来**。
+2. 运行 `python -m paper_audit.evaluate 论文文件夹 --out 报告 --workers 4`（离线，不访问网络）。
+3. 把 `报告/summary.csv`、`报告/anomalies.md` 发回来；对 `anomalies.md` 里列出的论文，再各运行一次 `python -m paper_audit.parser 论文.pdf > 论文名.txt`，连同 PDF（只限已公开的论文）一起发回来。这些是下一轮改进解析器的依据。
+4. 有时间的话，挑 10 篇论文人工看一遍 `findings.csv`，在最后加一列“属实 / 误报”，这是估算准确率的依据。
+
+**验收**：删除 T14 的四个 `@TODO_T14`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.2 节的任务 T14（批量评测脚本）。
+1. 先读 TRAE_GUIDE.md 第 1–3 节、第 4.2 节开头的额外规则和任务卡 T14，再读 paper_audit/review.py、paper_audit/cli.py 和 tests/test_tasks_zh.py 中 T14 的测试。
+2. 新建 paper_audit/evaluate.py，按任务卡第 1–7 步实现 evaluate_paths、write_report 和命令行入口。默认离线，不访问任何网络；一个文件出错不影响其他文件；异常提示的文字照抄任务卡。
+3. 删除 tests/test_tasks_zh.py 中 T14 测试上方的 @TODO_T14，不要修改测试内容，不要修改 paper_audit/parser/ 下的文件。运行 pytest 直到全部通过。
+4. 在 README 中加一段批量评测的用法，在 TRAE_GUIDE.md 第 6 节把 T14 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+---
+
 ## 5. 后续可选任务（没有验收测试，按需要做）
 
 完成这些任务时同样遵守第 2 节规则，并**自己补测试**（至少一个“该报的报了”、一个“不该报的没报”）。
 
 | 任务 | 内容 | 要点 | 参考实现（完整版） |
 |---|---|---|---|
-| T9 | 支持 Word 和扫描版 PDF | 用 LibreOffice 把 DOCX 转为 PDF 后再解析；扫描页用 PyMuPDF 的 OCR（需要安装 tesseract） | `parsing/docx.py`、`parsing/pdf_native.py` 中的 `_try_ocr` |
-| T10 | 大模型辅助判断 | 用 OpenAI 兼容接口（如 vLLM 部署的 Qwen）辅助配对、裁决候选文献。大模型只能把“疑似”升级为“确认”或否决，不能单独产生“确认”；计算一律由程序完成 | `llm/` 目录 |
-| T11 | 网页改进 | 人工复核（属实 / 误报 / 待讨论 + 理由）、导出 HTML 报告、审查进度显示 | `frontend/`、`report/` |
-| T12 | 部署 | Dockerfile、docker-compose | `deploy/` |
+| 可选 A | 扫描版 PDF | 扫描页用 PyMuPDF 的 OCR（需要安装 tesseract 和中文语言包）；OCR 文字没有字号、粗体信息，解析效果会差一些 | `parsing/pdf_native.py` 中的 `_try_ocr` |
+| 可选 B | 大模型辅助判断 | 用 OpenAI 兼容接口（如 vLLM 部署的 Qwen）辅助配对、裁决候选文献。大模型只能把“疑似”升级为“确认”或否决，不能单独产生“确认”；计算一律由程序完成 | `llm/` 目录 |
+| 可选 C | 网页改进 | 人工复核（属实 / 误报 / 待讨论 + 理由）、导出 HTML 报告、审查进度显示 | `frontend/`、`report/` |
+| 可选 D | 部署 | Dockerfile、docker-compose（镜像中装好 LibreOffice 和中文字体） | `deploy/` |
+
+（Word 文档支持已改为第二阶段任务 T13。）
 
 ---
 
@@ -579,6 +826,13 @@ tests/
 | T6 引用信息准确性 | ✅ | 2026-12-03 | |
 | T7 图片是否疑似 AI 生成 | ✅ | 2026-12-03 | |
 | T8 实验结果前后一致性 | ✅ | 2026-12-03 | |
+| 解析器重写、中文参考文献核验、结果一致性中文语序、按章编号 | ✅ | 2026-12-03 | 第二阶段的基础，测试见 tests/test_zh.py |
+| T9 中文图表编号提及 | ⬜ | | |
+| T10 中文数值写法 | ⬜ | | |
+| T11 “最优”类表述 | ⬜ | | |
+| T12 Crossref 并发与重试 | ⬜ | | |
+| T13 上传 Word 文档 | ⬜ | | |
+| T14 批量评测脚本 | ⬜ | | 完成后在真实论文上运行，报告发回 |
 
 ---
 
@@ -591,7 +845,7 @@ tests/
 看失败信息中列出的发现项，说明新规则在正确的写法上也报了问题。把输出贴给 Trae，要求“收紧规则，不要修改测试”。
 
 **解析结果不对（句子切错、区域标错）。**
-运行 `python -m paper_audit.parser 论文.pdf` 看每一行的区域和句子。修改解析器后必须重新运行全部测试，解析器的改动会影响所有核查项。
+运行 `python -m paper_audit.parser 论文.pdf` 看每一行的区域和句子。解析器的改动会影响所有核查项，第二阶段起不交给 Trae 修改：把论文（只限已公开的）和这份输出一起交给负责解析器的人。
 
 **真实论文上效果和样例不一样。**
 样例论文只覆盖了最典型的写法。遇到漏报或误报的真实论文时：把相关的那句话做成一个小测试（构造 `PaperDoc` 或在样例 `.tex` 中加入后重新编译），先让测试失败，再让 Trae 修改规则让它通过。
