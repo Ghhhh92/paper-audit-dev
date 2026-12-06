@@ -4,6 +4,9 @@
 
 当前状态：框架、PDF 解析、网页、命令行和六项核查均已完成；任务卡 T1–T8 已全部实现并通过测试。
 第三阶段：在真实中英文论文上批量测试并修复了一批误报（见 `tests/test_real_papers.py`）；评测工具 T15–T17 已完成。
+第四阶段：在一篇真实《雷达学报》论文（`tests/fixtures/real/`，CC BY 4.0）和另外 87 篇中英文论文上逐篇排查，
+修复参考文献丢失、解析过慢（PyMuPDF 2.x 表格检测的版面模型）、表格漏识别等问题（见 `tests/test_real_radar_paper.py`、
+`tests/test_round4_rules.py`）；下一步任务 T18–T19 见 `TRAE_GUIDE.md` 第 4.4 节。
 第二阶段：支持中文期刊论文和学位论文（Word 或 LaTeX 导出的 PDF，GB/T 7714 参考文献、按章编号、目录和页眉页脚）；中文规则补充等任务见 `TRAE_GUIDE.md` 第 4.2 节。
 
 技术方案见 [docs/technical-proposal-v1.docx](docs/technical-proposal-v1.docx)（[Markdown 版](docs/technical-proposal-v1.md)）。
@@ -24,7 +27,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 153 passed
+# 测试：应显示 196 passed, 5 skipped（skipped 是 T18–T19 的验收测试）
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
@@ -93,7 +96,7 @@ paper_audit/
   benchmark.py   人工标注与准确率统计
   cache.py       解析结果缓存
 corpus/          论文清单示例；下载的 PDF、报告、缓存不提交
-tests/           测试；test_tasks*.py 是任务卡验收测试，test_zh.py、test_real_papers.py 是中文与真实论文回归测试
+tests/           测试；test_tasks*.py 是任务卡验收测试，test_zh.py、test_real_*.py、test_round4_rules.py 是中文与真实论文回归测试
 TRAE_GUIDE.md    开发说明书（任务卡）
 .trae/rules/     Trae 的项目规则
 ```

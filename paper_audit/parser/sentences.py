@@ -36,19 +36,19 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
             sentences.append(Sentence(id=sid, text=stream.text[a:b], kind=first.kind, section=first.section,
                                       location=stream.locate(a, b)))
             for m in CITATION_RE.finditer(stream.text, a, b):
-                labels = _citation_labels(m.group(1))
+                labels = [] if _latex_option(stream.text, m.start()) else _citation_labels(m.group(1))
                 if labels:
                     citations.append(Citation(raw=m.group(0), labels=labels, sentence_id=sid,
                                               location=stream.locate(m.start(), m.end())))
     # 不在句子里的行：按文本块拼起来再找（引用可能在块内折行）
     blocks: dict[int, list[Line]] = {}
     for ln in lines:
-        if ln.kind in ("abstract", "body", "caption", "table", "heading") and id(ln) not in in_groups:
+        if ln.kind in ("abstract", "body", "caption", "table", "heading", "footnote") and id(ln) not in in_groups:
             blocks.setdefault(ln.block, []).append(ln)
     for block_lines in blocks.values():
         stream = TextStream.from_lines(block_lines)
         for m in CITATION_RE.finditer(stream.text):
-            labels = _citation_labels(m.group(1))
+            labels = [] if _latex_option(stream.text, m.start()) else _citation_labels(m.group(1))
             if labels:
                 citations.append(Citation(raw=m.group(0), labels=labels, sentence_id="",
                                           location=stream.locate(m.start(), m.end())))
@@ -99,3 +99,8 @@ def _continues(current: list[Line], block_lines: list[Line], text: str) -> bool:
     return (len(block_lines) == 1 and text.rstrip().endswith(SENTENCE_END)
             and not last.text.rstrip().endswith(SENTENCE_END)
             and last.section == block_lines[0].section and last.kind == block_lines[0].kind)
+
+
+def _latex_option(text: str, pos: int) -> bool:
+    """模板说明中印出的 LaTeX 命令 “\\cite[42]{knuth86a}”：方括号是命令的可选参数（页码），不是引用。"""
+    return re.search(r"\\[A-Za-z]+\*?$", text[max(0, pos - 30):pos]) is not None

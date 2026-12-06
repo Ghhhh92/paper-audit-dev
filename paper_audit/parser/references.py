@@ -16,10 +16,13 @@ import re
 from ..models import Line, Location, Reference
 from .text import ABBREVIATIONS, TextStream, has_cjk
 
-REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Z\u4e00-\u9fff])")
+# “1.” 后面接作者名：拉丁字母（含 Ø、Ł、É 等带符号字母，以及 van、de 等小写姓氏前缀）、汉字或引号；
+# 不接数字（续行开头的 “2. 2019” 不是新条目）。是否真的切分还要看编号是否接续、行首是否对齐（_split_entries）
+REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
 ARXIV_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5})", re.I)
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+OLD_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}\b")
 # GB/T 7714 文献类型标识：J 期刊、C 会议论文集、M 专著、D 学位论文、R 报告、S 标准、P 专利、N 报纸、
 # A 析出文献、G 汇编、Z 其他、EB 电子公告、DB 数据库、CP 计算机程序，可带 /OL（联机）
 GBT_TYPE_RE = re.compile(r"\[(?P<type>J|C|M|D|R|S|P|N|A|G|Z|EB|DB|CP)(?:/OL)?\]")
@@ -37,7 +40,7 @@ def parse_references(lines: list[Line]) -> list[Reference]:
         stream = TextStream.from_lines(entry)
         m = REF_START_RE.match(stream.text) if numbered else None
         label = (m.group(1) or m.group(2)) if m else str(i)
-        ref = parse_reference(stream.text, label, stream.locate(0, len(stream.text)))
+        ref = parse_reference(stream.text, label, stream.locate(0, len(stream.text)), first_year=not numbered)
         ref.numbered = numbered
         refs.append(ref)
     return refs
@@ -122,17 +125,32 @@ def _looks_numbered(labels: list[int]) -> bool:
     return steps >= 0.6 * (len(labels) - 1)
 
 
-def parse_reference(raw: str, label: str, location: Location) -> Reference:
+def parse_reference(raw: str, label: str, location: Location, first_year: bool = False) -> Reference:
+    """解析一条参考文献。first_year：著者-出版年制（年份紧跟著者，如 “达尔文. 1896. …译. 1996.”）取第一个年份，
+    顺序编码制（年份在出处中，如 “期刊, 2020, 36(12)”）取最后一个。"""
     body = REF_START_RE.sub("", raw).strip()
     body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)   # DOI 在斜杠后折行时会多出空格：“10.1038/ nature14539”
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
     arxiv_m = ARXIV_RE.search(body)
     without_doi = re.sub(r"\s*(?:DOI|doi)\s*[:：]?\s*$", "", DOI_RE.sub("", body).strip())
-    years = YEAR_RE.findall(without_doi)
+    # arXiv 编号（“arXiv:2006.14799” 里的 2006）、网址中的数字、页码范围（“pages 1877–1901”）不是出版年
+    # 著者-出版年制的年份紧跟著者，古籍、旧版书可以早于 1900；顺序编码制取最后一个年份，只认 19xx、20xx（避免把页码当年份）
+    year_re = OLD_YEAR_RE if first_year else YEAR_RE
+    years = year_re.findall(re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b", " ",
+                                   without_doi))
     fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
     return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
-                     year=years[-1] if years else "", location=location, **fields)
+                     year=_year(body, years, first_year), location=location, **fields)
+
+
+def _year(body: str, years: list[str], first_year: bool) -> str:
+    """出版年。著者-出版年制中著者后紧跟 “n.d.”（无出版日期）时记为 “n.d.”，正文引用写作 “(邱泽奇, n.d.)”。"""
+    if first_year and re.search(r"^[^\[(（]{0,80}?[.,，．]\s*(?:n\.\s?d|N\.d|N\.D(?=\.\s*[^A-Z\s]))\.", body):  # “N. D.” 是名字缩写
+        return "n.d."
+    if not years:
+        return ""
+    return years[0] if first_year else years[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +262,7 @@ def author_surname(name: str) -> str:
         "张三"                      → 张三       （中文姓名整体比较）
     """
     name = (name or "").strip().strip(",.")
+    name = re.sub(r"[,\s]+(?:Jr|Sr|II|III|IV)\.?$", "", name)       # “Peebles P Z Jr”“Smith, J., Jr.”
     if not name:
         return ""
     if has_cjk(name):

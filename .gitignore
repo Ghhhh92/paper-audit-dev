@@ -31,6 +31,8 @@ audit_output/
 corpus/pdfs/
 corpus/reports*/
 corpus/cache/
+corpus/snapshots/
+corpus/diff*.md
 
 # 生成样例时的 LaTeX 中间文件
 tests/fixtures/zh/src/*.aux

@@ -17,7 +17,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 第三阶段开始时应显示 145 passed, 8 skipped（skipped 是 T15–T17 的验收测试）
+   pytest                       # 第四阶段开始时应显示 196 passed, 5 skipped（skipped 是 T18–T19 的验收测试）
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -939,6 +939,111 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 
 ---
 
+## 4.4 第四阶段任务卡：回归对比与异常提示（T18–T19）
+
+第三阶段之后，在一篇真实《雷达学报》论文和另外 87 篇论文（arXiv、ACL、BMC、Elsevier、AI Magazine，
+以及十几所高校学位论文模板和几种中文期刊的参考文献格式示例）上逐篇排查，修复了一批解析问题：
+
+- 第 11 页“作 者 简 介”排在右栏参考文献之前，参考文献 [22]–[28] 丢失（误报 7 条“文献编号不存在”）；
+- 解析一篇要 100 秒：PyMuPDF 2.x 的表格检测默认启用一个版面模型，在几万个矢量散点的页面上极慢；
+  关掉后速度快 2–10 倍，但有些表格原来靠这个模型才找到，于是补上了三线表、双语多行表注、同页多表等检测；
+- 双行页眉截断参考文献表、脚注里的引用没算、附录图表报“未被提及”、arXiv 编号和页码被当成年份等。
+
+测试见 `tests/test_real_radar_paper.py`（真实论文，CC BY 4.0，见 `tests/fixtures/real/README.md`）
+和 `tests/test_round4_rules.py`。在两版代码都运行过的 39 篇真实论文上，“确认问题”从 110 条降到 2 条（都属实）。
+
+这一轮的经验是：**每改一处解析规则，都要在全部论文上重新运行，逐篇对比改动前后的结果**，
+否则修好一篇、改坏另一篇很难发现。这一轮是手工做的，T18 把它做成工具。验收测试在 `tests/test_tasks_p4.py`。
+
+**第四阶段的额外规则**（前面各阶段的规则继续有效）：
+
+- 仍然不要修改 `paper_audit/parser/`。
+- `tests/test_real_papers.py`、`tests/test_real_radar_paper.py`、`tests/test_round4_rules.py` 必须一直通过。
+- 快照、对比报告和论文 PDF 一样不提交（放在 `corpus/` 下已排除的目录中）。
+
+| 任务 | 内容 | 难度 | 依赖 |
+|---|---|---|---|
+| T18 | 回归对比工具：对一批论文生成结果快照，比较两次快照 | 易 | T14 |
+| T19 | 评测报告中增加“表格未解析出内容”“处理耗时过长”两种异常提示 | 易 | T14 |
+
+### T18 回归对比工具
+
+**背景**：改动解析规则后，要知道它影响了哪些论文、增加或消除了哪些发现项。
+
+**要改的文件**：新建 `paper_audit/regress.py`；`.gitignore` 加入 `corpus/snapshots/`
+
+**实现要点**：
+
+1. `snapshot(paths: list[Path], cache_dir: Path | None = None) -> dict`：每篇论文一项，键为文件名，值为
+   `{"seconds", "references": [编号…], "figures": [编号…], "tables": [[编号, 行数]…], "citations": 引用处数,
+   "findings": [排序后的 "状态|原因代码|标题"…]}`。`findings` 不含 `not_assessable`。处理失败的论文值为
+   `{"error": "<异常类型>: <信息>"}`，不影响其他论文。离线运行（`Services(pdf_path=…)`，不访问网络）；
+   `cache_dir` 不为 None 时用 T17 的 `parse_cached`。
+2. `compare(old: dict, new: dict) -> list[dict]`：只列有变化的论文，按文件名排序。每项
+   `{"file", "added": [新快照才有的发现项], "removed": [旧快照才有的], "changes": {字段: [旧, 新]}}`；
+   `changes` 中参考文献只比条数（`"references": [2, 3]`），`figures`、`tables`、`citations` 不同时列出原值；
+   耗时变化不算变化。只在一边出现的论文：`{"file", "only_in": "old"}` 或 `"new"`。
+3. `write_diff(old, new, path)`：Markdown，开头一个汇总表 `| 结论类型 | 之前 | 之后 |`，每行一种状态
+   （confirmed、suspected、to_verify、advisory），最后一行 `| 总耗时（秒） | 9.0 | 2.0 |`（一位小数）；
+   然后每篇有变化的论文一节 `## 文件名`，新增的发现项以 `+ ` 开头，消除的以 `- ` 开头，`changes` 也写出来。
+4. 命令行：`python -m paper_audit.regress snapshot corpus/pdfs --out corpus/snapshots/<日期>.json [--cache 目录]`
+   （参数可以是目录或多个文件）、`python -m paper_audit.regress compare 旧.json 新.json --out corpus/diff.md`。
+5. README 中加一段“改解析器之前和之后各生成一次快照，再比较”。
+
+**验收**：删除 T18 的三个 `@TODO_T18`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.4 节的任务 T18（回归对比工具）。
+1. 先读 TRAE_GUIDE.md 第 4.4 节开头的说明和额外规则、任务卡 T18，再读 paper_audit/evaluate.py、paper_audit/cache.py 和 tests/test_tasks_p4.py 中 T18 的测试。
+2. 新建 paper_audit/regress.py，按任务卡实现 snapshot、compare、write_diff 和命令行；.gitignore 加入 corpus/snapshots/。
+3. 删除 tests/test_tasks_p4.py 中 T18 测试上方的 @TODO_T18，不要修改测试内容，不要修改 paper_audit/parser/。运行 pytest 直到全部通过。
+4. 在 README 中加一段用法说明，在 TRAE_GUIDE.md 第 6 节把 T18 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### T19 评测报告中的表格与耗时异常
+
+**背景**：这一轮的两个大问题——表格没识别出来（表格内容被当成正文，派生出数值比对误报）、
+个别论文解析要 100 秒——在批量评测报告里都没有提示。
+
+**要改的文件**：`paper_audit/evaluate.py`
+
+**实现要点**：
+
+1. `_anomalies(row, findings, doc, slow: float = 30.0)` 增加两种提示（加在列表最前面或最后面都可以）：
+   - 有表注、但没解析出任何行的表格：`表 1、表 3 未解析出内容`（编号用“、”连接，每个前面写“表 ”）；
+   - `row["seconds"]` 超过 `slow`：`处理耗时 96 秒（超过 30 秒）`（秒数四舍五入为整数）。
+2. `_evaluate_one` 中要先算出耗时再调用 `_anomalies`；命令行增加 `--slow 秒数`（默认 30）。
+
+**验收**：删除 T19 的两个 `@TODO_T19`，`pytest` 全部通过。
+
+**提示词**：
+
+```
+请完成 TRAE_GUIDE.md 第 4.4 节的任务 T19（评测报告中的表格与耗时异常）。
+1. 先读 TRAE_GUIDE.md 第 4.4 节和任务卡 T19，再读 paper_audit/evaluate.py 和 tests/test_tasks_p4.py 中 T19 的测试。
+2. 按任务卡修改 paper_audit/evaluate.py 的 _anomalies 和 _evaluate_one，命令行增加 --slow。
+3. 删除 tests/test_tasks_p4.py 中 T19 测试上方的 @TODO_T19，不要修改测试内容，不要修改 paper_audit/parser/。运行 pytest 直到全部通过。
+4. 在 TRAE_GUIDE.md 第 6 节把 T19 标为 ✅。
+完成后简要告诉我改了哪些文件和 pytest 结果。
+```
+
+### 交付（人来做，T18–T19 完成后）
+
+第 4.3 节的“交付”仍然是最重要的一步，这一轮加上回归对比：
+
+1. 中文论文多找开放获取（CC BY 等许可）的期刊，例如《雷达学报》；**每条链接都在浏览器中确认能下载 PDF**，
+   写进 `corpus/sources.csv`。至少 30 篇中文期刊论文、几篇已公开的学位论文、20 篇以上英文论文。
+2. 下载、评测（同第 4.3 节）；评测时加 `--slow 30`。
+3. 生成一次快照：`python -m paper_audit.regress snapshot corpus/pdfs --out corpus/snapshots/基线.json --cache corpus/cache`。
+4. 标注 10–20 篇、统计准确率（同第 4.3 节）。
+5. 发回：`summary.csv`、`anomalies.md`、`benchmark.md`、标注文件、基线快照，以及误报最多的几篇（只限已公开的）PDF。
+   之后每一轮修改解析器，都会在这批论文上生成新快照并与基线比较。
+
+---
+
 ## 5. 后续可选任务（没有验收测试，按需要做）
 
 完成这些任务时同样遵守第 2 节规则，并**自己补测试**（至少一个“该报的报了”、一个“不该报的没报”）。
@@ -980,7 +1085,10 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | T15 公开论文语料下载 | ✅ | 2026-12-04 | |
 | T16 人工标注与准确率统计 | ✅ | 2026-12-04 | |
 | T17 解析结果缓存 | ✅ | 2026-12-04 | |
-| 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3 节“交付” |
+| 第四轮真实论文修复（雷达学报 [22]–[28] 丢失、解析 100 秒、表格漏识别、双行页眉、脚注引用、附录图表等） | ✅ | 2026-12-04 | 测试见 tests/test_real_radar_paper.py、tests/test_round4_rules.py |
+| T18 回归对比工具 | ⬜ | | |
+| T19 评测报告中的表格与耗时异常 | ⬜ | | |
+| 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---
 
@@ -1000,3 +1108,8 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 
 **想新增一条判定依据（任务卡以外的）。**
 在 `paper_audit/checks/` 新建一个文件，照着 `numbering.py` 的结构写一个类，加上 `@register`；或者在已有核查项中加一个 `_detect_xxx` 方法并加入 `SENTENCE_DETECTORS`。同时在 `tests/` 中加测试。给 Trae 的提示词可以参照任务卡的格式写：背景（哪句话错在哪）、要改的文件、实现要点、输出约定、验收方式。
+
+**哪些排版目前处理不好？**
+三栏的杂志排版（同一高度三栏的文字会被并成一行）、单元格内容折行很多的复杂表格（能找到表格区域，但单元格切分不准）、
+上标数字形式的引用（¹²³，目前只识别方括号引用）。遇到这类论文时，报告中的“提示”可能偏多；“确认问题”和“疑似问题”
+的规则都有“对象没解析出来就跳过”的保护。这些属于解析器问题，不交给 Trae，把论文和 `python -m paper_audit.parser` 的输出发回即可。

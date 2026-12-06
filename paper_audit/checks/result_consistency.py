@@ -18,6 +18,7 @@ from decimal import Decimal
 
 from ..models import Evidence, Location, Severity, Status
 from ..parser import locate_text
+from ..parser.text import canonical_label
 from ._numbers import to_decimal, within_rounding
 from .base import Check, CheckContext, CheckOutcome, register
 
@@ -107,9 +108,15 @@ class ResultConsistencyCheck(Check):
         proposed = self.proposed
         columns = _column_names(tables)
         methods = _method_names(tables, proposed)
-        for s in doc.sentences:
+        for index, s in enumerate(doc.sentences):
+            if _looks_like_table_text(s.text):
+                continue                  # 没识别出来的表格内容被拼成了“句子”，不是正文表述
+            named = _referenced_tables(doc.sentences, index, tables)
+            if not named and _refers_to_figure(doc.sentences, index):
+                continue                  # 说的是图里的数（“In Figure 2, we plot … (0.15 vs 0.35 …)”），不与表格比
+            scope = named or tables       # 句子（或上一句）点名了表格时只查那几张
             for m, method, column in _claims(s.text, columns, methods, proposed):
-                matches = _matching_cells(tables, method, column, proposed)
+                matches = _matching_cells(scope, method, column, proposed)
                 if len(matches) != 1:
                     continue
                 claims += 1
@@ -151,10 +158,11 @@ class ResultConsistencyCheck(Check):
         proposed = self.proposed
         methods = _method_names(tables, proposed)
         columns = _column_names(tables)
-        for s in doc.sentences:
+        for index, s in enumerate(doc.sentences):
             text = s.text
             if not _ours_spans(text, proposed):
                 continue
+            scope = _referenced_tables(doc.sentences, index, tables) or tables   # 句子（或上一句）点名了表格时只查那几张
             mentioned = _mentions(text, columns)
             clauses = _clauses(text)
             claims = []                     # (说法, 要查的列名或 None 表示全部列, 是否全面最优)
@@ -177,12 +185,12 @@ class ResultConsistencyCheck(Check):
             violation = None
             for word, wanted, is_full in claims:
                 if isinstance(wanted, tuple):
-                    subset = [t for t in tables if wanted[1].lower() in (t.caption or "").lower()]
+                    subset = [t for t in scope if wanted[1].lower() in (t.caption or "").lower()]
                     if len(subset) != 1:
                         continue          # 指标对应不到唯一的表，不判断
                     violation = self._find_violation(subset, word.group(0), None, True, proposed, metric=wanted[1])
                 else:
-                    violation = self._find_violation(tables, word.group(0), wanted, is_full, proposed)
+                    violation = self._find_violation(scope, word.group(0), wanted, is_full, proposed)
                 if violation:
                     break
             if not violation:
@@ -250,6 +258,50 @@ class ResultConsistencyCheck(Check):
         return None
 
 
+def _looks_like_table_text(text: str) -> bool:
+    """一“句”里有 8 个以上数值、却几乎没有逗号分号：多半是没识别出来的表格行拼成的。
+
+    例：“Papers w/ PDF 28.9M (35.6%) Papers w/ bibliographies 27.6M (34.1%) Papers w/ GROBID …”
+    """
+    numbers = len(re.findall(r"(?<![\w.])\.?\d+(?:\.\d+)?[%kKMB]?", text))
+    commas = len(re.findall(r"[,，;；、]", text))
+    return numbers >= 8 and commas < numbers / 3
+
+
+TABLE_MENTION_RE = re.compile(r"(?:表|Table|Tab\.)\s*([A-Z]?\d+(?:[.\-–]\d+)?|[IVX]+\b)")
+
+
+def _referenced_tables(sentences, index: int, tables) -> list:
+    """句子点名的表格（“从表5可以看到……”）；句子没点名时看同一段的上一句（“……结果如表5所示。”）。"""
+    by_label = {canonical_label(t.label): t for t in tables if t.label}
+    for k in (index, index - 1):
+        if k < 0:
+            break
+        if k < index and (sentences[k].location.page != sentences[index].location.page
+                          or sentences[k].section != sentences[index].section):
+            break
+        found = [by_label[label] for label in dict.fromkeys(canonical_label(m.group(1))
+                                                              for m in TABLE_MENTION_RE.finditer(sentences[k].text))
+                 if label in by_label]
+        if found:
+            return found
+    return []
+
+
+FIGURE_MENTION_RE = re.compile(r"(?:\bFig(?:ure)?s?\.?|图)\s*\d")
+
+
+def _refers_to_figure(sentences, index: int) -> bool:
+    """句子或同一段的上一句提到了图（没有提到表时，句中数值多半是从图中读出的）。"""
+    for k in (index, index - 1):
+        if k < 0 or (k < index and (sentences[k].location.page != sentences[index].location.page
+                                    or sentences[k].section != sentences[index].section)):
+            break
+        if FIGURE_MENTION_RE.search(sentences[k].text):
+            return True
+    return False
+
+
 def _ours_row(table, proposed=()) -> int | None:
     """本文方法所在行：行名是 “Ours/本文方法” 一类，或者是正文中认出的本文方法名（如 “MFF”）。"""
     names = {p.lower() for p in proposed}
@@ -312,8 +364,14 @@ def _row_label(text: str) -> str:
 
 
 def _column_names(tables) -> list[str]:
-    return sorted({name.strip() for t in tables if t.rows for name in t.rows[0][1:] if name.strip()},
+    """表头中的列名。纯数字的“列名”（表格第一行其实是数据）不算。"""
+    return sorted({name.strip() for t in tables if t.rows for name in t.rows[0][1:]
+                   if name.strip() and not re.fullmatch(r"[\d.,%±<>≤≥\s\-–]+", name.strip())},
                   key=len, reverse=True)
+
+
+# 汇总行（“Average”“Total”“平均”“合计”）不是对比方法；它们又是常用词，正文里的 “average uncertainty” 不是在说这一行
+AGGREGATE_ROW_RE = re.compile(r"^(?:average|avg\.?|mean|total|overall|all|sum|平均(?:值)?|均值|合计|总计|总体|全部)$", re.I)
 
 
 def _method_names(tables, proposed=()) -> list[str]:
@@ -323,7 +381,7 @@ def _method_names(tables, proposed=()) -> list[str]:
         ours = _ours_row(t, proposed)
         for row in range(1, len(t.rows)):
             label = _row_label(t.rows[row][0]) if t.rows[row] else ""
-            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label):
+            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label) and not AGGREGATE_ROW_RE.match(label):
                 names.add(label)
     return sorted(names, key=len, reverse=True)
 
@@ -367,7 +425,7 @@ def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
     out = []
     values = sorted(percents + decimals, key=lambda x: x.start())
     for m in values:
-        if _is_delta(text, m):
+        if _is_delta(text, m) or _is_statistic(text, m):
             continue
         method = _method_for(m, method_spans, clauses)
         if method is None:
@@ -376,6 +434,13 @@ def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
         if column is not None:
             out.append((m, method, column))
     return out
+
+
+def _is_statistic(text: str, m) -> bool:
+    """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“95%置信区间”“p < 0.05”。"""
+    after, before = text[m.end():m.end() + 14], text[max(0, m.start() - 6):m.start()]
+    return bool(re.match(r"\s*(?:confidence|CI\b|credible|置信|可信)", after, re.I)
+                or re.search(r"\b[pP]\s*[<>=≤≥]\s*$", before))
 
 
 def _clauses(text: str) -> list[tuple[int, int]]:
@@ -471,7 +536,11 @@ def _cell_number(table, row: int, col: int) -> Decimal | None:
     if row >= len(table.rows) or col >= len(table.rows[row]):
         return None
     text = table.rows[row][col].strip()
-    return to_decimal(text) if re.fullmatch(r"\d+(?:\.\d+)?", text) else None
+    # “08630” 这类以 0 开头的多位整数是漏写小数点的排印错误（numeric_accuracy 会单独报告），
+    # 不能当成 8630 参与比较，否则会派生出 “某方法高于本文方法” 的误报
+    if not re.fullmatch(r"\d+(?:\.\d+)?", text) or re.fullmatch(r"0\d+", text):
+        return None
+    return to_decimal(text)
 
 
 def _where(sentence) -> str:

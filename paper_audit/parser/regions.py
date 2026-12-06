@@ -52,11 +52,13 @@ ABSTRACT_RE = re.compile(r"^(?:abstract(?=$|[\s:：.—-])|摘\s*要)\s*[:：.�
 KEYWORDS_RE = re.compile(r"^(?:关\s*键\s*[词字]|key\s*words?|index\s+terms)\s*[:：]?", re.I)
 REFERENCES_RE = re.compile(r"^(?:\d+\.?\s*)?(?:references|bibliography|参考文献)$", re.I)
 # 参考文献之后可能还有附录、致谢等，遇到这些标题就离开参考文献区
-AFTER_REFERENCES_RE = re.compile(r"^(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
+AFTER_REFERENCES_RE = re.compile(r"^(?:[\d.]+\s*)?(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
+                                 r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
                                  r"appendix|acknowledg|supplementary|about the authors?|authors?\s*biograph|biograph)",
                                  re.I)
 # 其中属于文末附属内容（不是正文）的
-BACK_MATTER_RE = re.compile(r"^(?:作者简介|作者介绍|通讯作者简介|个人简历|作者简历|攻读|在学期间|"
+BACK_MATTER_RE = re.compile(r"^(?:[\d.]+\s*)?(?:作者简介|作者介绍|通讯作者简介|个人简历|作者简历|攻读|在学期间|"
+                            r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
                             r"about the authors?|authors?\s*biograph|biograph)", re.I)
 # 没有标题的作者简介：“王 一，博士生，主要研究方向为…”“张三(1980-)，男，…”
 CN_BIO_RE = re.compile(rf"^[{CJK_CHARS}]{{1,2}}\s*[{CJK_CHARS}]{{1,3}}\s*(?:[(（]\d{{4}}[-–—]?\s*[)）])?\s*[，,]\s*"
@@ -67,6 +69,7 @@ EN_BIO_RE = re.compile(r"^[A-Z][a-zA-Z\-']+(?:\s+[A-Z]\.)*(?:\s+[A-Z][a-zA-Z\-']
                        r"(?:\((?:S|M|SM|F|LS|GS)[^)]{0,30}\)\s*)?"
                        r"(?:received|is currently|is a|is an|was born|is with|has been|is pursuing|is working)\b")
 EDITOR_RE = re.compile(r"^[(（]?\s*责任编辑")
+REF_START_RE = re.compile(r"^\[(\d{1,3})\]")
 # 首页著录信息、页脚注释（不进入句子）
 META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识码|文献标志码|文章编号|DOI\s*[:：]|引用格式|引文格式|"
                           r"收稿日期|修回日期|改回日期|录用日期|网络出版|通信作者|通讯作者|\*\s*通信作者|基金项目|"
@@ -81,7 +84,8 @@ META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识�
 LABEL = r"S?\d+(?:[.\-]\d+)*"
 # 英文图注：“Fig. 3.”“Table 2:”，或中英双语期刊的 “Fig. 8 Amplitude image …”“Tab. 7 Detection …”（编号后直接接大写词）
 EN_CAPTION_RE = re.compile(rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
-                           r"\s*(?:[.:]|$|\s+(?=[A-Z“\"])|(?=[A-Z][a-z]))")      # 也接受 “Table 1Site …”（编号与题目之间没有空格）
+                           r"\s*(?:[.:](?!\d)|$|\s+(?=[A-Z“\"])|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”（编号与题目之间没有空格）；
+                                                                                    # “Table 5.3, surpassing…” 是正文
 # 中文图注：编号后接空格、冒号、汉字，或引号书名号括号（“图 8 “xxx.mat”数据集幅度图”，规范化后空格被去掉）
 CN_CAPTION_RE = re.compile(rf"^(?P<kind>[图表])\s*(?P<label>{LABEL})"
                            rf"(?:\s*[.:：、]\s*|\s+|(?=[{CJK_CHARS}“‘「《（(\[\"])|$)(?P<rest>.*)$")
@@ -138,6 +142,8 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
     region, section = "front", ""
     caption_block = keyword_block = meta_block = -1
     refs_sizes: list[float] = []
+    last_ref_number = 0                       # 最近一条 “[n]” 参考文献的编号
+    previous_line: Optional[Line] = None      # 上一行（判断居中的图注末行）
     seen_heading = False
     previous_block = -1
     toc_page = 0                              # 正在目录中时，记录目录所在的（最近一）页
@@ -161,15 +167,23 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             continue
         toc_page = 0
 
-        if ln.block == caption_block or (match_caption(text) and (first_in_block or _after_figure_text(lines, ln))):
+        if ln.block == caption_block or (match_caption(text) and (first_in_block or _after_figure_text(lines, ln))) \
+                or _centered_caption_tail(previous_line, ln):
             caption_block = ln.block          # 图注常跨多行，同一块的后续行也算图注
             ln.kind, ln.section = "caption", section
+            previous_line = ln
             continue
+        previous_line = ln
         if region in ("references", "back"):
             if REFERENCES_RE.match(flat):                       # 学位论文：致谢之后才是参考文献
                 region, section = "references", text
                 ln.kind, ln.section = "heading", text
                 continue
+            label = REF_START_RE.match(text)
+            if region == "back" and label and last_ref_number and int(label.group(1)) == last_ref_number + 1:
+                region = "references"                           # 作者简介之后编号接着出现：版面顺序乱了，参考文献还没完
+            if region == "references" and label:
+                last_ref_number = int(label.group(1))
             leaving = _leaves_references(ln, text, flat, first_in_block, body_size, refs_sizes)
             if leaving == "back" or (region == "back" and leaving is None):
                 region = "back"
@@ -186,7 +200,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             ln.kind, ln.section = "front", section
             continue
         if region in ("body", "abstract") and _is_footnote(ln, body_size, page_heights):
-            ln.kind, ln.section = "front", section
+            ln.kind, ln.section = "footnote", section    # 脚注：不成正文句子，但其中的引用、图表提及要算
             continue
         if REFERENCES_RE.match(flat):
             region, section = "references", text
@@ -206,7 +220,31 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             ln.kind, ln.section = "heading", section
             continue
         ln.kind, ln.section = region, section
+    if not any(ln.kind in ("body", "abstract") for ln in lines):
+        # 一行正文都没有：没有 “Abstract” 字样、也没有章节标题的排版（杂志文章），前面的内容都停在 front。
+        # 字号与正文相同的 front 行按正文处理（题名、作者等字号不同的行不变）
+        for ln in lines:
+            if ln.kind == "front" and ln.size and abs(ln.size - body_size) <= 0.6:
+                ln.kind = "body"
     return guess_title(lines)
+
+
+def _centered_caption_tail(previous: Optional[Line], ln: Line) -> bool:
+    """居中排的多行图注，末行较短、居中，版面阶段会分到新的一块：
+
+        Tab. 7 Averagely detection probability of various detectors in
+                  IPIX database with different polarizations
+
+    紧接在图注行下方、字号相同、行距正常、比上一行窄且与它居中对齐的行，仍是图注。
+    """
+    if previous is None or previous.kind != "caption" or previous.page != ln.page:
+        return False
+    height = max(min(previous.bbox[3] - previous.bbox[1], ln.bbox[3] - ln.bbox[1]), 1)
+    gap = ln.bbox[1] - previous.bbox[3]
+    center_shift = abs((ln.bbox[0] + ln.bbox[2]) / 2 - (previous.bbox[0] + previous.bbox[2]) / 2)
+    inset_both = ln.bbox[0] > previous.bbox[0] + 3 and ln.bbox[2] < previous.bbox[2] - 3   # 首行缩进的正文右端对齐，不是居中
+    return (abs((ln.size or 0) - (previous.size or 0)) <= 0.3 and -1 <= gap <= 0.6 * height
+            and inset_both and center_shift <= 6)
 
 
 def _after_figure_text(lines: list[Line], ln: Line) -> bool:
