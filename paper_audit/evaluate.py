@@ -29,21 +29,23 @@ SUMMARY_FIELDS = [
 
 
 def evaluate_paths(paths: list[Path], online: bool = False, workers: int = 1,
-                   cache_dir: Path | None = None) -> list[dict[str, Any]]:
+                   cache_dir: Path | None = None, slow: float = 30.0) -> list[dict[str, Any]]:
     """每个文件一行，按文件名排序；一个文件失败不影响其他文件。"""
     ordered = sorted((Path(p) for p in paths), key=lambda p: p.name)
     workers = max(1, min(int(workers or 1), 8))
     cache_text = str(cache_dir) if cache_dir else None
     if workers == 1:
-        rows = [_evaluate_one(str(path), online, cache_text) for path in ordered]
+        rows = [_evaluate_one(str(path), online, cache_text, slow) for path in ordered]
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             rows = list(pool.map(_evaluate_one, [str(p) for p in ordered],
-                                 [online] * len(ordered), [cache_text] * len(ordered)))
+                                 [online] * len(ordered), [cache_text] * len(ordered),
+                                 [slow] * len(ordered)))
     return rows
 
 
-def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = None) -> dict[str, Any]:
+def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = None,
+                  slow: float = 30.0) -> dict[str, Any]:
     path = Path(path_text)
     started = time.perf_counter()
     row = _empty_row(path.name)
@@ -79,11 +81,12 @@ def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = Non
                 "title": finding.title,
                 "page": finding.location.page if finding.location else None,
             })
-        row["anomalies"] = _anomalies(row, findings, doc)
+        row["seconds"] = round(time.perf_counter() - started, 3)
+        row["anomalies"] = _anomalies(row, findings, doc, slow=slow)
     except Exception as exc:  # 一个文件出错不影响其他文件
         row["error"] = f"{type(exc).__name__}: {exc}"
         row["anomalies"] = ["处理失败"]
-    row["seconds"] = round(time.perf_counter() - started, 3)
+        row["seconds"] = round(time.perf_counter() - started, 3)
     return row
 
 
@@ -98,8 +101,14 @@ def _max_citation(doc) -> int:
     return max(numbers, default=0)
 
 
-def _anomalies(row: dict[str, Any], findings, doc) -> list[str]:
+def _anomalies(row: dict[str, Any], findings, doc, slow: float = 30.0) -> list[str]:
     out = []
+    empty_tables = [table.label for table in doc.tables if not table.rows]
+    if empty_tables:
+        out.append("、".join(f"表 {label}" for label in empty_tables) + " 未解析出内容")
+    seconds = float(row.get("seconds", 0.0))
+    if seconds > slow:
+        out.append(f"处理耗时 {round(seconds)} 秒（超过 {slow:g} 秒）")
     if row["references"] == 0:
         out.append("未识别到参考文献")
     if row["sentences"] == 0:
@@ -172,6 +181,7 @@ def main() -> None:
     parser.add_argument("--online", action="store_true", help="访问 Crossref 和图像接口（默认离线）")
     parser.add_argument("--workers", type=int, default=1, help="并行进程数，默认 1")
     parser.add_argument("--cache", type=Path, help="解析结果缓存目录（默认不缓存）")
+    parser.add_argument("--slow", type=float, default=30.0, help="超过这个秒数提示处理耗时过长，默认 30")
     args = parser.parse_args()
 
     if args.folder.is_dir():
@@ -186,12 +196,14 @@ def main() -> None:
         rows: list[dict[str, Any]] = []
         for i, path in enumerate(paths, 1):
             print(f"[{i}/{len(paths)}] {path.name} ...", end="", flush=True)
-            row = _evaluate_one(str(path), args.online, str(args.cache) if args.cache else None)
+            row = _evaluate_one(str(path), args.online, str(args.cache) if args.cache else None,
+                                slow=args.slow)
             rows.append(row)
             print(f" {row['seconds']:.2f}s" + (f"  错误：{row['error']}" if row["error"] else ""))
     else:
         print(f"并行处理 {len(paths)} 篇（workers={args.workers}）...")
-        rows = evaluate_paths(paths, online=args.online, workers=args.workers, cache_dir=args.cache)
+        rows = evaluate_paths(paths, online=args.online, workers=args.workers, cache_dir=args.cache,
+                              slow=args.slow)
         for i, row in enumerate(rows, 1):
             print(f"[{i}/{len(rows)}] {row['file']} {row['seconds']:.2f}s"
                   + (f"  错误：{row['error']}" if row["error"] else ""))

@@ -27,7 +27,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 196 passed, 5 skipped（skipped 是 T18–T19 的验收测试）
+# 测试：应显示 201 passed
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
@@ -40,10 +40,21 @@ python -m paper_audit.cli tests/fixtures/sample_paper.pdf --offline
 python -m paper_audit.parser tests/fixtures/sample_paper.pdf
 
 # 批量评测（默认离线）
-python -m paper_audit.evaluate 论文文件夹 --out 报告目录 --workers 4 --cache corpus/cache
+python -m paper_audit.evaluate 论文文件夹 --out 报告目录 --workers 4 --cache corpus/cache --slow 30
 ```
 
-批量评测会输出 `summary.csv`、`findings.csv` 和 `anomalies.md`；默认不访问网络，加 `--online` 才会查 Crossref 和图像接口。`--cache` 缓存解析结果，反复评测同一批论文时省时间；解析器版本变化后缓存自动失效。
+批量评测会输出 `summary.csv`、`findings.csv` 和 `anomalies.md`；默认不访问网络，加 `--online` 才会查 Crossref 和图像接口。`--cache` 缓存解析结果，反复评测同一批论文时省时间；解析器版本变化后缓存自动失效。`--slow` 是耗时提示阈值（秒，默认 30），`anomalies.md` 会同时列出表格未解析出内容、处理耗时过长等异常。
+
+改动解析器之前和之后各生成一次快照，再比较两次快照，可以看清每篇论文的发现项是增加还是消除：
+
+```bash
+python -m paper_audit.regress snapshot corpus/pdfs --out corpus/snapshots/基线.json --cache corpus/cache
+# 修改解析规则后
+python -m paper_audit.regress snapshot corpus/pdfs --out corpus/snapshots/新.json --cache corpus/cache
+python -m paper_audit.regress compare corpus/snapshots/基线.json corpus/snapshots/新.json --out corpus/diff.md
+```
+
+快照和对比报告放在 `corpus/snapshots/`、`corpus/diff*.md`，已在 `.gitignore` 中排除。
 
 ## 公开论文语料
 
@@ -95,6 +106,7 @@ paper_audit/
   corpus.py      公开论文语料下载
   benchmark.py   人工标注与准确率统计
   cache.py       解析结果缓存
+  regress.py     回归快照与两次快照对比
 corpus/          论文清单示例；下载的 PDF、报告、缓存不提交
 tests/           测试；test_tasks*.py 是任务卡验收测试，test_zh.py、test_real_*.py、test_round4_rules.py 是中文与真实论文回归测试
 TRAE_GUIDE.md    开发说明书（任务卡）
