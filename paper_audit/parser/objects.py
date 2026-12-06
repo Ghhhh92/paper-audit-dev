@@ -20,6 +20,8 @@ from .regions import match_caption
 from .text import join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
+# 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”
+SUBFIGURE_RANGE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]?\s*[-–—~～至]\s*[(（]?\s*([a-z])\s*[)）]")
 EQUATION_LABEL_RE = re.compile(r"[(（]\s*(\d{1,3}(?:[.\-]\d{1,3})?)\s*[)）]\s*$")
 
 class PageTables(dict):
@@ -337,7 +339,12 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
 
 def _subfigure_labels(caption: str) -> list[str]:
     """从图注里读取子图标签，只保留从 a 开始的连续字母。"""
-    letters = sorted({m.group(1) for m in SUBFIGURE_RE.finditer(caption)})
+    letters = {m.group(1) for m in SUBFIGURE_RE.finditer(caption)}
+    for m in SUBFIGURE_RANGE_RE.finditer(caption):
+        a, b = m.group(1), m.group(2)
+        if a < b and ord(b) - ord(a) <= 12:
+            letters |= {chr(c) for c in range(ord(a), ord(b) + 1)}
+    letters = sorted(letters)
     result: list[str] = []
     for i, letter in enumerate(letters):
         if ord(letter) - ord("a") != i:

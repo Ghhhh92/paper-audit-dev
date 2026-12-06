@@ -21,9 +21,10 @@ from .text import ABBREVIATIONS, TextStream, has_cjk
 REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
 ARXIV_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5})", re.I)
-YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}(?=[a-z]?\b)")         # 也认 “2020b”（著者-出版年制同一作者同年多篇）
+MAX_YEAR = 2030                                   # 晚于此的四位数（“374(2065)” 的期号）不是出版年
 CJK_START_RE = re.compile(r"^[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-OLD_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}\b")
+OLD_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}(?=[a-z]?\b)")
 # GB/T 7714 文献类型标识：J 期刊、C 会议论文集、M 专著、D 学位论文、R 报告、S 标准、P 专利、N 报纸、
 # A 析出文献、G 汇编、Z 其他、EB 电子公告、DB 数据库、CP 计算机程序，可带 /OL（联机）
 GBT_TYPE_RE = re.compile(r"\[(?P<type>J|C|M|D|R|S|P|N|A|G|Z|EB|DB|CP)(?:/OL)?\]")
@@ -128,15 +129,17 @@ def _could_start_entry(text: str) -> bool:
         return True
     if re.match(r"\d{1,3}\.?\s+(?:[A-Z\u00c0-\u024f]|[\u4e00-\u9fff])", text):
         return True                       # “2 Wroe D. Tobacco ad …”：编号后不加点的顺序编码
-    if NAME_PARTICLE_RE.match(text):
-        text = text[text.index(" ") + 1:] if " " in text[:6] else text[2:]      # “van Stokkum IHM (1997)”
+    particle = NAME_PARTICLE_RE.match(text)
+    if particle:
+        text = text[particle.end() - 1:]                                        # “van Stokkum IHM (1997)”
     if not re.match(r"[A-Z\u00c0-\u024f\"“‘'(]", text):
         return False
     head = text[:80]
     return bool(re.search(r"[,，;]|\b(?:1[5-9]|20)\d{2}\b|\bet al\b|\bn\.\s?d\.", head))
 
 
-NAME_PARTICLE_RE = re.compile(r"(?:van|von|de|da|del|della|di|du|le|la|den|der|ter|dos|das|al|el|bin|ibn)\s+[A-Z]|d['’][A-Z]")
+NAME_PARTICLE_RE = re.compile(r"(?:(?:van|von|de|da|del|della|di|du|le|la|den|der|ter|dos|das|al|el|bin|ibn)\s+)+[A-Z]"
+                              r"|d['’][A-Z]")                               # “van der Maaten, L.”
 
 
 def _not_entry_start(text: str) -> bool:
@@ -197,21 +200,40 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     # arXiv 编号（“arXiv:2006.14799” 里的 2006）、网址中的数字、页码范围（“pages 1877–1901”）不是出版年
     # 著者-出版年制的年份紧跟著者，古籍、旧版书可以早于 1900；顺序编码制取最后一个年份，只认 19xx、20xx（避免把页码当年份）
     year_re = OLD_YEAR_RE if first_year else YEAR_RE
-    years = year_re.findall(re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b"
-                                   r"|arXiv\s*[–—-]\s*\d+",       # “pp. arXiv–2008”：arXiv 编号残片，不是年份
-                                   " ", without_doi))
+    cleaned = re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\s?\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b"
+                     r"|arXiv\s*[–—-]\s*\d+"            # “pp. arXiv–2008”：arXiv 编号残片，不是年份
+                     r"|(?<=\d)\s*\(\s*\d+\s*\)",          # 卷（期）里的期号：“374(2065)” 去掉 “(2065)”，“2016(4)” 保留年份
+                     " ", without_doi)
+    years = [y for y in year_re.findall(cleaned) if int(y) <= MAX_YEAR]
     fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
     return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
-                     year=_year(body, years, first_year), location=location, **fields)
+                     year=_year(body, years, first_year, cleaned), location=location, **fields)
 
 
-def _year(body: str, years: list[str], first_year: bool) -> str:
+def _year(body: str, years: list[str], first_year: bool, cleaned: str = "") -> str:
     """出版年。著者-出版年制中著者后紧跟 “n.d.”（无出版日期）时记为 “n.d.”，正文引用写作 “(邱泽奇, n.d.)”。"""
     if first_year and re.search(r"^[^\[(（]{0,80}?[.,，．]\s*(?:n\.\s?d|N\.d|N\.D(?=\.\s*[^A-Z\s]))\.", body):  # “N. D.” 是名字缩写
         return "n.d."
     if not years:
         return ""
-    return years[0] if first_year else years[-1]
+    if not first_year:
+        return years[-1]
+    # 著者-出版年制：年份紧跟著者时取它——“Smith, J. (2009).”“Smith, J., 2009.”“Bhandari … Neubig. 2020.”
+    # “Kok A 2008.”“达尔文. 1896.”；
+    # ICML/NeurIPS 的 plainnat 格式年份在末尾（“Hoiem, D. … Pascal voc 2008 results. …, 2009.”），取最后一个
+    early = re.search(r"(?:[(（]|[.,，．]\s*|\s)((?:1[5-9]|20)\d{2})[a-z]?(?:[)）]|[.,，．:：])", cleaned)
+    # 紧跟著者：年份前面只有人名（不含 “learning”“with” 这类题名里的小写词；van、de 等姓氏前缀除外）
+    if early and int(early.group(1)) <= MAX_YEAR and not [
+            w for w in re.findall(r"\b[a-z]{3,}\b", cleaned[:early.start()])
+            if w not in ("and", "van", "von", "der", "den", "del", "della", "dos", "das", "les", "editors", "eds")]:
+        return early.group(1)
+    # 出处末尾的年份 “…, Curran Associates, Inc., 2014.”：取第一个（条目切分不准时，后面可能粘着下一条的年份）
+    venue = [m.group(1) for m in re.finditer(r"[,，.]\s*((?:19|20)\d{2})[a-z]?(?=\.(?:\s|$)|\s*$)", cleaned)
+             if int(m.group(1)) <= MAX_YEAR]
+    if venue:
+        return venue[0]
+    modern = [y for y in years if y[:2] in ("19", "20")]
+    return (modern or years)[-1]
 
 
 # ---------------------------------------------------------------------------

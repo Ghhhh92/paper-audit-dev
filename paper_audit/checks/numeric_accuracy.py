@@ -335,6 +335,9 @@ class NumericAccuracyCheck(Check):
     def _check_number_format(self, doc: PaperDoc) -> list[Finding]:
         """表格同一列的数值格式应一致：同列至少 3 格是 “0.dddd”，某格却是 “0dddd”（漏写小数点）或 “0.dd.dd”。"""
         findings: list[Finding] = []
+        page_text: dict[int, str] = {}
+        for ln in doc.lines():
+            page_text[ln.page] = page_text.get(ln.page, "") + " " + ln.text
         for table in doc.tables:
             if not table.rows or len(table.rows) < 4:
                 continue
@@ -349,6 +352,8 @@ class NumericAccuracyCheck(Check):
                     bad = re.fullmatch(rf"0\d{{{places}}}", text) or re.fullmatch(r"\d+\.\d+\.\d+", text)
                     if not bad:
                         continue
+                    if doc.pages and not re.search(rf"(?<![\d.]){re.escape(text)}(?![\d.])", page_text.get(table.page, "")):
+                        continue      # 原文这一页没有这个数：表格切分把 “98.0 ± 0.1” 切成了 “98”“0 ±”“01”，不是论文的问题
                     suggestion = f"0.{text[1:]}" if text.startswith("0") and "." not in text else ""
                     bbox = table.cell_bboxes[r][col] if r < len(table.cell_bboxes) and col < len(table.cell_bboxes[r]) else None
                     name = f"表 {table.label}" if table.label else "表格"

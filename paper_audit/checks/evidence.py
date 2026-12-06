@@ -113,6 +113,15 @@ def reference_entry_line(doc: PaperDoc, label: str) -> Optional[Line]:
     return next((ln for ln in lines[start:] if entry.match(ln.text)), None)
 
 
+def subfigure_line(doc: PaperDoc, page: int, letter: str) -> Optional[Line]:
+    """图所在页上带子图标签 “(f)” 的行（图内文字、图注续行等）。图注里没有列出、只标在子图下方的子图很常见。"""
+    tag = re.compile(rf"(?:^|[\s,，;；])[(（]\s*{re.escape(letter)}\s*[)）]")
+    for ln in doc.lines():
+        if ln.page == page and ln.kind not in ("references", "back") and tag.search(ln.text):
+            return ln
+    return None
+
+
 def is_scanned(doc: PaperDoc) -> bool:
     """多数页面是扫描图像（文字层由 OCR 生成）。OCR 常漏掉图注、公式编号，“找不到”不能当作确定的证据。"""
     return bool(doc.pages) and sum(p.scanned for p in doc.pages) * 2 > len(doc.pages)

@@ -136,7 +136,9 @@ class NumberingCheck(Check):
         """
         text = _fold(" ".join([s.text for s in doc.sentences] +
                               [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table", "footnote")]))
-        text += " " + re.sub(r"([a-z])-\s+([a-z])", r"\1\2", text)    # 行末断词的姓氏：“(Grish- man and Sundheim 1996)”
+        # 行末断词的姓氏：“(Grish- man and Sundheim 1996)”“(Hernandez- Garcia & Sutton, 2019)”（复合姓保留连字符）
+        text += " " + re.sub(r"([a-z])-\s+([a-z])", r"\1\2", text, flags=re.I) \
+            + " " + re.sub(r"([a-z])-\s+([a-z])", r"\1-\2", text, flags=re.I)
         candidates = []
         for ref in doc.references:
             surname = _fold(author_surname(ref.authors[0])) if ref.authors else ""
@@ -145,7 +147,8 @@ class NumberingCheck(Check):
             pattern = (re.escape(surname) if re.search(r"[\u4e00-\u9fff]", surname)
                        else rf"(?<![a-z]){re.escape(surname.lower())}(?![a-z])")
             year_re = r"n\.\s?d\." if ref.year == "n.d." else rf"\b{re.escape(ref.year)}[a-z]?\b"
-            found = any(re.search(year_re, text[m.end():m.end() + 120], re.I)
+            # 年份一般紧跟姓氏；首页脚注（“*Equal contribution …”）可能插在姓氏和年份之间，窗口放宽到 300 字符
+            found = any(re.search(year_re, text[m.end():m.end() + 300], re.I)
                         for m in re.finditer(pattern, text if re.search(r"[\u4e00-\u9fff]", surname) else text.lower()))
             candidates.append((ref, surname, found))
         if not candidates or not any(found for _, _, found in candidates):
@@ -206,7 +209,7 @@ class NumberingCheck(Check):
         mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
             if m.label not in figures:
-                if _numbered_children(m.label, figures):
+                if _numbered_children(m.label, figures) or _implausible(m.label, figures):
                     continue          # “Figure 1” 是按章编号 Figure 1.1–1.3 的统称，不算不存在
                 if m.label in reported_missing:
                     continue
@@ -221,11 +224,16 @@ class NumberingCheck(Check):
             for letter in m.subfigures:
                 if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
                     reported_sub.add((m.label, letter))
+                    status = Status.CONFIRMED
+                    message = f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。"
+                    proof = evidence.subfigure_line(doc, fig.location.page, letter)
+                    if proof is not None:
+                        status = Status.NOT_ASSESSABLE
+                        message = (f"{message}但图所在的第 {proof.page} 页有“{evidence.quote(proof)}”，"
+                                   f"子图标签可能只标在子图下方，不作为论文的问题报告，请人工确认。")
                     findings.append(self.finding(
-                        Status.CONFIRMED, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
-                        severity=Severity.MINOR,
-                        message=f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。",
-                        location=self._locate(doc, m)))
+                        status, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
+                        severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
 
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "figure"):
@@ -251,7 +259,7 @@ class NumberingCheck(Check):
         mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
             if m.label not in tables:
-                if _numbered_children(m.label, tables):
+                if _numbered_children(m.label, tables) or _implausible(m.label, tables):
                     continue          # 按章编号的“表 3”同理
                 if m.label in reported_missing:
                     continue
@@ -345,6 +353,9 @@ def _scan_mentions(text: str) -> list[_ParsedMention]:
 
         run_start = len(out)
         label, subs, end = first
+        if re.match(r"(?:\s+[-+]?\d+(?:\.\d+)?%?){2,}", text[end:end + 40]):
+            pos = end                     # “Table 81.4 51.3 73.68 …”：表格数据行（类别名 Table 后面是数值），不是提及
+            continue
         out.append(_ParsedMention(kind, canonical_label(label), subs, text[prefix.start():end]))
         while True:
             separator = SEPARATOR_RE.match(text, end)
@@ -395,6 +406,12 @@ def _is_compound(text: str, start: int, marker: str) -> bool:
 def _is_quantifier(text: str, end: int) -> bool:
     m = re.match(r"\s*([个种类项篇张例人名年月日次组倍])", text[end:])
     return bool(m)
+
+
+def _implausible(label: str, known: dict) -> bool:
+    """编号远超论文中的最大编号（≥100 且超过 5 倍）：“in the figure 128²” 抽取后成了 “figure 1282”，是数值不是图号。"""
+    numbers = [int(k) for k in known if k.isdigit()]
+    return label.isdigit() and bool(numbers) and int(label) >= 100 and int(label) > 5 * max(numbers)
 
 
 def _without_footnote_marker(doc: PaperDoc, m: "_Mention", known: dict) -> "_Mention":
@@ -507,7 +524,8 @@ def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
     if "-" not in m.label or m.label in known or any("-" in k for k in known):
         return [m]
     a, b = m.label.split("-", 1)
-    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 20:
+    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?)\s", m.raw)       # “Tables 6-30 exhibit …”
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= (60 if plural else 20):
         return [m]
     return [_Mention(m.kind, str(n), [], m.raw, m.sentence) for n in range(int(a), int(b) + 1)]
 

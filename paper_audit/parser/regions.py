@@ -313,10 +313,11 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
 
 
 def _is_footnote(ln: Line, body_size: float, page_heights: Optional[dict[int, float]]) -> bool:
-    """页面底部字号明显小于正文的行：脚注、首页的收稿日期和基金信息。"""
+    """页面底部字号小于正文的行：脚注、首页的收稿日期和基金信息。"""
     if not page_heights or ln.page not in page_heights or not body_size:
         return False
-    return ln.size <= 0.85 * body_size and ln.bbox[1] >= 0.72 * page_heights[ln.page]
+    # ICML 等模板首页的作者单位脚注只比正文小 1 pt（9 pt 对 10 pt），按 0.92 倍判断
+    return ln.size <= 0.92 * body_size and ln.bbox[1] >= 0.72 * page_heights[ln.page]
 
 
 def guess_title(lines: list[Line]) -> str:
