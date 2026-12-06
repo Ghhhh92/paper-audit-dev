@@ -21,7 +21,6 @@ TODO_T19 = pytest.mark.skip(reason="任务 T19 未完成：评测报告中的表
 # T18 回归对比工具
 # ---------------------------------------------------------------------------
 
-@TODO_T18
 def test_t18_snapshot_structure(tmp_path):
     from paper_audit.regress import snapshot
     missing = tmp_path / "missing.pdf"
@@ -39,7 +38,6 @@ def test_t18_snapshot_structure(tmp_path):
     json.dumps(snap, ensure_ascii=False)                                            # 可以直接存成 JSON
 
 
-@TODO_T18
 def test_t18_compare():
     from paper_audit.regress import compare
     old = {"a.pdf": {"references": ["1", "2"], "figures": ["1"], "tables": [["1", 3]], "citations": 4,
@@ -61,7 +59,6 @@ def test_t18_compare():
     assert diffs["new.pdf"]["only_in"] == "new"
 
 
-@TODO_T18
 def test_t18_write_diff(tmp_path):
     from paper_audit.regress import write_diff
     old = {"a.pdf": {"references": ["1"], "figures": [], "tables": [], "citations": 1, "seconds": 9.0,
@@ -89,7 +86,6 @@ def _row(**kw):
     return row
 
 
-@TODO_T19
 def test_t19_empty_tables_reported():
     from paper_audit.evaluate import _anomalies
     doc = text_doc("正文一句。", tables=[[], [["方法", "准确率"], ["本文方法", "85.3"]], []])
@@ -98,7 +94,6 @@ def test_t19_empty_tables_reported():
     assert not any("未解析出内容" in a for a in _anomalies(_row(), [], doc))
 
 
-@TODO_T19
 def test_t19_slow_paper_reported():
     from paper_audit.evaluate import _anomalies
     doc = text_doc("正文一句。")
