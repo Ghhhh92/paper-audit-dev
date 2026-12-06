@@ -201,6 +201,8 @@ class NumberingCheck(Check):
         reported_sub: set[tuple[str, str]] = set()
         for m in (x for x in mentions if x.kind == "figure"):
             if m.label not in figures:
+                if _numbered_children(m.label, figures):
+                    continue          # “Figure 1” 是按章编号 Figure 1.1–1.3 的统称，不算不存在
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
@@ -219,7 +221,12 @@ class NumberingCheck(Check):
                         message=f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。",
                         location=self._locate(doc, m)))
 
-        mentioned = {m.label for m in mentions if m.kind == "figure" and m.label in figures}
+        mentioned: set[str] = set()
+        for m in (x for x in mentions if x.kind == "figure"):
+            if m.label in figures:
+                mentioned.add(m.label)
+            else:
+                mentioned |= _numbered_children(m.label, figures)
         appendix = _appendix_start(doc)
         for label, fig in figures.items():
             if label not in mentioned and not _in_appendix(fig.location, appendix):
@@ -236,6 +243,8 @@ class NumberingCheck(Check):
         reported_missing: set[str] = set()
         for m in (x for x in mentions if x.kind == "table"):
             if m.label not in tables:
+                if _numbered_children(m.label, tables):
+                    continue          # 按章编号的“表 3”同理
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
@@ -244,7 +253,12 @@ class NumberingCheck(Check):
                     severity=Severity.MAJOR, message=f"论文中只有{_label_text('表', [t.label for t in tables.values()])}。",
                     location=self._locate(doc, m)))
 
-        mentioned = {m.label for m in mentions if m.kind == "table" and m.label in tables}
+        mentioned: set[str] = set()
+        for m in (x for x in mentions if x.kind == "table"):
+            if m.label in tables:
+                mentioned.add(m.label)
+            else:
+                mentioned |= _numbered_children(m.label, tables)
         appendix = _appendix_start(doc)
         for label, table in tables.items():
             if label not in mentioned and not _in_appendix(table.location, appendix):
@@ -376,6 +390,12 @@ def _appendix_start(doc: PaperDoc) -> tuple[int, float] | None:
         return None
     last = max(doc.references, key=lambda r: (r.location.page, max((b[3] for b in r.location.bboxes), default=0)))
     return last.location.page, max((b[3] for b in last.location.bboxes), default=0)
+
+
+def _numbered_children(label: str, known: set[str]) -> set[str]:
+    """按章编号的父编号：“1” → {“1-1”, “1-2”, …}。"""
+    prefix = label + "-"
+    return {item for item in known if item.startswith(prefix)}
 
 
 def _in_appendix(location: Location, appendix: tuple[int, float] | None) -> bool:
