@@ -390,3 +390,13 @@ def test_first_page_affiliation_footnote_one_point_smaller():
              _line("∗Authors listed alphabetically. 1Computer Science and Artificial", 2, 600, size=9.0)]
     mark_regions(lines, 10.0, {1: 792.0})
     assert lines[2].kind == "footnote"
+
+
+def test_supplementary_figures_are_not_missing():
+    # Nature Neuroscience（pdffigures2 测试集）：“Supplementary Fig. 10”“Supplementary\nFigures 11–13” 指另附的材料
+    lines = [_line("The STP of each neuron is shown in Supplementary", 0, 100),
+             _line("Figures 11–13. The peak of STP is attributed to the stimulus.", 0, 110)]
+    sentence = "Synaptic transmission occurs (Supplementary Fig. 10), as a result of the blockers."
+    doc = _doc([sentence], lines + [_line(sentence, 1, 300)],
+               figures=[Figure(label=str(i), caption=f"Figure {i}", location=LOC) for i in range(1, 5)])
+    assert not by_reason(run(doc, "numbering"), "figure_number_missing")

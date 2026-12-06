@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from ..models import Evidence, Finding, Location, PaperDoc, Sentence, Severity, Status
+from ..models import Evidence, Finding, Line, Location, PaperDoc, Sentence, Severity, Status
 from ..parser import author_surname, canonical_label, locate_text
 from ..parser.text import roman_to_int
 from . import evidence
@@ -190,12 +190,17 @@ class NumberingCheck(Check):
             for m in _scan_mentions(s.text):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
         covered = {(s.location.page, round(b[1])) for s in doc.sentences for b in s.location.bboxes}
+        above: dict[tuple[int, int], Line] = {}         # 同一页、左端对齐的上一行（版面顺序里的上一行可能是另一栏或图内文字）
         for ln in doc.lines():
+            key = (ln.page, round(ln.bbox[0] / 4))
+            prev = above.get(key)
+            before = prev.text if prev is not None and -3 <= ln.bbox[1] - prev.bbox[3] < 6 else ""
+            above[key] = ln
             if ln.kind not in ("body", "abstract", "footnote") or (ln.page, round(ln.bbox[1])) in covered:
                 continue
             pseudo = Sentence(id="", text=ln.text, kind=ln.kind, section=ln.section,
                               location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text[:80]))
-            for m in _scan_mentions(ln.text):
+            for m in _scan_mentions(ln.text, before):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, pseudo))
         return mentions
 
@@ -321,7 +326,8 @@ def extract_mentions(text: str) -> list[tuple[str, str, list[str]]]:
     return [(m.kind, m.label, m.subfigures) for m in _scan_mentions(text)]
 
 
-def _scan_mentions(text: str) -> list[_ParsedMention]:
+def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
+    """before：上一行的文字（不成句子的行逐行扫描时，“Supplementary” 可能在上一行末尾）。"""
     out: list[_ParsedMention] = []
     pos = 0
     while True:
@@ -334,6 +340,9 @@ def _scan_mentions(text: str) -> list[_ParsedMention]:
             continue
         if _in_citation(text, prefix.start()):
             pos = prefix.end()            # “[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”：被引文献里的图表
+            continue
+        if SUPPLEMENT_BEFORE_RE.search((before + " " + text[:prefix.start()])[-30:]):
+            pos = prefix.end()            # “Supplementary Fig. 10”“Extended Data Table 2”“补充材料图 3”：另附的材料
             continue
 
         if kind == "equation":
@@ -463,6 +472,10 @@ def _in_appendix(location: Location, appendix: tuple[int, float] | None) -> bool
         return False
     page, y = appendix
     return location.page > page or (location.page == page and location.bboxes[0][1] > y)
+
+
+SUPPLEMENT_BEFORE_RE = re.compile(r"(?:Supplementa(?:ry|l)|Suppl\.|Supporting(?:\s+Information)?|Extended\s+Data|"
+                                  r"Online|SI|补充材料|补充|附录|电子附件)\s*(?:[(（]?\s*)$", re.I)
 
 
 def _in_citation(text: str, pos: int) -> bool:
