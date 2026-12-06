@@ -346,7 +346,20 @@ def _subfigure_labels(caption: str) -> list[str]:
     return result
 
 
+# 编号前是提及用语或另一个编号：“见式 (6)”“Eqs. (5) and (6)”“equations (5), (6)”，不是公式本身
+_EQUATION_MENTION_BEFORE_RE = re.compile(
+    r"(?:(?:式|公式|Eqs?\.|Equations?|equations?|and|or|to|和|与|及|至|到)\s*"
+    r"|[(（]\s*[\dA-Za-z.\-–]{1,8}\s*[)）]\s*[,，、]\s*)$")
+_MATH_RE = re.compile(r"[=+−×·∑∏∫√≤≥<>^∂∇∈∝≈≡αβγδεζηθλμνξπρστφχψωΩΣΔΘΛΦΨ]")
+
+
 def _equations(lines: list[Line]) -> list[Equation]:
+    """公式编号：行末的 “(6)”“（2-1）”。
+
+    整块不像正文时，块里行末带编号的行都是公式；公式和正文被版面分进同一块时（公式紧贴上下文），
+    逐行判断：编号前的内容含数学符号或很短（编号单独一行、公式本体在上一行），本行不像正文句子，
+    并且编号前不是 “式”“Eq.”“and” 这类提及用语。
+    """
     blocks: dict[int, list[Line]] = {}
     for ln in lines:
         if ln.kind == "body":
@@ -354,14 +367,20 @@ def _equations(lines: list[Line]) -> list[Equation]:
     equations: list[Equation] = []
     seen: set[str] = set()
     for block in blocks.values():
-        if looks_like_prose(" ".join(ln.text for ln in block)):
-            continue
+        prose_block = looks_like_prose(" ".join(ln.text for ln in block))
         for ln in block:
             m = EQUATION_LABEL_RE.search(ln.text)
-            if m and m.group(1) not in seen:
-                seen.add(m.group(1))
-                equations.append(Equation(label=m.group(1),
-                                          location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text)))
+            if not m or m.group(1) in seen:
+                continue
+            if prose_block:
+                before = ln.text[:m.start()].rstrip()
+                if _EQUATION_MENTION_BEFORE_RE.search(before) or looks_like_prose(before):
+                    continue
+                if not (_MATH_RE.search(before) or len(before) <= 12):
+                    continue
+            seen.add(m.group(1))
+            equations.append(Equation(label=m.group(1),
+                                      location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text)))
     return equations
 
 
