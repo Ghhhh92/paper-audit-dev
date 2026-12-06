@@ -49,7 +49,9 @@ TOTAL_PATTERNS = [
     re.compile(r"在[^，。；]{0,20}?(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)[^，。；]{0,10}?中"),
     re.compile(r"共[^，。；]{0,8}?(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)"),
     re.compile(r"(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)[^，。；]{0,8}?中"),
-    re.compile(r"\b[nN]\s*=\s*(?P<N>\d+)"),
+    # “受试者（n=120）中”是总数；“N = 1000 (55.8%)”里的 N 是实验参数，不是比例分母
+    re.compile(r"\b[nN]\s*=\s*(?P<N>\d+)\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
+               r"participants?|patients?|subjects?|samples?|cases?|images?)", re.I),
 ]
 
 # “from 82.1% to 87.6%”“从 82.1% 提高到 87.6%”

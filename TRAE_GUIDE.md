@@ -17,7 +17,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 应显示 201 passed
+   pytest                       # 应显示 208 passed
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -1088,6 +1088,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 第四轮真实论文修复（雷达学报 [22]–[28] 丢失、解析 100 秒、表格漏识别、双行页眉、脚注引用、附录图表等） | ✅ | 2026-12-04 | 测试见 tests/test_real_radar_paper.py、tests/test_round4_rules.py |
 | T18 回归对比工具 | ✅ | 2026-12-06 | |
 | T19 评测报告中的表格与耗时异常 | ✅ | 2026-12-06 | |
+| 第五轮真实论文评测（18 篇）与核查规则误报修复 | ✅ | 2026-12-06 | 测试见 tests/test_round5_rules.py；解析器待修问题见 docs/bug-round5-corpus.md |
 | 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---

@@ -79,6 +79,11 @@ DELTA_BEFORE_RE = re.compile(
     re.I,
 )
 DELTA_AFTER_RE = re.compile(r"^\s*(?:%\s*)?(?:higher|lower|more|less|better|worse|improvement|gain|个百分点|百分点)", re.I)
+# 带符号的正负值、“2-3%”这类区间、以及 “adds 3%” 这类增量，不是表格里的结果
+SIGN_BEFORE_RE = re.compile(r"[+＋±]\s*$")
+RANGE_BEFORE_RE = re.compile(r"\d\s*[-–—]\s*$")
+INCREMENT_BEFORE_RE = re.compile(
+    r"\b(?:adds?|added|contribut(?:es|ed)|boosts?|boosting|gains?|yields?)\s*$", re.I)
 
 
 @register
@@ -458,7 +463,9 @@ def _clause_index(pos: int, clauses: list[tuple[int, int]]) -> int:
 
 def _is_delta(text: str, m) -> bool:
     before = text[max(0, m.start() - 16):m.start()]
-    return bool(DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12]))
+    return bool(DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12])
+                or SIGN_BEFORE_RE.search(before) or RANGE_BEFORE_RE.search(before)
+                or INCREMENT_BEFORE_RE.search(before))
 
 
 def _method_for(m, method_spans, clauses) -> str | None:
