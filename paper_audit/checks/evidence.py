@@ -36,7 +36,11 @@ ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
 # 中文图注编号后不会紧跟这些字（“图4中”“图4所示”“图4为”“图6(a)—图6(d)所示”是正文）
 CN_BODY_AFTER = "中所为是给展表显可的和与及、，,即示对比见直("
 REFERENCES_HEADING_RE = re.compile(r"^\s*(?:\d+\.?\s*)?(?:references?|bibliography|参\s*考\s*文\s*献)\s*$", re.I)
-EQUATION_MENTION_BEFORE = re.compile(r"(?:式|公式|Eqs?\.|Equations?|equations?|and|or|to|和|与|及|、|,|，)\s*$")
+# “见式 (6)”“Eqs. (5) and (6)”“equations (5), (6)”：编号前是提及用语或另一个编号，是提及而不是公式本身。
+# 单独的逗号不算：公式行本身常以 “…R′(r, t), (6)” 结尾。
+EQUATION_MENTION_BEFORE = re.compile(
+    r"(?:(?:式|公式|Eqs?\.|Equations?|equations?|and|or|to|和|与|及|至|到)\s*"
+    r"|[(（]\s*[\dA-Za-z.\-–]{1,8}\s*[)）]\s*[,，、]\s*)$")
 MATH_CHARS = re.compile(r"[=+−×·∑∏∫√≤≥<>^_∂∇∈αβγδεζηθλμνξπρστφχψωΩΣΔΘΛΦΨ]")
 
 

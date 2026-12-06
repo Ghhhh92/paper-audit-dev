@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..models import Evidence, Finding, Location, PaperDoc, Sentence, Severity, Status
 from ..parser import author_surname, canonical_label, locate_text
@@ -202,6 +202,7 @@ class NumberingCheck(Check):
         findings: list[Finding] = []
         reported_missing: set[str] = set()
         reported_sub: set[tuple[str, str]] = set()
+        mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
             if m.label not in figures:
                 if _numbered_children(m.label, figures):
@@ -246,6 +247,7 @@ class NumberingCheck(Check):
             return []
         findings: list[Finding] = []
         reported_missing: set[str] = set()
+        mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
             if m.label not in tables:
                 if _numbered_children(m.label, tables):
@@ -392,6 +394,18 @@ def _is_compound(text: str, start: int, marker: str) -> bool:
 def _is_quantifier(text: str, end: int) -> bool:
     m = re.match(r"\s*([个种类项篇张例人名年月日次组倍])", text[end:])
     return bool(m)
+
+
+def _without_footnote_marker(doc: PaperDoc, m: "_Mention", known: dict) -> "_Mention":
+    """“shown in Table 1.28”：上标脚注号 28 紧跟在 “Table 1.” 后面，抽取文字时变成了 “1.28”。
+    论文里的图表都是整数编号、原文也没有 “Table 1.28” 这样的图注表注时，按 “表 1” 处理。"""
+    if m.kind not in ("figure", "table") or "-" not in m.label or m.label in known or not known:
+        return m
+    if any("-" in k for k in known) or not re.search(r"\d\.\d", m.raw):
+        return m
+    if evidence.caption_line(doc, m.kind, m.label) is not None:
+        return m
+    return replace(m, label=m.label.split("-", 1)[0])
 
 
 def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: str) -> tuple[Status, str]:

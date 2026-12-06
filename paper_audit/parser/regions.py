@@ -18,7 +18,7 @@ import re
 from typing import Optional
 
 from ..models import Line
-from .text import CJK_CHARS
+from .text import CJK_CHARS, looks_like_prose
 
 # ---------------------------------------------------------------------------
 # 章节标题
@@ -43,6 +43,8 @@ CN_ENUM_HEADING_RE = re.compile(r"^(?:[一二三四五六七八九十]+\s*[、.�
 TOC_HEADING_RE = re.compile(r"^(?:目录|图表目录|插图目录|表格目录|图目录|表目录|插图索引|表格索引|插图清单|附图目录|"
                             r"contents|tableofcontents|listoffigures|listoftables)$", re.I)
 TOC_ENTRY_RE = re.compile(r"(?:\.{4,}|…{2,}|·{4,}|(?:\s?\.){4,})\s*(?:\d{1,4}|[ivxlcIVXLC]{1,7})?\s*$")
+# 没有点线的目录条目：“1. Introduction 2”“Appendix. Model specification 11”
+TOC_PLAIN_ENTRY_RE = re.compile(r"^(?P<title>.*?\S)\s+(?:\d{1,4}|[ivxlc]{1,7})$", re.I)
 # 封面上字号最大的往往是 “本科毕业论文”“硕士学位论文”、校名，不是题名
 COVER_WORDS_RE = re.compile(r"(?:毕业|学位|硕士|博士|本科|研究生)(?:论文|设计)|大学$|学院$|"
                             r"thesis|dissertation|university|college", re.I)
@@ -147,6 +149,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
     seen_heading = False
     previous_block = -1
     toc_page = 0                              # 正在目录中时，记录目录所在的（最近一）页
+    toc_titles: set[str] = set()              # 目录条目的标题（去掉页码）
     for ln in lines:
         text = ln.text.strip()
         flat = compact(text)
@@ -160,6 +163,13 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             toc_page = ln.page
             ln.kind, ln.section = "front", section
             continue
+        if toc_page and not TOC_ENTRY_RE.search(text):
+            # 目录和正文在同一页（短论文常见）：遇到与目录条目同名的标题、或成段的正文，目录结束
+            plain = TOC_PLAIN_ENTRY_RE.match(text)
+            if plain:
+                toc_titles.add(compact(plain.group("title")).lower())
+            elif compact(text).lower() in toc_titles or (len(text) >= 60 and looks_like_prose(text)):
+                toc_page = 0
         if TOC_ENTRY_RE.search(text) or (toc_page and ln.page == toc_page):
             if TOC_ENTRY_RE.search(text):
                 toc_page = toc_page and ln.page   # 目录跨页：新的一页仍是目录条目
