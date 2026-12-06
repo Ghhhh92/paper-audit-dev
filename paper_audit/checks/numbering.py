@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from ..models import Evidence, Finding, Location, PaperDoc, Sentence, Severity, Status
 from ..parser import author_surname, canonical_label, locate_text
 from ..parser.text import roman_to_int
+from . import evidence
 from .base import Check, CheckContext, CheckOutcome, register
 
 # 编号：1、S1（附录）、2-1 / 2.1（学位论文按章编号）。比较时用 canonical_label，“2.1”“2-1”视为同一个
@@ -29,7 +30,7 @@ LABEL = r"S?\d+(?:[.\-–—]\d+)?"
 
 # 图、表、公式的前缀；英文和中文分开处理，中文还要排除复合词
 PREFIX_RE = re.compile(
-    r"(?P<en_fig>Figs?\.|Figures?)|(?P<en_tab>Tables?|Tab\.)|(?P<en_eq>Eqs?\.|Equations?)|"
+    r"(?P<en_fig>Figs?\.?(?=\s*S?\d)|Figures?)|(?P<en_tab>Tables?|Tab\.)|(?P<en_eq>Eqs?\.|Equations?)|"
     r"(?P<cn_fig>图)|(?P<cn_tab>表)|(?P<cn_eq>公式|式)",
     re.I,
 )
@@ -110,11 +111,13 @@ class NumberingCheck(Check):
                     continue
                 reported.add(label)           # 同一个不存在的编号只报一次（第一次出现的位置）
                 sentence = doc.sentence(c.sentence_id)
+                status, message = Status.CONFIRMED, f"参考文献表共 {len(known)} 条（{listed}），没有编号 [{label}]。"
+                proof = evidence.reference_entry_line(doc, label)
+                if proof is not None:
+                    status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
                 findings.append(self.finding(
-                    Status.CONFIRMED, "citation_number_missing", f"正文引用了不存在的文献编号 [{label}]",
-                    severity=Severity.MAJOR,
-                    message=f"参考文献表共 {len(known)} 条（{listed}），没有编号 [{label}]。",
-                    location=c.location,
+                    status, "citation_number_missing", f"正文引用了不存在的文献编号 [{label}]",
+                    severity=Severity.MAJOR, message=message, location=c.location,
                     evidence=[Evidence(label="所在句子", text=sentence.text)] if sentence else [],
                 ))
 
@@ -206,10 +209,11 @@ class NumberingCheck(Check):
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
+                status, message = _missing_status(doc, "figure", m.label, figures,
+                                                  f"论文中只有{_label_text('图', [f.label for f in figures.values()])}。")
                 findings.append(self.finding(
-                    Status.CONFIRMED, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
-                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('图', [f.label for f in figures.values()])}。",
-                    location=self._locate(doc, m)))
+                    status, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
+                    severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
                 continue
             fig = figures[m.label]
             for letter in m.subfigures:
@@ -229,7 +233,8 @@ class NumberingCheck(Check):
                 mentioned |= _numbered_children(m.label, figures)
         appendix = _appendix_start(doc)
         for label, fig in figures.items():
-            if label not in mentioned and not _in_appendix(fig.location, appendix):
+            if label not in mentioned and not _in_appendix(fig.location, appendix) \
+                    and evidence.mention_line(doc, "figure", label, fig.location) is None:
                 findings.append(self.finding(
                     Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=fig.location))
@@ -248,10 +253,11 @@ class NumberingCheck(Check):
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
+                status, message = _missing_status(doc, "table", m.label, tables,
+                                                  f"论文中只有{_label_text('表', [t.label for t in tables.values()])}。")
                 findings.append(self.finding(
-                    Status.CONFIRMED, "table_number_missing", f"正文提到的表 {m.label} 不存在",
-                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('表', [t.label for t in tables.values()])}。",
-                    location=self._locate(doc, m)))
+                    status, "table_number_missing", f"正文提到的表 {m.label} 不存在",
+                    severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
 
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "table"):
@@ -261,7 +267,8 @@ class NumberingCheck(Check):
                 mentioned |= _numbered_children(m.label, tables)
         appendix = _appendix_start(doc)
         for label, table in tables.items():
-            if label not in mentioned and not _in_appendix(table.location, appendix):
+            if label not in mentioned and not _in_appendix(table.location, appendix) \
+                    and evidence.mention_line(doc, "table", label, table.location) is None:
                 findings.append(self.finding(
                     Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=table.location))
@@ -276,11 +283,14 @@ class NumberingCheck(Check):
         for m in (x for x in mentions if x.kind == "equation"):
             if m.label not in equations and m.label not in reported:
                 reported.add(m.label)
+                status = Status.CONFIRMED
+                message = f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。"
+                proof = evidence.equation_line(doc, m.label)
+                if proof is not None:
+                    status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
                 findings.append(self.finding(
-                    Status.CONFIRMED, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
-                    severity=Severity.MINOR,
-                    message=f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。",
-                    location=self._locate(doc, m)))
+                    status, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
+                    severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
         return findings
 
     @staticmethod
@@ -382,6 +392,24 @@ def _is_compound(text: str, start: int, marker: str) -> bool:
 def _is_quantifier(text: str, end: int) -> bool:
     m = re.match(r"\s*([个种类项篇张例人名年月日次组倍])", text[end:])
     return bool(m)
+
+
+def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: str) -> tuple[Status, str]:
+    """“图/表 N 不存在”的结论：原文中有这个图注、表注时是解析遗漏（无法评估）；
+    带 S 的编号（补充材料中的图表）而论文里没有任何 S 编号时降为提示。"""
+    proof = evidence.caption_line(doc, kind, label)
+    if proof is not None:
+        return Status.NOT_ASSESSABLE, _parse_miss(message, proof)
+    if label.startswith("S") and not any(k.startswith("S") for k in known):
+        name = "图" if kind == "figure" else "表"
+        return Status.ADVISORY, (f"{name} {label} 的编号带 S，通常指补充材料中的{name}；本文件中没有补充材料，"
+                                 f"请确认补充材料随论文一并提交。")
+    return Status.CONFIRMED, message
+
+
+def _parse_miss(message: str, proof) -> str:
+    return (f"{message}但原文第 {proof.page} 页有“{evidence.quote(proof)}”，应是解析时没有识别出来，"
+            f"不作为论文的问题报告，请人工确认。")
 
 
 def _appendix_start(doc: PaperDoc) -> tuple[int, float] | None:
