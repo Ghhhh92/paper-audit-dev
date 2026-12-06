@@ -10,9 +10,9 @@ from typing import Optional
 import httpx
 
 from . import config
-from .checks import CheckContext, Services, load_checks
+from .checks import CheckContext, Services, evidence, load_checks
 from .forensics import HttpForensicsClient
-from .models import CheckRun, Finding, PaperDoc, ReviewResult
+from .models import CheckRun, Finding, PaperDoc, ReviewResult, Status
 from .parser import parse_pdf
 
 log = logging.getLogger(__name__)
@@ -49,6 +49,12 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
             log.exception("核查项 %s 出错", cls.id)
             run.status, run.error = "failed", f"{type(exc).__name__}: {exc}"
         runs.append(run)
+    if evidence.is_scanned(doc):
+        # 扫描件：文字层由 OCR 生成，数字、编号可能识别错，“找不到”也可能是漏识别，确认问题一律降为疑似
+        for f in findings:
+            if f.status == Status.CONFIRMED:
+                f.status = Status.SUSPECTED
+                f.message = f"{f.message}{evidence.SCANNED_NOTE}" if f.message else evidence.SCANNED_NOTE
     findings.sort(key=lambda f: (STATUS_ORDER.index(f.status.value), f.location.page if f.location else 999))
     return runs, findings
 

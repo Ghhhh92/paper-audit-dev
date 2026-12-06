@@ -113,6 +113,14 @@ def reference_entry_line(doc: PaperDoc, label: str) -> Optional[Line]:
     return next((ln for ln in lines[start:] if entry.match(ln.text)), None)
 
 
+def is_scanned(doc: PaperDoc) -> bool:
+    """多数页面是扫描图像（文字层由 OCR 生成）。OCR 常漏掉图注、公式编号，“找不到”不能当作确定的证据。"""
+    return bool(doc.pages) and sum(p.scanned for p in doc.pages) * 2 > len(doc.pages)
+
+
+SCANNED_NOTE = "本文件是扫描件，文字由 OCR 识别，可能有缺字、错字或漏行，请对照原文确认。"
+
+
 def quote(ln: Line, limit: int = 40) -> str:
     text = ln.text.strip()
     return text if len(text) <= limit else text[:limit] + "…"

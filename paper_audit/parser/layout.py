@@ -84,10 +84,25 @@ def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list
             drawings = []
         if dense_drawings is not None and len(drawings) > DENSE_DRAWINGS:
             dense_drawings[page.number] = drawings
+        page.scanned = _is_scanned(pg)
         figure_rows = _rows_in_figures(rows, _figure_regions(pg, drawings))
         ordered, columns = _reading_order(rows, page.width)
         page.lines, next_block = _paragraphs(ordered, columns, page.number, next_block, figure_rows)
     return pages
+
+
+def _is_scanned(pg: pymupdf.Page) -> bool:
+    """整页被一张图片覆盖（面积 80% 以上）：扫描件，文字是 OCR 叠加上去的。"""
+    area = pg.rect.width * pg.rect.height
+    try:
+        infos = pg.get_image_info()
+    except Exception:
+        return False
+    for info in infos:
+        x0, y0, x1, y1 = info["bbox"]
+        if area and (x1 - x0) * (y1 - y0) >= 0.8 * area:
+            return True
+    return False
 
 
 def body_font_size(lines: list[Line]) -> float:
