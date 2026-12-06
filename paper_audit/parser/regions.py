@@ -36,6 +36,11 @@ NUMBERED_HEADING_RE = re.compile(
     rf"^(?P<num>\d{{1,2}}(?:\.\d{{1,2}}){{0,3}})\.?\s*(?P<title>[A-Z{CJK_CHARS}].{{0,60}})$")
 ROMAN_HEADING_RE = re.compile(r"^[IVX]{1,5}\.\s+[A-Z].{0,60}$")
 LETTER_HEADING_RE = re.compile(r"^[A-H](?:\.\d{1,2}){0,2}\.?\s+[A-Z].{0,60}$")      # 附录：A Proofs、A.1 Details
+# 参考文献之后的附录标题，常用小型大写字母、字号不比正文大：“A APPENDIX”“C PAPER REVISIONS”“APPENDIX A: PROOFS”
+APPENDIX_CAPS_RE = re.compile(r"^(?:[A-H](?:\.\d{1,2}){0,2}\.?\s+[A-Z][A-Z0-9 ,:;&()\-–—]{3,60}"
+                              r"|(?:APPENDIX|APPENDICES|SUPPLEMENTARY MATERIALS?)(?:\s+[A-Z0-9][A-Z0-9 ,:;&()\-–—]{0,60})?"
+                              r"|(?:Appendix|Appendices|Supplementary Materials?)(?:\s*[A-Z0-9]?[.:]?(?:\s+[A-Z].{0,50})?)?"
+                              r"|附\s*录(?:\s*[A-Z0-9一二三四五六七八九十].{0,30})?)$")
 CN_CHAPTER_RE = re.compile(r"^第\s*[0-9一二三四五六七八九十百]+\s*[章节篇部分]\s*\S.{0,40}$")
 CN_ENUM_HEADING_RE = re.compile(r"^(?:[一二三四五六七八九十]+\s*[、.．]|[（(][一二三四五六七八九十]+[)）])\s*\S.{0,30}$")
 
@@ -230,12 +235,12 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             ln.kind, ln.section = "heading", section
             continue
         ln.kind, ln.section = region, section
-    if not any(ln.kind in ("body", "abstract") for ln in lines):
-        # 一行正文都没有：没有 “Abstract” 字样、也没有章节标题的排版（杂志文章），前面的内容都停在 front。
-        # 字号与正文相同的 front 行按正文处理（题名、作者等字号不同的行不变）
-        for ln in lines:
-            if ln.kind == "front" and ln.size and abs(ln.size - body_size) <= 0.6:
-                ln.kind = "body"
+    front_like_body = [ln for ln in lines if ln.kind == "front" and ln.size and abs(ln.size - body_size) <= 0.6]
+    if len(front_like_body) > sum(1 for ln in lines if ln.kind in ("body", "abstract")):
+        # 正文行比“正文字号的封面信息行”还少：没有 “Abstract” 字样、章节标题也认不出来的排版（杂志文章），
+        # 前面的内容都停在了 front。字号与正文相同的 front 行按正文处理（题名、作者等字号不同的行不变）
+        for ln in front_like_body:
+            ln.kind = "body"
     return guess_title(lines)
 
 
@@ -275,6 +280,8 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
         return None
     if AFTER_REFERENCES_RE.match(flat) and (is_heading(ln, body_size) or len(flat) <= 12):
         return "back" if BACK_MATTER_RE.match(flat) else "heading"
+    if APPENDIX_CAPS_RE.match(text) and not re.search(r"(?:19|20)\d\d", text):
+        return "heading"
     refs_size = sorted(refs_sizes)[len(refs_sizes) // 2] if len(refs_sizes) >= 3 else body_size
     styled = ln.bold or ln.size >= refs_size + 1.0
     if styled and len(flat) <= 80 and (is_heading(ln, body_size) or ln.size >= refs_size + 2.0):

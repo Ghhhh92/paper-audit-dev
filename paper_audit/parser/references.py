@@ -22,6 +22,7 @@ REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Za-z\u00c0-\u
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
 ARXIV_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5})", re.I)
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+CJK_START_RE = re.compile(r"^[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 OLD_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}\b")
 # GB/T 7714 文献类型标识：J 期刊、C 会议论文集、M 专著、D 学位论文、R 报告、S 标准、P 专利、N 报纸、
 # A 析出文献、G 汇编、Z 其他、EB 电子公告、DB 数据库、CP 计算机程序，可带 /OL（联机）
@@ -66,7 +67,7 @@ def _split_entries(lines: list[Line]) -> tuple[list[list[Line]], bool]:
         for ln in lines:
             m = REF_START_RE.match(ln.text)
             if m and m.group(2) is not None:
-                key = (ln.page, int(ln.bbox[0] > splits.get(ln.page, float("inf"))))
+                key = _column_index(ln, splits)
                 starts[key] = min(starts.get(key, ln.bbox[0]), ln.bbox[0])
         entries: list[list[Line]] = []
         last = 0
@@ -74,7 +75,7 @@ def _split_entries(lines: list[Line]) -> tuple[list[list[Line]], bool]:
             m = REF_START_RE.match(ln.text)
             if m:
                 n = int(m.group(1) or m.group(2))
-                key = (ln.page, int(ln.bbox[0] > splits.get(ln.page, float("inf"))))
+                key = _column_index(ln, splits)
                 # 编号右对齐时 “1.” 比 “10.” 靠右约一个数字宽；续行的悬挂缩进则在 1.5 个字宽以上
                 flush = ln.bbox[0] - starts.get(key, ln.bbox[0]) < 1.2 * max(ln.size, 6)
                 if m.group(1) is not None or (n == last + 1 and flush) or not entries:
@@ -91,14 +92,27 @@ def _split_entries(lines: list[Line]) -> tuple[list[list[Line]], bool]:
     margins: dict[tuple[int, int], float] = {}
 
     def key_of(ln: Line) -> tuple[int, int]:
-        return ln.page, int(ln.bbox[0] > splits.get(ln.page, float("inf")))
+        return _column_index(ln, splits)
 
     for ln in lines:
         key = key_of(ln)                                  # 每页每栏的左边界
         margins[key] = min(margins.get(key, ln.bbox[0]), ln.bbox[0])
-    for ln in lines:
+    flush = [ln.bbox[0] - margins[key_of(ln)] < 0.5 * max(ln.size, 6) for ln in lines]
+    hanging = sum(not f for f in flush) >= 0.2 * len(lines)      # 悬挂缩进排版：续行缩进
+    previous_key = None
+    for ln, starts in zip(lines, flush):
         key = key_of(ln)
-        starts = ln.bbox[0] - margins[key] < 0.5 * max(ln.size, 6)
+        if starts and entries:
+            text = ln.text.strip()
+            last = entries[-1][-1].text.strip()
+            if hanging:
+                # 悬挂缩进：顶格行基本都是新条目；例外是换栏、换页后的续行（“World wide web, pages 101–110”“ACM.”）
+                if _not_entry_start(text) or (key != previous_key and _unfinished(last)):
+                    starts = False
+            elif not _could_start_entry(text) or _unfinished(last):
+                # 不缩进的排版：只能靠上一行是否结束、这一行像不像条目开头（“272.”“pp. 199-215.” 是续行）
+                starts = False
+        previous_key = key
         if starts or not entries:
             entries.append([ln])
         else:
@@ -106,15 +120,61 @@ def _split_entries(lines: list[Line]) -> tuple[list[list[Line]], bool]:
     return entries, False
 
 
-def _column_splits(lines: list[Line]) -> dict[int, float]:
-    """每页左右两栏的分界（行首横坐标中最大的空档，超过 100 点才算双栏）。"""
-    splits: dict[int, float] = {}
+def _could_start_entry(text: str) -> bool:
+    """著者-出版年制条目的第一行：以著者（大写字母、引号或汉字）开头，前 80 个字符里有逗号、年份或 et al。"""
+    if not text:
+        return False
+    if CJK_START_RE.match(text):
+        return True
+    if re.match(r"\d{1,3}\.?\s+(?:[A-Z\u00c0-\u024f]|[\u4e00-\u9fff])", text):
+        return True                       # “2 Wroe D. Tobacco ad …”：编号后不加点的顺序编码
+    if NAME_PARTICLE_RE.match(text):
+        text = text[text.index(" ") + 1:] if " " in text[:6] else text[2:]      # “van Stokkum IHM (1997)”
+    if not re.match(r"[A-Z\u00c0-\u024f\"“‘'(]", text):
+        return False
+    head = text[:80]
+    return bool(re.search(r"[,，;]|\b(?:1[5-9]|20)\d{2}\b|\bet al\b|\bn\.\s?d\.", head))
+
+
+NAME_PARTICLE_RE = re.compile(r"(?:van|von|de|da|del|della|di|du|le|la|den|der|ter|dos|das|al|el|bin|ibn)\s+[A-Z]|d['’][A-Z]")
+
+
+def _not_entry_start(text: str) -> bool:
+    """明显不是条目开头的顶格行：小写字母或数字开头（“pp. 199-215.”“272.”），或很短又没有逗号、年份（“ACM.”）。"""
+    if not text:
+        return True
+    if CJK_START_RE.match(text) or re.match(r"\d{1,3}\.?\s+(?:[A-Z\u00c0-\u024f]|[\u4e00-\u9fff])", text) \
+            or re.match(r"[(（\[［]\s*\d{1,3}\s*[)）\]］]\s*\S", text):
+        return False                      # “(10) Krugman，P.” “［3］…”：编号开头
+    year = re.search(r"\b(?:1[5-9]|20)\d{2}[a-z]?\b", text[:40])
+    if re.match(r"[a-z]", text) and not NAME_PARTICLE_RE.match(text) and not year:
+        return True                       # 小写开头：续行（“pdf2image. 2023.” 这类小写软件名后面紧跟年份，不算）
+    if re.match(r"[\d(\[{:;,.\-–—]", text):
+        return True
+    return len(text) < 15 and not re.search(r"[,，;]|\b(?:1[5-9]|20)\d{2}\b", text)
+
+
+def _unfinished(text: str) -> bool:
+    """条目还没结束：末尾不是句点、问号、括号等，也不是网址、DOI。"""
+    if not text or re.search(r"(?:https?://|www\.|doi\.org/|10\.\d{4,9}/)\S*$", text) or text.isdigit():
+        return False                      # 网址、DOI 结尾；单独的数字是混进来的页码
+    return not re.search(r"[.。．?？!！)）\]】」』]$", text)
+
+
+def _column_splits(lines: list[Line]) -> dict[int, list[float]]:
+    """每页各栏的分界（行首横坐标中超过 100 点的空档；双栏一个分界，三栏两个）。"""
+    splits: dict[int, list[float]] = {}
     for page in {ln.page for ln in lines}:
         xs = sorted({round(ln.bbox[0]) for ln in lines if ln.page == page})
-        gaps = [(b - a, (a + b) / 2) for a, b in zip(xs, xs[1:])]
-        if gaps and max(gaps)[0] > 100:
-            splits[page] = max(gaps)[1]
+        cuts = [(a + b) / 2 for a, b in zip(xs, xs[1:]) if b - a > 100]
+        if cuts:
+            splits[page] = cuts
     return splits
+
+
+def _column_index(ln: Line, splits: dict[int, list[float]]) -> tuple[int, int]:
+    """(页, 栏序号)。"""
+    return ln.page, sum(1 for cut in splits.get(ln.page, []) if ln.bbox[0] > cut)
 
 
 def _looks_numbered(labels: list[int]) -> bool:
@@ -137,8 +197,9 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     # arXiv 编号（“arXiv:2006.14799” 里的 2006）、网址中的数字、页码范围（“pages 1877–1901”）不是出版年
     # 著者-出版年制的年份紧跟著者，古籍、旧版书可以早于 1900；顺序编码制取最后一个年份，只认 19xx、20xx（避免把页码当年份）
     year_re = OLD_YEAR_RE if first_year else YEAR_RE
-    years = year_re.findall(re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b", " ",
-                                   without_doi))
+    years = year_re.findall(re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b"
+                                   r"|arXiv\s*[–—-]\s*\d+",       # “pp. arXiv–2008”：arXiv 编号残片，不是年份
+                                   " ", without_doi))
     fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
     return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
                      year=_year(body, years, first_year), location=location, **fields)

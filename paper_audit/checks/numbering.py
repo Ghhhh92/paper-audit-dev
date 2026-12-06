@@ -136,6 +136,7 @@ class NumberingCheck(Check):
         """
         text = _fold(" ".join([s.text for s in doc.sentences] +
                               [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table", "footnote")]))
+        text += " " + re.sub(r"([a-z])-\s+([a-z])", r"\1\2", text)    # 行末断词的姓氏：“(Grish- man and Sundheim 1996)”
         candidates = []
         for ref in doc.references:
             surname = _fold(author_surname(ref.authors[0])) if ref.authors else ""

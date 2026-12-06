@@ -74,7 +74,9 @@ def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list
     （页码 → 列表），供表格检测复用，避免同一页的几万个图形读两遍。
     """
     pages = [Page(number=i + 1, width=pg.rect.width, height=pg.rect.height) for i, pg in enumerate(pdf)]
-    all_rows = [_merge_rows(_fragments(pg), pg.rect.width) for pg in pdf]
+    page_dicts = [pg.get_text("dict") for pg in pdf]
+    gutters = _line_number_spans(page_dicts)
+    all_rows = [_merge_rows(_fragments(pg, d, drop), pg.rect.width) for pg, d, drop in zip(pdf, page_dicts, gutters)]
     _drop_running_lines(all_rows, [p.height for p in pages])
     next_block = 0
     for page, pg, rows in zip(pages, pdf, all_rows):
@@ -121,16 +123,19 @@ def body_font_size(lines: list[Line]) -> float:
 _BOLD_FONT_RE = re.compile(r"bold|black|heavy|semibold|demi|hei|黑", re.I)
 
 
-def _fragments(pg: pymupdf.Page) -> list[_Frag]:
+def _fragments(pg: pymupdf.Page, page_dict: Optional[dict] = None, drop: frozenset = frozenset()) -> list[_Frag]:
+    """drop：要丢掉的 span（块序号, 行序号, span 序号），即投稿稿件页边的行号。"""
     height = pg.rect.height
     frags: list[_Frag] = []
-    for block in pg.get_text("dict")["blocks"]:
+    for bi, block in enumerate((page_dict or pg.get_text("dict"))["blocks"]):
         if block.get("type") != 0:
             continue
         current: list[_Frag] = []
-        for ln in block["lines"]:
+        for li, ln in enumerate(block["lines"]):
             direction = ln.get("dir", (1, 0))
             rotated = abs(direction[0] - 1) > 0.02
+            if drop:
+                ln = {**ln, "spans": [s for si, s in enumerate(ln["spans"]) if (bi, li, si) not in drop]}
             spans = [s for s in ln["spans"] if s["text"].strip()]
             # 旋转的文字（arXiv 页边水印、竖排的坐标轴标签）不是正文，丢掉；
             # 横放的大表格的表注也是旋转的，以 “Table 1”“表 1” 开头的保留，否则会误报 “表 1 不存在”
@@ -155,6 +160,58 @@ def _fragments(pg: pymupdf.Page) -> list[_Frag]:
                 current.append(frag)
         frags.extend(current)
     return frags
+
+
+_LINE_NUMBER_RE = re.compile(r"^\s*\d{1,4}\s*$")
+
+
+def _line_number_spans(page_dicts: list[dict]) -> list[frozenset]:
+    """投稿稿件页边的行号（ICLR/NeurIPS/CVPR 审稿版、Word 的“行号”）：每页一列纯数字，
+    自上而下递增，横向上不与任何正文重叠，并且在多数页的同一位置出现。
+    不去掉的话每个行号都成了单独的一行，段落被切成一行一块，标题、句子、参考文献全部切碎。
+    返回每页要丢掉的 span 位置（块序号, 行序号, span 序号）。"""
+    per_page: list[dict[tuple[str, int], list]] = []
+    for d in page_dicts:
+        numbers, others = [], []
+        for bi, block in enumerate(d.get("blocks", [])):
+            if block.get("type") != 0:
+                continue
+            for li, ln in enumerate(block["lines"]):
+                for si, sp in enumerate(ln["spans"]):
+                    text = sp["text"].strip()
+                    if not text:
+                        continue
+                    if _LINE_NUMBER_RE.match(text):
+                        numbers.append(((bi, li, si), int(text), sp["bbox"]))
+                    elif len(text) >= 3:
+                        others.append(sp["bbox"])
+        columns: dict[tuple[str, int], list] = {}
+        for item in numbers:
+            x0, _, x1, _ = item[2]
+            columns.setdefault(("right", round(x1 / 3)), []).append(item)      # 右对齐的行号
+            columns.setdefault(("left", round(x0 / 3)), []).append(item)       # 左对齐（补零）的行号
+        good: dict[tuple[str, int], list] = {}
+        for key, items in columns.items():
+            if len(items) < 8:
+                continue
+            items.sort(key=lambda it: it[2][1])
+            rising = sum(b[1] > a[1] for a, b in zip(items, items[1:]))
+            if rising < 0.8 * (len(items) - 1):
+                continue
+            left = min(it[2][0] for it in items)
+            right = max(it[2][2] for it in items)
+            top, bottom = items[0][2][1], items[-1][2][3]
+            # 表格里的序号列会被表头、表注、跨栏的正文横向盖住；页边行号不会
+            if any(min(b[2], right) - max(b[0], left) > 1 and b[3] > top and b[1] < bottom for b in others):
+                continue
+            good[key] = items
+        per_page.append(good)
+    pages_with = Counter(key for good in per_page for key in good)
+    needed = 2 if len(page_dicts) >= 2 else 1
+    keep = {key for key, n in pages_with.items() if n >= max(needed, 0.5 * len(page_dicts))}
+    if len(page_dicts) == 1:              # 单页时要求更多行号，避免把一列编号当成行号
+        keep = {key for key in keep if len(per_page[0][key]) >= 20}
+    return [frozenset(it[0] for key, items in good.items() if key in keep for it in items) for good in per_page]
 
 
 _ROTATED_CAPTION_RE = re.compile(r"^\s*(?:Fig\.?|Figure|Table|Tab\.|TABLE|图|表)\s*\d+")
@@ -212,7 +269,8 @@ def _drop_running_lines(all_rows: list[list[_Row]], heights: list[float]) -> Non
         for edge, row in found:
             center = (row.bbox[1] + row.bbox[3]) / 2
             in_band = any(abs(center - c) <= 4 and abs(row.main.size - size) <= 0.6 for c, size in bands[edge])
-            if id(row) in repeated or (id(row) not in inner and in_band and _set_off(row, all_rows[i], edge)):
+            if (id(row) in repeated and not _continues_column(row, all_rows[i], edge, repeated)) \
+                    or (id(row) not in inner and in_band and _set_off(row, all_rows[i], edge)):
                 drop.add(id(row))
         if drop:
             all_rows[i] = [r for r in all_rows[i] if id(r) not in drop]
@@ -255,6 +313,19 @@ def _next_edge_rows(rows: list[_Row], outer: list[_Row], height: float, edge: st
     return [r for r in near if abs((r.bbox[1] + r.bbox[3]) / 2 - center) <= 3]
 
 
+def _continues_column(row: _Row, rows: list[_Row], edge: str, repeated: set[int]) -> bool:
+    """栏末（栏首）的正文行碰巧在几页上文字相同（ACL 参考文献栏末的 “Linguistics.”）：
+    与相邻正文行（本身不是重复的页眉页脚）行距正常、左端对齐、字号相同，不是页眉页脚。"""
+    h = max(row.bbox[3] - row.bbox[1], 1)
+    for r in rows:
+        if r is row or id(r) in repeated or abs(r.bbox[0] - row.bbox[0]) > 2 or abs(r.main.size - row.main.size) > 0.3:
+            continue
+        gap = row.bbox[1] - r.bbox[3] if edge == "bottom" else r.bbox[1] - row.bbox[3]
+        if -2.5 <= gap <= 0.5 * h:
+            return True
+    return False
+
+
 def _set_off(row: _Row, rows: list[_Row], edge: str) -> bool:
     """这一行与相邻正文之间的空白超过一个行高。"""
     h = max(row.bbox[3] - row.bbox[1], 1)
@@ -272,9 +343,9 @@ def _set_off(row: _Row, rows: list[_Row], edge: str) -> bool:
 def _merge_rows(frags: list[_Frag], page_width: float) -> list[_Row]:
     """把同一高度、水平相邻的碎片并成一行。上标（字号小、位置略高）也并入所在行。"""
     rows: list[_Row] = []
-    mid = page_width / 2
+    gutters = _column_gutters([f.bbox for f in frags], page_width)
     for frag in sorted(frags, key=lambda f: ((f.bbox[1] + f.bbox[3]) / 2, f.bbox[0])):
-        target = next((r for r in rows if _belongs_to(frag, r, mid)), None)
+        target = next((r for r in rows if _belongs_to(frag, r, gutters)), None)
         if target is None:
             rows.append(_Row([frag]))
         else:
@@ -285,13 +356,31 @@ def _merge_rows(frags: list[_Frag], page_width: float) -> list[_Row]:
 _CAPTION_START_RE = re.compile(r"^\s*(?:(?:Fig\.?|Figure|Table|Tab\.)\s*\d+[.:]|[图表]\s*\d+(?:[.\-]\d+)?\s)")
 
 
-def _belongs_to(frag: _Frag, row: _Row, mid: float) -> bool:
+def _column_gutters(boxes: list[BBox], page_width: float) -> list[float]:
+    """栏间空白的横坐标：默认页面中线（双栏）；栏宽的文字（页宽 15%–38%）横向聚成三团时是两条三栏的栏距。"""
+    narrow = sorted((b[0], b[2]) for b in boxes if 0.15 * page_width < b[2] - b[0] < 0.38 * page_width)
+    clusters: list[list[float]] = []
+    for x0, x1 in narrow:
+        if clusters and x0 < clusters[-1][1] - 2:
+            clusters[-1][1] = max(clusters[-1][1], x1)
+            clusters[-1][2] += 1
+        else:
+            clusters.append([x0, x1, 1])
+    if len(clusters) == 3 and min(c[2] for c in clusters) >= 3:
+        return [(a[1] + b[0]) / 2 for a, b in zip(clusters, clusters[1:])]
+    return [page_width / 2]
+
+
+def _belongs_to(frag: _Frag, row: _Row, gutters: list[float] | float) -> bool:
+    """gutters：栏距的横坐标（_column_gutters），也可以只传页面中线。"""
+    if isinstance(gutters, (int, float)):
+        gutters = [gutters]
     main = row.main
     rb = row.bbox
     gap = max(frag.bbox[0] - rb[2], rb[0] - frag.bbox[2])
     if gap > max(1.2 * main.size, 6):            # 水平不相邻
         return False
-    crosses_gutter = (rb[2] <= mid <= frag.bbox[0]) or (frag.bbox[2] <= mid <= rb[0])
+    crosses_gutter = any((rb[2] <= g <= frag.bbox[0]) or (frag.bbox[2] <= g <= rb[0]) for g in gutters)
     if crosses_gutter and gap > 0.5 * main.size:  # 双栏之间的栏距可能只有一个字宽，超过词间距就不合并
         return False
     if gap > 0.5 * main.size:                     # 嵌在正文旁边的小图表（wrapfigure）的图注，不和正文并成一行
@@ -483,6 +572,9 @@ def _column_of(bbox: BBox, mid: float) -> int:
 
 def _reading_order(rows: list[_Row], page_width: float) -> tuple[list[tuple[_Row, int]], dict[int, tuple[float, float]]]:
     """返回 [(行, 栏)] 和各栏的左右边界。双栏：通栏的题名摘要 → 左栏 → 右栏 → 页底通栏内容。"""
+    three = _three_columns(rows, page_width)
+    if three is not None:
+        return three
     mid = page_width / 2
     cols = _continue_spanning([(r, _column_of(r.bbox, mid)) for r in rows])
     wide = page_width * 0.2
@@ -516,6 +608,48 @@ def _reading_order(rows: list[_Row], page_width: float) -> tuple[list[tuple[_Row
 
     ordered = sorted(cols, key=key)
     bounds = {c: _bounds([r for r, cc in cols if cc == c]) for c in (-1, 0, 1) if any(cc == c for _, cc in cols)}
+    return ordered, bounds
+
+
+def _three_columns(rows: list[_Row], page_width: float):
+    """三栏排版（杂志）：每栏都有至少 3 行较宽的行、通栏行很少时，按 通栏上方 → 左 → 中 → 右 → 通栏下方 排序。
+    不是三栏时返回 None。按双栏处理会把中栏当成“跨栏”内容，和左栏逐行交错。
+    栏的位置由栏宽的行（页宽 15%–38%）横向聚类得到，不假定三等分（页边距常不对称）。"""
+    narrow = sorted((r.bbox[0], r.bbox[2]) for r in rows if 0.15 * page_width < r.bbox[2] - r.bbox[0] < 0.38 * page_width)
+    if len(narrow) < 9:
+        return None
+    clusters: list[list[float]] = []                 # [左, 右, 行数]
+    for x0, x1 in narrow:
+        if clusters and x0 < clusters[-1][1] - 2:
+            clusters[-1][1] = max(clusters[-1][1], x1)
+            clusters[-1][2] += 1
+        else:
+            clusters.append([x0, x1, 1])
+    if len(clusters) != 3 or min(c[2] for c in clusters) < 3:
+        return None
+
+    def col(bbox: BBox) -> int:
+        for k, (x0, x1, _) in enumerate(clusters):
+            if bbox[0] >= x0 - 8 and bbox[2] <= x1 + 8:
+                return k
+        return -1
+
+    cols = [(r, col(r.bbox)) for r in rows]
+    spanning = sum(1 for r, c in cols if c == -1 and r.bbox[2] - r.bbox[0] > page_width * 0.5)
+    if spanning >= 0.3 * sum(c[2] for c in clusters):
+        return None
+    inside = [r for r, c in cols if c >= 0]
+    first_y = min(r.bbox[1] for r in inside)
+    last_y = max(r.bbox[3] for r in inside)
+
+    def key(rc: tuple[_Row, int]) -> tuple:
+        r, c = rc
+        if c == -1:
+            return (0 if r.bbox[1] < first_y else 2 if r.bbox[1] > last_y - 1 else 1, 0, r.bbox[1])
+        return (1, c, r.bbox[1])
+
+    ordered = sorted(cols, key=key)
+    bounds = {c: _bounds([r for r, cc in cols if cc == c]) for c in (-1, 0, 1, 2) if any(cc == c for _, cc in cols)}
     return ordered, bounds
 
 
