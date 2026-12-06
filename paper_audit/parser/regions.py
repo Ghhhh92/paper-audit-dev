@@ -102,6 +102,23 @@ CN_SENTENCE_AFTER_LABEL_RE = re.compile(
     r"则|将|对|在|分别|即|也|还|都|均|从|由|以|来|进行|包含|包括)")
 
 
+# “图6(a)—图6(d)所示”“表2、表3”：编号后接连接号、顿号再接另一个编号，是正文中的提及
+CN_LABEL_RANGE_RE = re.compile(r"^(?:[(（][a-z][)）])?\s*(?:[—–~～\-至到、和与及]|以及)\s*(?:[图表]\s*)?[(（]?\d")
+# 编号后紧跟状语（“图8直观地展示了…”“表3清楚地表明…”）
+CN_ADVERB_AFTER_LABEL_RE = re.compile(rf"^(?:[(（][a-z][)）])?\s*[{CJK_CHARS}]{{1,4}}地")
+# 编号后不远处出现谓语动词、且整行带句内标点：句子（图注是名词短语，很少带逗号）
+CN_VERB_NEAR_START_RE = re.compile(r"^.{0,8}?(?:展示|给出|表明|显示|说明|列出|反映|呈现|描述|所示|可见|看出|对比了|比较了)")
+
+
+def _cn_sentence_after_label(rest: str) -> bool:
+    rest = rest.strip()
+    if re.match(r"[图表]\s*\d", rest):          # “表2、表3分别列出”（顿号被当成了编号后的分隔符）
+        return True
+    if CN_SENTENCE_AFTER_LABEL_RE.match(rest) or CN_LABEL_RANGE_RE.match(rest) or CN_ADVERB_AFTER_LABEL_RE.match(rest):
+        return True
+    return bool(CN_VERB_NEAR_START_RE.match(rest)) and bool(re.search(r"[，,。；;]", rest))
+
+
 def match_caption(text: str) -> Optional[tuple[str, str]]:
     """判断一行是否为图注或表注的开头，返回 ("figure" | "table", 编号)。"""
     m = EN_CAPTION_RE.match(text)
@@ -110,7 +127,7 @@ def match_caption(text: str) -> Optional[tuple[str, str]]:
             return "table", m.group("label")
         return "figure", m.group("label")
     m = CN_CAPTION_RE.match(text)
-    if m and not CN_SENTENCE_AFTER_LABEL_RE.match(m.group("rest").strip()):
+    if m and not _cn_sentence_after_label(m.group("rest")):
         return ("figure" if m.group("kind") == "图" else "table"), m.group("label")
     return None
 
@@ -182,7 +199,10 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             continue
         toc_page = 0
 
-        if ln.block == caption_block or (match_caption(text) and (first_in_block or _after_figure_text(lines, ln))) \
+        size_break = previous_line is not None and previous_line.block == ln.block and previous_line.page == ln.page \
+            and abs(previous_line.size - ln.size) >= 0.5          # 表注紧接表格文字、分在同一块，但字号不同
+        if ln.block == caption_block \
+                or (match_caption(text) and (first_in_block or size_break or _after_figure_text(lines, ln))) \
                 or _centered_caption_tail(previous_line, ln):
             caption_block = ln.block          # 图注常跨多行，同一块的后续行也算图注
             ln.kind, ln.section = "caption", section
