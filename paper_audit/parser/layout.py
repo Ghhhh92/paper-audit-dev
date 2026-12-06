@@ -177,6 +177,8 @@ def _line_number_spans(page_dicts: list[dict]) -> list[frozenset]:
             if block.get("type") != 0:
                 continue
             for li, ln in enumerate(block["lines"]):
+                if abs(ln.get("dir", (1, 0))[0] - 1) > 0.02:
+                    continue                      # 旋转的文字（arXiv 页边水印）
                 for si, sp in enumerate(ln["spans"]):
                     text = sp["text"].strip()
                     if not text:
@@ -200,9 +202,8 @@ def _line_number_spans(page_dicts: list[dict]) -> list[frozenset]:
                 continue
             left = min(it[2][0] for it in items)
             right = max(it[2][2] for it in items)
-            top, bottom = items[0][2][1], items[-1][2][3]
-            # 表格里的序号列会被表头、表注、跨栏的正文横向盖住；页边行号不会
-            if any(min(b[2], right) - max(b[0], left) > 1 and b[3] > top and b[1] < bottom for b in others):
+            # 页边行号在正文区域之外，本页没有任何文字横向盖住这一列；表格的序号列会被表注、表头或上下的正文盖住
+            if any(min(b[2], right) - max(b[0], left) > 1 for b in others):
                 continue
             good[key] = items
         per_page.append(good)
