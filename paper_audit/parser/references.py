@@ -161,6 +161,8 @@ def _unfinished(text: str) -> bool:
     """条目还没结束：末尾不是句点、问号、括号等，也不是网址、DOI。"""
     if not text or re.search(r"(?:https?://|www\.|doi\.org/|10\.\d{4,9}/)\S*$", text) or text.isdigit():
         return False                      # 网址、DOI 结尾；单独的数字是混进来的页码
+    if re.search(r"(?:[.。]|^)\s*\d{1,3}(?:\s*,\s*\d{1,3})*,?$", text):
+        return False                      # 条目末尾的反向引用页码（hyperref backref）：“… PMLR. 1, 2, 3, 10, 11”“7, 10, 11”
     return not re.search(r"[.。．?？!！)）\]】」』]$", text)
 
 

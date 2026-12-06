@@ -240,12 +240,16 @@ def _ruled_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, word
     """
     block = _caption_block_lines(page_lines, caption, words)
     cap_box = union_bboxes([ln.bbox for ln in block]) or caption.bbox
-    all_rules = [r for r in _horizontal_rules(page, drawings) if min(r[2], cap_box[2]) - max(r[1], cap_box[0]) > 0]
+    cap_box = _extend_caption_box(page_lines, cap_box, block, words)
+    # 横线与表注横向重叠超过较窄一方的一半（并排的两张表，左表横线伸进右栏 1 pt 不算）
+    all_rules = [r for r in _horizontal_rules(page, drawings)
+                 if min(r[2], cap_box[2]) - max(r[1], cap_box[0]) > 0.5 * min(r[2] - r[1], cap_box[2] - cap_box[0])]
     other_captions = [ln.bbox for ln in page_lines if ln.kind == "caption" and ln not in block and match_caption(ln.text)]
 
     def between(y0: float, y1: float, rule) -> bool:
         lo, hi = min(y0, y1), max(y0, y1)
-        return any(lo < box[1] < hi and min(box[2], rule[2]) - max(box[0], rule[1]) > 0 for box in other_captions)
+        # 并排的另一个表注（DDPM：左表的横线右端比右栏表注的左端多出 1 pt）不算夹在中间
+        return any(lo < box[1] < hi and min(box[2], rule[2]) - max(box[0], rule[1]) > 5 for box in other_captions)
 
     for side_below in ((True, False) if below is None else (below,)):
         rules = sorted((r for r in all_rules if (r[0] >= cap_box[3] - 2 if side_below else r[0] <= cap_box[1] + 2)),
@@ -279,6 +283,23 @@ def _ruled_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, word
         if tables:
             return max(tables, key=lambda t: (t.bbox[2] - t.bbox[0]) * (t.bbox[3] - t.bbox[1]))
     return None
+
+
+def _extend_caption_box(page_lines: list[Line], box: BBox, block: list[Line], words: list) -> BBox:
+    """表注的续行没被标成 caption 时（DDPM 右栏的表 2，表注 5 行，与左栏表格的行交错），按几何关系补上：
+    左端与表注对齐、不超出表注右端、紧接在下方、不是多列的表格行、不是另一个图注表注。"""
+    x0, y0, x1, y1 = box
+    h = max(block[0].bbox[3] - block[0].bbox[1], 1)
+    candidates = sorted((ln for ln in page_lines if ln not in block and ln.bbox[1] >= y1 - 1), key=lambda ln: ln.bbox[1])
+    for ln in candidates:
+        if ln.bbox[1] - y1 > 0.8 * h:
+            break
+        if abs(ln.bbox[0] - x0) > 3 or ln.bbox[2] > x1 + 5:
+            continue
+        if match_caption(ln.text) or _cell_count(ln, words) >= 2:
+            break
+        y1 = ln.bbox[3]
+    return (x0, y0, x1, y1)
 
 
 def _cell_count(line: Line, words: list) -> int:
@@ -315,7 +336,19 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
     for ln in lines:
         if ln.kind == "caption":
             caption_blocks.setdefault(ln.block, []).append(ln)
-    for group in caption_blocks.values():
+    groups: list[list[Line]] = []
+    for block_lines in caption_blocks.values():
+        # 并排的两个图注（“Figure 3: LSUN Church …”“Figure 4: LSUN Bedroom …” 在同一高度）会分进同一块：
+        # 块内另一行也是图注开头且编号不同时，从这一行起是另一个图注
+        current: list[Line] = []
+        for ln in block_lines:
+            hit = match_caption(ln.text)
+            if current and hit and hit != match_caption(current[0].text):
+                groups.append(current)
+                current = []
+            current.append(ln)
+        groups.append(current)
+    for group in groups:
         hit = match_caption(group[0].text)
         if not hit:
             continue

@@ -296,3 +296,97 @@ def test_equation_number_inside_prose_block():
              _line("R. (9)", 0, 124),
              _line("where M(r) is another arbitrary function, see equation (7).", 0, 136)]
     assert [e.label for e in _equations(lines)] == ["6", "9"]
+
+
+# ---------------------------------------------------------------------------
+# 第六、七轮：ICML 2023 随机 14 篇、DDPM、UniMERNet
+# ---------------------------------------------------------------------------
+
+def test_subfigure_range_in_caption():
+    # wu23c：“t-SNE visualization (a-e) … (a): DKM …”，原来只认出 a、b，报“图 2 没有子图 c/e/f”
+    from paper_audit.parser.objects import _subfigure_labels
+    assert _subfigure_labels("Figure 2: t-SNE visualization (a-e) of embeddings. (a): DKM. (b): DKM + Entropy.") == \
+        ["a", "b", "c", "d", "e"]
+    assert _subfigure_labels("图 3 （a）~（d）四种方法的结果") == ["a", "b", "c", "d"]
+
+
+def test_table_data_row_and_implausible_numbers_are_not_mentions():
+    # qin23b：“Table 81.4 51.3 73.68 …” 是类别名 Table 开头的数据行；hoogeboom23a：“the figure 128²” → “figure 1282”
+    sentences = ["Table 81.4 51.3 73.68 72.69 69.72 45.74", "This is resolved by finding the lowest resolution (in the figure 1282)."]
+    doc = _doc(sentences, [_line(t, i, 100 + 20 * i) for i, t in enumerate(sentences)],
+               figures=[Figure(label=str(i), caption=f"Figure {i}: x", location=LOC) for i in range(1, 11)],
+               tables=[Table(label=str(i), caption=f"Table {i}: x", location=LOC, page=1) for i in range(1, 12)])
+    findings = run(doc, "numbering")
+    assert not by_reason(findings, "table_number_missing") and not by_reason(findings, "figure_number_missing")
+
+
+def test_plural_table_range_is_expanded():
+    # ren23c：“Tables 6-30 exhibit the certified accuracy …”
+    sentence = "Tables 6-30 exhibit the certified accuracy of three watermark schemes."
+    doc = _doc([sentence], [_line(sentence, 0, 100)],
+               tables=[Table(label=str(i), caption=f"Table {i}: x", location=LOC, page=1) for i in range(1, 31)])
+    assert not by_reason(run(doc, "numbering"), "table_number_missing")
+
+
+def test_malformed_number_from_cell_split_is_not_reported():
+    # barbiero23a：“98.0 ± 0.1” 被表格切分成 “98”“0 ±”“01”，原文这一页根本没有这个数
+    rows = [["Method", "Acc", "Err"], ["A", "0.12", "x"], ["B", "0.13", "y"], ["C", "014", "z"], ["D", "0.15", "w"]]
+    table = Table(label="2", caption="Table 2", location=LOC, rows=rows, page=1)
+    lines = [_line("A 0.12 x B 0.13 y C 98.0 ± 0.14 z D 0.15 w", 0, 100)]
+    doc = _doc([], lines, tables=[table])
+    assert not by_reason(run(doc, "numeric_accuracy"), "table_number_malformed")
+    real = _doc([], [_line("A 0.12 x B 0.13 y C 014 z D 0.15 w", 0, 100)], tables=[table])
+    assert by_reason(run(real, "numeric_accuracy"), "table_number_malformed")   # 原文真有（JR23105 的 “08630”）：照常报
+
+
+def test_author_year_publication_year():
+    cases = {
+        "Hoiem, D., Divvala, S. K., and Hays, J. H. Pascal voc 2008 results. World Literature Today, 24(1):1–5, 2009.": "2009",
+        "KokA 2008. Promotion of equality Act 4 of 2000: Proposals. South African Journal, 24:445:456.": "2008",
+        "Marra, G. and Gori, M. Integrating learning. In ECML PKDD 2019, September 16–20, 2019, Proceedings, "
+        "pp. 517–532. Springer, 2020b.": "2020",
+        "Jolliffe, I. T. and Cadima, J. Principal component analysis. Phil. Trans. A, 374(2065):20150202, 2016.": "2016",
+        "Smith, J. (2009a). A title about 2010 things. Journal, 3, 1-2.": "2009",
+        "达尔文. 1896. 物种起源[M]. 周建人, 译. 北京: 商务印书馆, 1996.": "1896",
+    }
+    for raw, year in cases.items():
+        assert parse_reference(raw, "1", LOC, first_year=True).year == year, raw
+    assert parse_reference("29. Fan J. VLC demonstration[N]. Yangtze Daily, 2016(4).", "29", LOC).year == "2016"
+
+
+def test_backref_page_numbers_end_reference_entries():
+    # UniMERNet（AAAI）：条目末尾是 backref 页码 “… PMLR. 1, 2, 3, 10, 11”，原来下一条被并进来，42 条只剩 7 条
+    lines = [_ref_line("Blecher, L. 2022. pix2tex - LaTeX OCR. https://github.com/", 0, 351, x0=54),
+             _ref_line("lukas-blecher/LaTeX-OCR. Accessed: 2024-2-29. 1, 2, 3,", 0, 362, x0=54),
+             _ref_line("7, 10, 11", 0, 373, x0=54),
+             _ref_line("Blecher, L.; Cucurull, G.; Scialom, T.; and Stojnic, R. 2023.", 1, 386, x0=54),
+             _ref_line("Nougat: Neural optical understanding for academic docu-", 1, 397, x0=54),
+             _ref_line("ments. arXiv.org, 2308.13418. 1, 2, 4, 6", 1, 408, x0=54)]
+    assert len(parse_references(lines)) == 2
+
+
+def test_side_by_side_captions_in_one_block():
+    # DDPM：“Figure 3: LSUN Church samples.” 与 “Figure 4: LSUN Bedroom samples.” 并排、分在同一块，图 4 丢失
+    from paper_audit.parser.objects import build_objects
+    lines = [_line("Figure 3: LSUN Church samples. FID=7.89", 5, 208, x0=123, x1=287, kind="caption"),
+             _line("Figure 4: LSUN Bedroom samples. FID=4.90", 5, 208, x0=319, x1=490, kind="caption")]
+    figures, _, _ = build_objects(lines)
+    assert [f.label for f in figures] == ["3", "4"]
+
+
+def test_superlative_skipped_when_table_header_is_missing():
+    # UniMERNet：表头（BLEU ↑ / EditDis ↓）没解析出来，第一行就是数据，不能判断哪一列越大越好
+    from .conftest import text_doc
+    doc = text_doc("Our UniMER-1M achieves the best results on all datasets.",
+                   tables=[[["Pix2tex", "0.911", "0.063"], ["Pix2tex&HWE", "0.909", "0.063"],
+                            ["UniMER-1M", "0.915", "0.060"]]])
+    assert not by_reason(run(doc, "result_consistency"), "superlative_contradicted")
+
+
+def test_first_page_affiliation_footnote_one_point_smaller():
+    # ICML：首页作者单位脚注 9 pt、正文 10 pt，原来插进句子打断 “(Yatracos, 1985)”
+    lines = [_line("1. Introduction", 0, 60, bold=True, size=12),
+             _line("The work of Scheffe (Scheffe, 1947), Yatracos (Yatracos,", 1, 579, size=10.0),
+             _line("∗Authors listed alphabetically. 1Computer Science and Artificial", 2, 600, size=9.0)]
+    mark_regions(lines, 10.0, {1: 792.0})
+    assert lines[2].kind == "footnote"

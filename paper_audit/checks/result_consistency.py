@@ -245,6 +245,8 @@ class ResultConsistencyCheck(Check):
             for col in range(1, len(header)):
                 if not is_full and header[col].strip() not in wanted:
                     continue
+                if not metric and re.fullmatch(r"[-+]?\d+(?:\.\d+)?%?", header[col].strip()):
+                    continue      # 表头没解析出来（第一行就是数据）：不知道这一列是什么指标、越大越好还是越小越好
                 if MAX_WORDS_RE.search(word):
                     lower = False
                 elif MIN_WORDS_RE.search(word):
