@@ -22,7 +22,17 @@ from .text import join_texts, looks_like_prose, normalize_text, tighten_cjk_spac
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
 EQUATION_LABEL_RE = re.compile(r"[(（]\s*(\d{1,3}(?:[.\-]\d{1,3})?)\s*[)）]\s*$")
 
-PageTables = dict[int, list]   # 页码 → PyMuPDF 检测到的表格
+class PageTables(dict):
+    """页码 → PyMuPDF 检测到的表格。assigned 记录检测阶段的配对：(页码, 表注首行位置) → 表格序号，
+    fill_tables 直接复用，保证检测和填充用的是同一个配对。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.assigned: dict[tuple[int, tuple], int] = {}
+
+
+def _caption_key(page: int, bbox: BBox) -> tuple[int, tuple]:
+    return page, tuple(round(v, 1) for v in bbox)
 
 
 def _find_tables_params() -> set[str]:
@@ -64,34 +74,52 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
     dense_drawings：版面阶段已经读出的密集页矢量图形（页码 → 图形列表），避免重复读取。
     """
     captions = [ln for ln in lines if ln.kind == "caption" and (match_caption(ln.text) or ("", ""))[0] == "table"]
-    found: PageTables = {}
+    found = PageTables()
+    prepared = {}
     for page_no in sorted({ln.page for ln in captions}):
         page = pdf[page_no - 1]
         drawings = (dense_drawings or {}).get(page_no)
         try:
-            raw = [t for t in find_tables(page, drawings).tables if _has_content(t)]
+            raw = _merge_stacked([t for t in find_tables(page, drawings).tables if _has_content(t)])
         except Exception:   # 个别 PDF 上 find_tables 会出错，不影响其他部分
             raw = []
         page_lines = [ln for ln in lines if ln.page == page_no]
         words = page.get_text("words")
-        claimed: set[int] = set()            # 已经分给前面表注的表格：后一个表注不能再拿它当“自己的表”
+        page_caps: list[Line] = []
         labels_done: set[str] = set()        # 中英双语表注（“表 1”“Tab. 1”）只处理一次
         for cap in [c for c in captions if c.page == page_no]:
             label = (match_caption(cap.text) or ("", ""))[1]
             if label and label in labels_done:
                 continue
             labels_done.add(label)
-            cap_box = _caption_block_box(page_lines, cap, words)
-            best = _nearest_table(raw, cap_box, claimed)
-            if best is None:
-                taken = [raw[k].bbox for k in claimed]
-                found_table = _borderless_table(page, page_lines, cap, drawings, taken) \
-                    or _ruled_table(page, page_lines, cap, words, drawings, taken)
+            page_caps.append(cap)
+        boxes = [_caption_block_box(page_lines, cap, words) for cap in page_caps]
+        prepared[page_no] = (page, drawings, raw, page_lines, words, page_caps, boxes)
+    votes = [caption_side_votes(v[6], v[2]) for v in prepared.values()]
+    votes += [_rule_side_votes(v[6], _horizontal_rules(v[0], v[1])) for v in prepared.values()]
+    document_votes = (sum(v[0] for v in votes), sum(v[1] for v in votes))
+    for page_no, (page, drawings, raw, page_lines, words, page_caps, boxes) in prepared.items():
+        page_votes = [caption_side_votes(boxes, raw), _rule_side_votes(boxes, _horizontal_rules(page, drawings))]
+        below_votes, above_votes = sum(v[0] for v in page_votes), sum(v[1] for v in page_votes)
+        if below_votes == above_votes:
+            below_votes, above_votes = document_votes
+        directions = (False, True) if above_votes > below_votes else (True, False)   # True：表格在表注下方
+        assigned = assign_tables(boxes, raw, document_votes)
+        for ci, cap in enumerate(page_caps):
+            if ci in assigned:
+                continue
+            found_table = None
+            for below in directions:            # 先在本页（或全文）多数表格所在的一侧找
+                taken = [raw[k].bbox for k in assigned.values()]
+                found_table = _borderless_table(page, page_lines, cap, drawings, taken, below=below) \
+                    or _ruled_table(page, page_lines, cap, words, drawings, taken, below=below)
                 if found_table is not None:
-                    raw.append(found_table)
-                    best = len(raw) - 1
-            if best is not None:
-                claimed.add(best)
+                    break
+            if found_table is not None:
+                raw.append(found_table)
+                assigned[ci] = len(raw) - 1
+        for ci, ti in assigned.items():
+            found.assigned[_caption_key(page_no, page_caps[ci].bbox)] = ti
         found[page_no] = raw
         for k, ln in enumerate(page_lines):
             if ln.kind in ("body", "abstract", "front", "footnote", "caption") and any(_inside(ln.bbox, t.bbox) for t in raw):
@@ -143,7 +171,7 @@ def _caption_block_box(page_lines: list[Line], caption: Line, words: Optional[li
 
 
 def _borderless_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, drawings: Optional[list] = None,
-                      taken: Optional[list] = None):
+                      taken: Optional[list] = None, below: Optional[bool] = None):
     """无线表格：表注下方（找不到再看上方）连续的、有明显列间距的行，用 PyMuPDF 的文字对齐策略切单元格。
 
     taken：已经分给其他表注的表格区域，其中的行不再收入（上一张表紧挨着本表注时，往上找会捡到它）。
@@ -153,11 +181,12 @@ def _borderless_table(page: pymupdf.Page, page_lines: list[Line], caption: Line,
     block = _caption_block_lines(page_lines, caption, words)
     i, j = page_lines.index(block[0]), page_lines.index(block[-1])
     taken = taken or []
-    for below, candidates in ((True, page_lines[j + 1:]), (False, page_lines[:i][::-1])):
+    sides = ((True, page_lines[j + 1:]), (False, page_lines[:i][::-1]))
+    for side_below, candidates in (sides if below is None else [x for x in sides if x[0] == below]):
         rows: list[Line] = []
         for ln in candidates:
             if rows:
-                gap = ln.bbox[1] - rows[-1].bbox[3] if below else rows[-1].bbox[1] - ln.bbox[3]
+                gap = ln.bbox[1] - rows[-1].bbox[3] if side_below else rows[-1].bbox[1] - ln.bbox[3]
                 if gap > 2.5 * max(ln.bbox[3] - ln.bbox[1], 1):
                     break
             cells = _cell_count(ln, words)
@@ -199,7 +228,7 @@ def _horizontal_rules(page: pymupdf.Page, drawings: Optional[list]) -> list[tupl
 
 
 def _ruled_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, words: list,
-                 drawings: Optional[list] = None, taken: Optional[list] = None):
+                 drawings: Optional[list] = None, taken: Optional[list] = None, below: Optional[bool] = None):
     """三线表：表注下方（找不到再看上方）紧挨着的一组横线围成的区域，按文字对齐切单元格。
 
     只有横线、没有竖线的表格，PyMuPDF 按线条找不到；单元格内容折行时按列间距也找不到。
@@ -216,10 +245,10 @@ def _ruled_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, word
         lo, hi = min(y0, y1), max(y0, y1)
         return any(lo < box[1] < hi and min(box[2], rule[2]) - max(box[0], rule[1]) > 0 for box in other_captions)
 
-    for below in (True, False):
-        rules = sorted((r for r in all_rules if (r[0] >= cap_box[3] - 2 if below else r[0] <= cap_box[1] + 2)),
-                       key=lambda r: r[0], reverse=not below)
-        if not rules or abs(rules[0][0] - (cap_box[3] if below else cap_box[1])) > 40:
+    for side_below in ((True, False) if below is None else (below,)):
+        rules = sorted((r for r in all_rules if (r[0] >= cap_box[3] - 2 if side_below else r[0] <= cap_box[1] + 2)),
+                       key=lambda r: r[0], reverse=not side_below)
+        if not rules or abs(rules[0][0] - (cap_box[3] if side_below else cap_box[1])) > 40:
             continue
         chosen = [rules[0]]
         first = rules[0]
@@ -341,36 +370,148 @@ def _equations(lines: list[Line]) -> list[Equation]:
 # ---------------------------------------------------------------------------
 
 def fill_tables(tables: list[Table], page_tables: PageTables) -> None:
-    """把检测到的表格分给最近的表注（优先表注下方，其次上方），填入 rows / cell_bboxes。"""
-    for page_no in sorted({t.page for t in tables if t.page}):
-        raw_tables = page_tables.get(page_no, [])
-        used: set[int] = set()
-        for table in [t for t in tables if t.page == page_no]:
-            caption_box = union_bboxes(table.location.bboxes)
-            if caption_box is None:
+    """把检测到的表格分给表注（assign_tables），填入 rows / cell_bboxes。"""
+    pages = sorted({t.page for t in tables if t.page})
+    per_page = {p: ([union_bboxes(t.location.bboxes) for t in tables if t.page == p], page_tables.get(p, []))
+                for p in pages}
+    votes = [caption_side_votes(boxes, raw) for boxes, raw in per_page.values()]
+    document_votes = (sum(v[0] for v in votes), sum(v[1] for v in votes))
+    for page_no in pages:
+        page_objs = [t for t in tables if t.page == page_no]
+        boxes, raw_tables = per_page[page_no]
+        recorded = getattr(page_tables, "assigned", {})
+        if recorded:
+            assigned = {ci: recorded[key] for ci, t in enumerate(page_objs) if t.location.bboxes
+                        for key in [_caption_key(page_no, t.location.bboxes[0])] if key in recorded}
+        else:                                     # 直接传入普通字典（测试）时现场配对
+            assigned = assign_tables(boxes, raw_tables, document_votes)
+        for ci, ti in assigned.items():
+            _fill_table_rows(page_objs[ci], raw_tables[ti])
+
+
+class _StackedTable:
+    """上下紧挨的几块检测结果合成的一张表（PyMuPDF 常在粗分隔线处把一张表切成几块）。
+    提供 fill_tables 用到的 bbox、extract()、rows。"""
+
+    def __init__(self, parts: list):
+        self.parts = parts
+        self.bbox = tuple(union_bboxes([tuple(p.bbox) for p in parts]))
+        self.rows = [row for p in parts for row in p.rows]
+        self.row_count = sum(p.row_count for p in parts)
+        self.col_count = max(p.col_count for p in parts)
+
+    def extract(self) -> list:
+        return [row for p in self.parts for row in p.extract()]
+
+
+def _merge_stacked(tables: list) -> list:
+    """把上下间距 10 pt 以内、左右范围基本重合（重叠部分占较窄一块宽度的 80% 以上）的检测结果合并。"""
+    tables = sorted(tables, key=lambda t: (t.bbox[1], t.bbox[0]))
+    groups: list[list] = []
+    for t in tables:
+        for group in groups:
+            last = group[-1]
+            narrower = min(last.bbox[2] - last.bbox[0], t.bbox[2] - t.bbox[0])
+            if 0 <= t.bbox[1] - last.bbox[3] <= 10 and horizontal_overlap(last.bbox, t.bbox) >= 0.8 * narrower:
+                group.append(t)
+                break
+        else:
+            groups.append([t])
+    return [g[0] if len(g) == 1 else _StackedTable(g) for g in groups]
+
+
+def caption_side_votes(caption_boxes: list[Optional[BBox]], raw_tables: list) -> tuple[int, int]:
+    """（表格在表注下方的票数, 在上方的票数）：间距 30 pt 内只有一侧有表的表注各投一票。"""
+    below_votes = above_votes = 0
+    for box in caption_boxes:
+        below = above = None
+        for raw in raw_tables:
+            if box is None or horizontal_overlap(raw.bbox, box) <= 0:
                 continue
-            best = _nearest_table(raw_tables, caption_box, used)
-            if best is not None:
-                used.add(best)
-                _fill_table_rows(table, raw_tables[best])
+            gb, ga = raw.bbox[1] - box[3], box[1] - raw.bbox[3]
+            if gb >= -5 and (below is None or gb < below):
+                below = gb
+            if ga >= -5 and (above is None or ga < above):
+                above = ga
+        below_votes += below is not None and below < 30 and (above is None or above > 30)
+        above_votes += above is not None and above < 30 and (below is None or below > 30)
+    return below_votes, above_votes
 
 
-def _nearest_table(raw_tables: list, caption_box: BBox, used: set[int]) -> Optional[int]:
-    below, above = None, None
-    for i, raw in enumerate(raw_tables):
-        if i in used or horizontal_overlap(raw.bbox, caption_box) <= 0:
+def _rule_side_votes(caption_boxes: list[Optional[BBox]], rules: list) -> tuple[int, int]:
+    """表注正上方 15 pt 内紧贴一条横线（三线表底线）而正下方没有：表格在上方，反之在下方。
+    表格本身没检测出来时也能判断表注在哪一侧。"""
+    below_votes = above_votes = 0
+    for box in caption_boxes:
+        if box is None:
             continue
-        gap_below = raw.bbox[1] - caption_box[3]       # 表注在表格上方（最常见）
-        gap_above = caption_box[1] - raw.bbox[3]       # 表注在表格下方
-        if gap_below >= -5 and (below is None or gap_below < below[0]):
-            below = (gap_below, i)
-        elif gap_above >= -5 and (above is None or gap_above < above[0]):
-            above = (gap_above, i)
-    if below and below[0] < 200:
-        return below[1]
-    if above and above[0] < 60:
-        return above[1]
-    return None
+        near = [r for r in rules if min(r[2], box[2]) - max(r[1], box[0]) > 0]
+        up = any(0 <= box[1] - r[0] < 15 for r in near)
+        down = any(0 <= r[0] - box[3] < 15 for r in near)
+        below_votes += down and not up
+        above_votes += up and not down
+    return below_votes, above_votes
+
+
+def assign_tables(caption_boxes: list[Optional[BBox]], raw_tables: list,
+                  document_votes: tuple[int, int] = (0, 0)) -> dict[int, int]:
+    """一页上的表注与表格配对（表注序号 → 表格序号），每张表、每个表注只用一次。
+
+    候选组合：表格在表注下方时间距 < 200 pt，在上方时 < 60 pt；在其中选“配上的表注最多、总间距最小”的一组。
+    不能“每个表注各自优先找下方的表”：表注在表格下方的排版（IEEE、CVPR 常见）里，
+    前一个表注会抢走后一个表注上方的表。本页多数表注的表格在哪一侧（间距 30 pt 内只有一侧有表），
+    另一侧的组合间距加 20 pt，用来区分夹在两个表注中间的表；本页打平时按全文多数（document_votes）。
+    """
+    votes_below, votes_above = caption_side_votes(caption_boxes, raw_tables)
+    if votes_below == votes_above:                 # 本页打平：看全文多数
+        votes_below, votes_above = document_votes
+    prefer_above = votes_above > votes_below
+    cost: dict[tuple[int, int], float] = {}
+    for ci, box in enumerate(caption_boxes):
+        if box is None:
+            continue
+        for ti, raw in enumerate(raw_tables):
+            if horizontal_overlap(raw.bbox, box) <= 0:
+                continue
+            gap_below = raw.bbox[1] - box[3]          # 表注在表格上方
+            gap_above = box[1] - raw.bbox[3]          # 表注在表格下方
+            options = []
+            if -5 <= gap_below < 200:
+                options.append(max(gap_below, 0) + (20 if prefer_above else 0))
+            if -5 <= gap_above < 60:
+                options.append(max(gap_above, 0) + (0 if prefer_above else 20))
+            if options:
+                cost[(ci, ti)] = min(options)
+    return _best_matching(len(caption_boxes), len(raw_tables), cost)
+
+
+def _best_matching(n_captions: int, n_tables: int, cost: dict[tuple[int, int], float]) -> dict[int, int]:
+    """配上表的表注尽量多，其次总间距最小（每张表、每个表注只用一次）。
+
+    不能按间距从小到大贪心：表 4 的表体离下一个表注（表 5）更近时，贪心会让表 5 抢走它、表 4 落空。
+    每页表格很少，按表格集合做动态规划求精确解；表格超过 12 张时退回贪心。
+    """
+    if n_tables > 12:
+        out: dict[int, int] = {}
+        for (ci, ti), _ in sorted(cost.items(), key=lambda kv: kv[1]):
+            if ci not in out and ti not in out.values():
+                out[ci] = ti
+        return out
+    # best[mask] = (配对数, -总间距, 配对列表)：处理到第 i 个表注时，已用表格集合为 mask 的最优解
+    best: dict[int, tuple[int, float, tuple]] = {0: (0, 0.0, ())}
+    for ci in range(n_captions):
+        nxt = dict(best)                               # 这个表注不配表
+        for mask, (count, neg, pairs) in best.items():
+            for ti in range(n_tables):
+                if (ci, ti) not in cost or mask >> ti & 1:
+                    continue
+                cand = (count + 1, neg - cost[(ci, ti)], pairs + ((ci, ti),))
+                key = mask | 1 << ti
+                if key not in nxt or cand[:2] > nxt[key][:2]:
+                    nxt[key] = cand
+        best = nxt
+    winner = max(best.values(), key=lambda v: v[:2])
+    return dict(winner[2])
 
 
 def _fill_table_rows(table: Table, raw) -> None:
