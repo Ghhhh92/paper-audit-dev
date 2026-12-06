@@ -155,7 +155,10 @@ def is_heading(line: Line, body_size: float, in_body: bool = True) -> bool:
     m = NUMBERED_HEADING_RE.match(text)
     if not m or any(int(p) > 30 for p in m.group("num").split(".")):
         return False
-    if styled:
+    title = m.group("title")
+    # 小型大写字母的标题（ICLR 等模板：“4 CITATIONS, FIGURES, TABLES”），主体字号反而比正文小
+    small_caps = len(title) >= 6 and re.fullmatch(r"[A-Z0-9 ,:;&()'’/\-–—]+", title) and re.search(r"[A-Z]{3,}", title)
+    if styled or small_caps:
         return True
     # 没有字体线索时更保守：标题短，且不含数值、标点（排除 “120 例患者…” 这类以数字开头的正文行）
     return len(text) <= 25 and not re.search(r"[，,。%=（(]|\d", m.group("title"))
