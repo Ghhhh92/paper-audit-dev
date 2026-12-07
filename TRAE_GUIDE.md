@@ -17,7 +17,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 应显示 249 passed
+   pytest                       # 应显示 250 passed
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -1090,7 +1090,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | T19 评测报告中的表格与耗时异常 | ✅ | 2026-12-06 | |
 | 第五轮真实论文评测（18 篇）与核查规则误报修复 | ✅ | 2026-12-06 | 测试见 tests/test_round5_rules.py；解析器待修问题见 docs/bug-round5-corpus.md |
 | 第五轮解析器改进（A1–A5、原文证据复核、审稿版行号等，PARSER_VERSION 5） | ✅ | 2026-12-06 | 分支 round5-parser；说明与评测结果见 docs/parser-round5-report.md；测试见 tests/test_round5_parser.py |
-| 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 11） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 9 篇复评；测试 249 条 |
+| 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 11） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 12 篇复评；测试 250 条 |
 | 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---

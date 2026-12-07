@@ -17,7 +17,7 @@ import pymupdf
 from ..models import BBox, Equation, Figure, Line, Location, Table
 from .layout import DENSE_DRAWINGS, horizontal_overlap, union_bboxes
 from .regions import match_caption
-from .text import join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
+from .text import has_cjk, join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
 # 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”
@@ -587,7 +587,14 @@ def fill_empty_tables_with_layout(pdf: pymupdf.Document, tables: list[Table]) ->
         page_no = table.page or table.location.page
         if not page_no or not table.location.bboxes:
             continue
+        if table.caption and has_cjk(table.caption):
+            continue              # 中文表格用规则检测；版面模型对中文表格既慢又不稳定
         page = pdf[page_no - 1]
+        try:
+            if len(page.get_drawings()) > DENSE_DRAWINGS:
+                continue          # 密集页跑版面模型极慢（round4 的性能问题），保持传统检测结果
+        except Exception:
+            pass
         cap = union_bboxes(table.location.bboxes)
         # 只在表注上下 360 pt 的横带内跑版面模型：整页跑会慢很多，表不会离表注那么远
         y0 = max(0, int(cap[1] - 360))

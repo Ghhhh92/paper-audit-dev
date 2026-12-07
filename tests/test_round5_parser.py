@@ -367,6 +367,14 @@ def test_numeric_intervals_are_not_citations():
     assert [c.raw for c in drop_numeric_intervals(cits, refs)] == ["[61]", "[45, 61]", "[3, 5]"]
 
 
+def test_equation_line_after_variable_parenthesis():
+    # SD3：“… ddtpt(z), (29)” 前面的 “(z)” 是变量，不是 “式 (28)” 那样的提及
+    from paper_audit.checks import evidence
+    lines = [_line("= Eϵ∼N(0,I)dtpt(z|ϵ) = d ddtpt(z), (29)", 0, 100)]
+    doc = _doc([], lines, equations=[Equation(label="28", location=LOC)])
+    assert evidence.equation_line(doc, "29") is not None
+
+
 def test_equation_number_inside_algorithm_block_is_evidence():
     # 雷达 JR22228：算法表里 “2.4 生成新的目标样本向量： , (16)Xvec′r = …”，编号不在行末
     sentence = "从表1中的式(16)可以看出，少数样本生成的原理是邻域扰动。"
