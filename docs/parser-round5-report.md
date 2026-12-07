@@ -22,6 +22,7 @@
 | main（解析器 v4） | 24 | 1 | 67 | 16 |
 | Claude 分支（v5） | 4 | 1 | 34 | 7 |
 | 本地补充修复后（v7） | 1 | 1 | 34 | 7 |
+| 空表补全与第二轮修复后（v11） | 1 | 1 | 35 | 3 |
 
 剩余 1 条确认问题是 GPT-3 正文的 “Table 3.16”，全文没有对应表注，倾向论文自身编号笔误；
 剩余 1 条疑似是 CLIP 的 88% 与表 14 的 99.2，需人工确认实验设置。
@@ -123,8 +124,8 @@ python -m paper_audit.regress compare before.json after.json --out diff.md
 
 ## 6. 测试
 
-- `tests/test_round5_parser.py`：35 条构造数据的单项测试，覆盖以上每条规则，注释写明在哪篇论文上发现；
-- 全部测试 243 条通过（`python -m pytest -q`）。
+- `tests/test_round5_parser.py`：41 条构造数据的单项测试，覆盖以上每条规则，注释写明在哪篇论文上发现；
+- 全部测试 249 条通过（`python -m pytest -q`）。
 
 ## 7. 本地复评后的补充修复（Trae）
 
@@ -155,3 +156,48 @@ python -m paper_audit.regress compare before.json after.json --out diff.md
 这一轮没有发现新的规则误报。InstructGPT 的 11 条确认问题不是解析器漏识别：PDF 全文没有
 “Table 15” … “Table 25” 的表注，正文却写 “These are shown in Table 14-25.”，更像论文自身的表格编号问题。
 Mamba 的空表属于已知的表格检测限制，需要版面/表格模型或专门的无线表重建，暂不在这里硬修。
+
+## 9. 空表补全与第二轮新论文（PARSER_VERSION 11）
+
+### 9.1 空表补全
+
+`objects.fill_empty_tables_with_layout`：只对仍然没有内容的表，用 PyMuPDF 默认版面模型在
+“表注上下 360 pt 的横带”里再检测一次；不修改已有表格，也不把模型结果用于其他判断。
+
+- 29 篇语料中“有空表”的论文：7 → 3；
+- DALL·E 2、SAM、Seq2Seq、Stable Diffusion 的空表全部补上；
+- VGG 表 3–12、Faster R-CNN 表 9、InstructGPT 表 2、Mamba 表 5/7/8/9 也补上；
+- 剩余：VGG 表 1/2（网络配置网格，没有表格结构）、Faster R-CNN 表 1、GPT-4 表 3/15/17/19
+  （示例 prompt 框，不是真正的表格），DeepSeek-R1 的 6 张附录表。
+
+耗时：只对空表运行版面模型；单篇首次解析 20–40 秒（如 92 页的 Llama 3），之后走解析缓存很快。
+并行评测时 4 个进程同时跑版面模型会互相争 CPU，单篇墙钟时间会偏高；需要准确耗时用 `--workers 1`。
+
+### 9.2 第二轮新论文
+
+新增 9 篇：Mamba、LoRA、DPO、InstructGPT、Chain-of-Thought、DeepSeek-R1、Llama 3、Qwen2.5、SAM 2。
+
+| 文件 | 页数 | 确认 | 疑似 | 提示 | 备注 |
+|---|---|---|---|---|---|
+| en-deepseek-r1.pdf | 86 | 0 | 0 | 1 | 竖线图注修复后 18 图 32 表；附录提示已按标题跳过 |
+| en-dpo.pdf | 27 | 0 | 0 | 2 | 图 1、表 2 未在正文提及 |
+| en-instructgpt.pdf | 68 | 11 | 0 | 0 | “Table 14-25” 原文没有表 15–25 的表注 |
+| en-llama3.pdf | 92 | 0 | 0 | 1 | 表 27 的 “Table 27 int8 …” 已识别 |
+| en-lora.pdf | 26 | 0 | 0 | 0 | `Rebuffiet al.` 粘连修复后提示消失 |
+| en-mamba.pdf | 36 | 0 | 0 | 0 | 作者名粘连题名修复后提示消失；空表已补 |
+| en-qwen25.pdf | 26 | 0 | 0 | 3 | 图 1、表 1/2 未在正文提及 |
+| en-sam2.pdf | 42 | 0 | 0 | 1 | 新增论文 |
+| en-cot.pdf | 43 | 0 | 0 | 0 | — |
+
+### 9.3 本轮补充规则
+
+- 英文图注支持竖线：“Figure 1 | …”“Table 2 | …”（DeepSeek-V3 / R1 原来 0 图 0 表）；
+- 英文图注支持小写数字词开头：“Table 27 int8 Llama Guard …”（Llama 3 表 27）；
+- 字母数字参考文献标签（GPT-3、VAE）、页脚图注、算法表公式编号、`W.-L. Chiang` 这类缩写姓名、
+  `Rebuffiet al.` 粘连、作者名后粘题名；
+- 附录标题识别（`Appendix`、`A. …`、`附录`）：附录图表不报“正文未提及”，DeepSeek-R1 的提示 16 → 1。
+
+### 9.4 测试
+
+- 新增 9 条回归测试，`tests/test_round5_parser.py` 共 41 条；
+- 全部 249 条测试通过。

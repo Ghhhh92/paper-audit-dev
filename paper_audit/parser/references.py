@@ -325,7 +325,8 @@ def _split_segments(text: str) -> list[str]:
     for m in re.finditer(r"\.\s+", text):
         token = re.search(r"(\S+)$", text[start:m.start()])
         word = token.group(1) if token else ""
-        if re.fullmatch(r"[A-Z]|[A-Z]\.[A-Z]|[A-Z][a-z]?\.[A-Z]", word) or word.lower() in ABBREVIATIONS - {"al"}:
+        if re.fullmatch(r"[A-Z]|[A-Z]\.[A-Z]|[A-Z][a-z]?\.[A-Z]|[A-Z](?:[.-]+[A-Z])+\.?", word) \
+                or word.lower() in ABBREVIATIONS - {"al"}:
             continue
         segments.append(text[start:m.start()].strip())
         start = m.end()
@@ -360,6 +361,7 @@ def author_surname(name: str) -> str:
     """
     name = (name or "").strip().strip(",.")
     name = re.sub(r"[,\s]+(?:Jr|Sr|II|III|IV)\.?$", "", name)       # “Peebles P Z Jr”“Smith, J., Jr.”
+    name = re.split(r"\.\s+[“\"'‘]", name)[0]                       # “Guy E Blelloch. “Prefix Sums…”：去掉误并进来的题名
     if not name:
         return ""
     if has_cjk(name):

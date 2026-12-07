@@ -218,6 +218,53 @@ def test_contents_on_same_page_as_introduction():
     assert lines[3].kind == "heading" and lines[4].kind == "body"
 
 
+def test_initial_with_hyphen_is_not_segment_break():
+    # DeepSeek-R1：“W.-L. Chiang, L. Zheng, …” 原来在 “W.-L.” 处切断，作者只留下 “W.-L”
+    ref = parse_reference("W.-L. Chiang, L. Zheng, Y. Sheng. Chatbot arena. arXiv preprint, 2024.",
+                          "9", LOC, first_year=True)
+    assert ref.authors[0] == "W.-L. Chiang"
+
+
+def test_author_surname_ignores_title_after_quote():
+    # Mamba：“Guy E Blelloch. “Prefix Sums and Their Applications”” 题名被并进作者名
+    from paper_audit.parser.references import author_surname
+    assert author_surname("Guy E Blelloch. “Prefix Sums") == "Blelloch"
+    assert author_surname("Rudolph Emil Kalman. “A New Approach") == "Kalman"
+
+
+def test_author_year_surname_glued_to_et_al():
+    # LoRA：“(Rebuffiet al., 2017)” 中姓氏和 “et al.” 之间没有空格
+    from paper_audit.models import Reference
+    ref = Reference(label="47", raw="Rebuffi, H. et al. Adapters. 2017.",
+                    authors=["Sylvestre-Alvise Rebuffi"], year="2017", numbered=False, location=LOC)
+    doc = _doc(["Existing techniques add latency (Rebuffiet al., 2017)."],
+               [_line("Existing techniques add latency (Rebuffiet al., 2017).", 0, 100)],
+               references=[ref])
+    assert not by_reason(run(doc, "numbering"), "reference_not_cited")
+
+
+def test_appendix_section_objects_not_reported_as_unmentioned():
+    # DeepSeek-R1：附录在参考文献之前，表 19–31 在 “I. Open Weights…” 之后，不应报“正文未提及”
+    lines = [_line("3. Experiments", 0, 60, kind="heading", bold=True, size=12),
+             _line("I. Open Weights, Code, and Data", 1, 80, kind="heading", bold=True, size=12)]
+    table = Table(label="19", caption="Table 19: Appendix results", page=2,
+                  location=Location(page=2, bboxes=[(0, 100, 100, 110)]))
+    doc = _doc([], lines, tables=[table])
+    assert not by_reason(run(doc, "numbering"), "table_not_mentioned")
+
+
+def test_caption_title_starting_with_lowercase_digit_word():
+    # Llama 3：“Table 27 int8 Llama Guard. Effect of int8 quantization …”
+    assert match_caption("Table 27 int8 Llama Guard. Effect of int8 quantization") == ("table", "27")
+    assert match_caption("Table 27 illustrates that quantization has negligible impact.") is None
+
+
+def test_vertical_bar_caption_separator():
+    # DeepSeek-R1：“Figure 1 | (a) AIME accuracy …”“Table 2 | An interesting …”
+    assert match_caption("Figure 1 | (a) AIME accuracy of DeepSeek-R1-Zero during training.") == ("figure", "1")
+    assert match_caption("Table 2 | An interesting “aha moment” of an intermediate version.") == ("table", "2")
+
+
 def test_appendix_heading_ends_references():
     # VGG / ICLR 模板：参考文献后面的 “A APPENDIX”“C PAPER REVISIONS” 被并进参考文献
     lines = [_line("References", 0, 60, bold=True, size=12),
