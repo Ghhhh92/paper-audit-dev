@@ -110,6 +110,7 @@ class Page(BaseModel):
     number: int
     width: float
     height: float
+    scanned: bool = False                 # 整页被一张图片覆盖：扫描件，文字层由 OCR 生成，可能缺字漏行
     lines: list[Line] = Field(default_factory=list)
 
 

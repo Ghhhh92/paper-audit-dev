@@ -18,7 +18,7 @@ import re
 from typing import Optional
 
 from ..models import Line
-from .text import CJK_CHARS
+from .text import CJK_CHARS, looks_like_prose
 
 # ---------------------------------------------------------------------------
 # 章节标题
@@ -36,6 +36,11 @@ NUMBERED_HEADING_RE = re.compile(
     rf"^(?P<num>\d{{1,2}}(?:\.\d{{1,2}}){{0,3}})\.?\s*(?P<title>[A-Z{CJK_CHARS}].{{0,60}})$")
 ROMAN_HEADING_RE = re.compile(r"^[IVX]{1,5}\.\s+[A-Z].{0,60}$")
 LETTER_HEADING_RE = re.compile(r"^[A-H](?:\.\d{1,2}){0,2}\.?\s+[A-Z].{0,60}$")      # 附录：A Proofs、A.1 Details
+# 参考文献之后的附录标题，常用小型大写字母、字号不比正文大：“A APPENDIX”“C PAPER REVISIONS”“APPENDIX A: PROOFS”
+APPENDIX_CAPS_RE = re.compile(r"^(?:[A-H](?:\.\d{1,2}){0,2}\.?\s+[A-Z][A-Z0-9 ,:;&()\-–—]{3,60}"
+                              r"|(?:APPENDIX|APPENDICES|SUPPLEMENTARY MATERIALS?)(?:\s+[A-Z0-9][A-Z0-9 ,:;&()\-–—]{0,60})?"
+                              r"|(?:Appendix|Appendices|Supplementary Materials?)(?:\s*[A-Z0-9]?[.:]?(?:\s+[A-Z].{0,50})?)?"
+                              r"|附\s*录(?:\s*[A-Z0-9一二三四五六七八九十].{0,30})?)$")
 CN_CHAPTER_RE = re.compile(r"^第\s*[0-9一二三四五六七八九十百]+\s*[章节篇部分]\s*\S.{0,40}$")
 CN_ENUM_HEADING_RE = re.compile(r"^(?:[一二三四五六七八九十]+\s*[、.．]|[（(][一二三四五六七八九十]+[)）])\s*\S.{0,30}$")
 
@@ -43,6 +48,8 @@ CN_ENUM_HEADING_RE = re.compile(r"^(?:[一二三四五六七八九十]+\s*[、.�
 TOC_HEADING_RE = re.compile(r"^(?:目录|图表目录|插图目录|表格目录|图目录|表目录|插图索引|表格索引|插图清单|附图目录|"
                             r"contents|tableofcontents|listoffigures|listoftables)$", re.I)
 TOC_ENTRY_RE = re.compile(r"(?:\.{4,}|…{2,}|·{4,}|(?:\s?\.){4,})\s*(?:\d{1,4}|[ivxlcIVXLC]{1,7})?\s*$")
+# 没有点线的目录条目：“1. Introduction 2”“Appendix. Model specification 11”
+TOC_PLAIN_ENTRY_RE = re.compile(r"^(?P<title>.*?\S)\s+(?:\d{1,4}|[ivxlc]{1,7})$", re.I)
 # 封面上字号最大的往往是 “本科毕业论文”“硕士学位论文”、校名，不是题名
 COVER_WORDS_RE = re.compile(r"(?:毕业|学位|硕士|博士|本科|研究生)(?:论文|设计)|大学$|学院$|"
                             r"thesis|dissertation|university|college", re.I)
@@ -95,6 +102,23 @@ CN_SENTENCE_AFTER_LABEL_RE = re.compile(
     r"则|将|对|在|分别|即|也|还|都|均|从|由|以|来|进行|包含|包括)")
 
 
+# “图6(a)—图6(d)所示”“表2、表3”：编号后接连接号、顿号再接另一个编号，是正文中的提及
+CN_LABEL_RANGE_RE = re.compile(r"^(?:[(（][a-z][)）])?\s*(?:[—–~～\-至到、和与及]|以及)\s*(?:[图表]\s*)?[(（]?\d")
+# 编号后紧跟状语（“图8直观地展示了…”“表3清楚地表明…”）
+CN_ADVERB_AFTER_LABEL_RE = re.compile(rf"^(?:[(（][a-z][)）])?\s*[{CJK_CHARS}]{{1,4}}地")
+# 编号后不远处出现谓语动词、且整行带句内标点：句子（图注是名词短语，很少带逗号）
+CN_VERB_NEAR_START_RE = re.compile(r"^.{0,8}?(?:展示|给出|表明|显示|说明|列出|反映|呈现|描述|所示|可见|看出|对比了|比较了)")
+
+
+def _cn_sentence_after_label(rest: str) -> bool:
+    rest = rest.strip()
+    if re.match(r"[图表]\s*\d", rest):          # “表2、表3分别列出”（顿号被当成了编号后的分隔符）
+        return True
+    if CN_SENTENCE_AFTER_LABEL_RE.match(rest) or CN_LABEL_RANGE_RE.match(rest) or CN_ADVERB_AFTER_LABEL_RE.match(rest):
+        return True
+    return bool(CN_VERB_NEAR_START_RE.match(rest)) and bool(re.search(r"[，,。；;]", rest))
+
+
 def match_caption(text: str) -> Optional[tuple[str, str]]:
     """判断一行是否为图注或表注的开头，返回 ("figure" | "table", 编号)。"""
     m = EN_CAPTION_RE.match(text)
@@ -103,7 +127,7 @@ def match_caption(text: str) -> Optional[tuple[str, str]]:
             return "table", m.group("label")
         return "figure", m.group("label")
     m = CN_CAPTION_RE.match(text)
-    if m and not CN_SENTENCE_AFTER_LABEL_RE.match(m.group("rest").strip()):
+    if m and not _cn_sentence_after_label(m.group("rest")):
         return ("figure" if m.group("kind") == "图" else "table"), m.group("label")
     return None
 
@@ -131,7 +155,10 @@ def is_heading(line: Line, body_size: float, in_body: bool = True) -> bool:
     m = NUMBERED_HEADING_RE.match(text)
     if not m or any(int(p) > 30 for p in m.group("num").split(".")):
         return False
-    if styled:
+    title = m.group("title")
+    # 小型大写字母的标题（ICLR 等模板：“4 CITATIONS, FIGURES, TABLES”），主体字号反而比正文小
+    small_caps = len(title) >= 6 and re.fullmatch(r"[A-Z0-9 ,:;&()'’/\-–—]+", title) and re.search(r"[A-Z]{3,}", title)
+    if styled or small_caps:
         return True
     # 没有字体线索时更保守：标题短，且不含数值、标点（排除 “120 例患者…” 这类以数字开头的正文行）
     return len(text) <= 25 and not re.search(r"[，,。%=（(]|\d", m.group("title"))
@@ -147,6 +174,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
     seen_heading = False
     previous_block = -1
     toc_page = 0                              # 正在目录中时，记录目录所在的（最近一）页
+    toc_titles: set[str] = set()              # 目录条目的标题（去掉页码）
     for ln in lines:
         text = ln.text.strip()
         flat = compact(text)
@@ -160,6 +188,13 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             toc_page = ln.page
             ln.kind, ln.section = "front", section
             continue
+        if toc_page and not TOC_ENTRY_RE.search(text):
+            # 目录和正文在同一页（短论文常见）：遇到与目录条目同名的标题、或成段的正文，目录结束
+            plain = TOC_PLAIN_ENTRY_RE.match(text)
+            if plain:
+                toc_titles.add(compact(plain.group("title")).lower())
+            elif compact(text).lower() in toc_titles or (len(text) >= 60 and looks_like_prose(text)):
+                toc_page = 0
         if TOC_ENTRY_RE.search(text) or (toc_page and ln.page == toc_page):
             if TOC_ENTRY_RE.search(text):
                 toc_page = toc_page and ln.page   # 目录跨页：新的一页仍是目录条目
@@ -167,7 +202,10 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             continue
         toc_page = 0
 
-        if ln.block == caption_block or (match_caption(text) and (first_in_block or _after_figure_text(lines, ln))) \
+        size_break = previous_line is not None and previous_line.block == ln.block and previous_line.page == ln.page \
+            and abs(previous_line.size - ln.size) >= 0.5          # 表注紧接表格文字、分在同一块，但字号不同
+        if ln.block == caption_block \
+                or (match_caption(text) and (first_in_block or size_break or _after_figure_text(lines, ln))) \
                 or _centered_caption_tail(previous_line, ln):
             caption_block = ln.block          # 图注常跨多行，同一块的后续行也算图注
             ln.kind, ln.section = "caption", section
@@ -220,12 +258,12 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             ln.kind, ln.section = "heading", section
             continue
         ln.kind, ln.section = region, section
-    if not any(ln.kind in ("body", "abstract") for ln in lines):
-        # 一行正文都没有：没有 “Abstract” 字样、也没有章节标题的排版（杂志文章），前面的内容都停在 front。
-        # 字号与正文相同的 front 行按正文处理（题名、作者等字号不同的行不变）
-        for ln in lines:
-            if ln.kind == "front" and ln.size and abs(ln.size - body_size) <= 0.6:
-                ln.kind = "body"
+    front_like_body = [ln for ln in lines if ln.kind == "front" and ln.size and abs(ln.size - body_size) <= 0.6]
+    if len(front_like_body) > sum(1 for ln in lines if ln.kind in ("body", "abstract")):
+        # 正文行比“正文字号的封面信息行”还少：没有 “Abstract” 字样、章节标题也认不出来的排版（杂志文章），
+        # 前面的内容都停在了 front。字号与正文相同的 front 行按正文处理（题名、作者等字号不同的行不变）
+        for ln in front_like_body:
+            ln.kind = "body"
     return guess_title(lines)
 
 
@@ -265,6 +303,8 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
         return None
     if AFTER_REFERENCES_RE.match(flat) and (is_heading(ln, body_size) or len(flat) <= 12):
         return "back" if BACK_MATTER_RE.match(flat) else "heading"
+    if APPENDIX_CAPS_RE.match(text) and not re.search(r"(?:19|20)\d\d", text):
+        return "heading"
     refs_size = sorted(refs_sizes)[len(refs_sizes) // 2] if len(refs_sizes) >= 3 else body_size
     styled = ln.bold or ln.size >= refs_size + 1.0
     if styled and len(flat) <= 80 and (is_heading(ln, body_size) or ln.size >= refs_size + 2.0):
@@ -273,10 +313,11 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
 
 
 def _is_footnote(ln: Line, body_size: float, page_heights: Optional[dict[int, float]]) -> bool:
-    """页面底部字号明显小于正文的行：脚注、首页的收稿日期和基金信息。"""
+    """页面底部字号小于正文的行：脚注、首页的收稿日期和基金信息。"""
     if not page_heights or ln.page not in page_heights or not body_size:
         return False
-    return ln.size <= 0.85 * body_size and ln.bbox[1] >= 0.72 * page_heights[ln.page]
+    # ICML 等模板首页的作者单位脚注只比正文小 1 pt（9 pt 对 10 pt），按 0.92 倍判断
+    return ln.size <= 0.92 * body_size and ln.bbox[1] >= 0.72 * page_heights[ln.page]
 
 
 def guess_title(lines: list[Line]) -> str:

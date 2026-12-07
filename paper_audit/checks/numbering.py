@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from ..models import Evidence, Finding, Location, PaperDoc, Sentence, Severity, Status
+from ..models import Evidence, Finding, Line, Location, PaperDoc, Sentence, Severity, Status
 from ..parser import author_surname, canonical_label, locate_text
 from ..parser.text import roman_to_int
+from . import evidence
 from .base import Check, CheckContext, CheckOutcome, register
 
 # 编号：1、S1（附录）、2-1 / 2.1（学位论文按章编号）。比较时用 canonical_label，“2.1”“2-1”视为同一个
@@ -29,7 +30,7 @@ LABEL = r"S?\d+(?:[.\-–—]\d+)?"
 
 # 图、表、公式的前缀；英文和中文分开处理，中文还要排除复合词
 PREFIX_RE = re.compile(
-    r"(?P<en_fig>Figs?\.|Figures?)|(?P<en_tab>Tables?|Tab\.)|(?P<en_eq>Eqs?\.|Equations?)|"
+    r"(?P<en_fig>Figs?\.?(?=\s*S?\d)|Figures?)|(?P<en_tab>Tables?|Tab\.)|(?P<en_eq>Eqs?\.|Equations?)|"
     r"(?P<cn_fig>图)|(?P<cn_tab>表)|(?P<cn_eq>公式|式)",
     re.I,
 )
@@ -110,11 +111,13 @@ class NumberingCheck(Check):
                     continue
                 reported.add(label)           # 同一个不存在的编号只报一次（第一次出现的位置）
                 sentence = doc.sentence(c.sentence_id)
+                status, message = Status.CONFIRMED, f"参考文献表共 {len(known)} 条（{listed}），没有编号 [{label}]。"
+                proof = evidence.reference_entry_line(doc, label)
+                if proof is not None:
+                    status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
                 findings.append(self.finding(
-                    Status.CONFIRMED, "citation_number_missing", f"正文引用了不存在的文献编号 [{label}]",
-                    severity=Severity.MAJOR,
-                    message=f"参考文献表共 {len(known)} 条（{listed}），没有编号 [{label}]。",
-                    location=c.location,
+                    status, "citation_number_missing", f"正文引用了不存在的文献编号 [{label}]",
+                    severity=Severity.MAJOR, message=message, location=c.location,
                     evidence=[Evidence(label="所在句子", text=sentence.text)] if sentence else [],
                 ))
 
@@ -133,6 +136,9 @@ class NumberingCheck(Check):
         """
         text = _fold(" ".join([s.text for s in doc.sentences] +
                               [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table", "footnote")]))
+        # 行末断词的姓氏：“(Grish- man and Sundheim 1996)”“(Hernandez- Garcia & Sutton, 2019)”（复合姓保留连字符）
+        text += " " + re.sub(r"([a-z])-\s+([a-z])", r"\1\2", text, flags=re.I) \
+            + " " + re.sub(r"([a-z])-\s+([a-z])", r"\1-\2", text, flags=re.I)
         candidates = []
         for ref in doc.references:
             surname = _fold(author_surname(ref.authors[0])) if ref.authors else ""
@@ -141,7 +147,8 @@ class NumberingCheck(Check):
             pattern = (re.escape(surname) if re.search(r"[\u4e00-\u9fff]", surname)
                        else rf"(?<![a-z]){re.escape(surname.lower())}(?![a-z])")
             year_re = r"n\.\s?d\." if ref.year == "n.d." else rf"\b{re.escape(ref.year)}[a-z]?\b"
-            found = any(re.search(year_re, text[m.end():m.end() + 120], re.I)
+            # 年份一般紧跟姓氏；首页脚注（“*Equal contribution …”）可能插在姓氏和年份之间，窗口放宽到 300 字符
+            found = any(re.search(year_re, text[m.end():m.end() + 300], re.I)
                         for m in re.finditer(pattern, text if re.search(r"[\u4e00-\u9fff]", surname) else text.lower()))
             candidates.append((ref, surname, found))
         if not candidates or not any(found for _, _, found in candidates):
@@ -183,12 +190,17 @@ class NumberingCheck(Check):
             for m in _scan_mentions(s.text):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
         covered = {(s.location.page, round(b[1])) for s in doc.sentences for b in s.location.bboxes}
+        above: dict[tuple[int, int], Line] = {}         # 同一页、左端对齐的上一行（版面顺序里的上一行可能是另一栏或图内文字）
         for ln in doc.lines():
+            key = (ln.page, round(ln.bbox[0] / 4))
+            prev = above.get(key)
+            before = prev.text if prev is not None and -3 <= ln.bbox[1] - prev.bbox[3] < 6 else ""
+            above[key] = ln
             if ln.kind not in ("body", "abstract", "footnote") or (ln.page, round(ln.bbox[1])) in covered:
                 continue
             pseudo = Sentence(id="", text=ln.text, kind=ln.kind, section=ln.section,
                               location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text[:80]))
-            for m in _scan_mentions(ln.text):
+            for m in _scan_mentions(ln.text, before):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, pseudo))
         return mentions
 
@@ -199,27 +211,34 @@ class NumberingCheck(Check):
         findings: list[Finding] = []
         reported_missing: set[str] = set()
         reported_sub: set[tuple[str, str]] = set()
+        mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
             if m.label not in figures:
-                if _numbered_children(m.label, figures):
+                if _numbered_children(m.label, figures) or _implausible(m.label, figures):
                     continue          # “Figure 1” 是按章编号 Figure 1.1–1.3 的统称，不算不存在
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
+                status, message = _missing_status(doc, "figure", m.label, figures,
+                                                  f"论文中只有{_label_text('图', [f.label for f in figures.values()])}。")
                 findings.append(self.finding(
-                    Status.CONFIRMED, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
-                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('图', [f.label for f in figures.values()])}。",
-                    location=self._locate(doc, m)))
+                    status, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
+                    severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
                 continue
             fig = figures[m.label]
             for letter in m.subfigures:
                 if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
                     reported_sub.add((m.label, letter))
+                    status = Status.CONFIRMED
+                    message = f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。"
+                    proof = evidence.subfigure_line(doc, fig.location.page, letter)
+                    if proof is not None:
+                        status = Status.NOT_ASSESSABLE
+                        message = (f"{message}但图所在的第 {proof.page} 页有“{evidence.quote(proof)}”，"
+                                   f"子图标签可能只标在子图下方，不作为论文的问题报告，请人工确认。")
                     findings.append(self.finding(
-                        Status.CONFIRMED, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
-                        severity=Severity.MINOR,
-                        message=f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。",
-                        location=self._locate(doc, m)))
+                        status, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
+                        severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
 
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "figure"):
@@ -229,7 +248,8 @@ class NumberingCheck(Check):
                 mentioned |= _numbered_children(m.label, figures)
         appendix = _appendix_start(doc)
         for label, fig in figures.items():
-            if label not in mentioned and not _in_appendix(fig.location, appendix):
+            if label not in mentioned and not _in_appendix(fig.location, appendix) \
+                    and evidence.mention_line(doc, "figure", label, fig.location) is None:
                 findings.append(self.finding(
                     Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=fig.location))
@@ -241,17 +261,19 @@ class NumberingCheck(Check):
             return []
         findings: list[Finding] = []
         reported_missing: set[str] = set()
+        mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
             if m.label not in tables:
-                if _numbered_children(m.label, tables):
+                if _numbered_children(m.label, tables) or _implausible(m.label, tables):
                     continue          # 按章编号的“表 3”同理
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
+                status, message = _missing_status(doc, "table", m.label, tables,
+                                                  f"论文中只有{_label_text('表', [t.label for t in tables.values()])}。")
                 findings.append(self.finding(
-                    Status.CONFIRMED, "table_number_missing", f"正文提到的表 {m.label} 不存在",
-                    severity=Severity.MAJOR, message=f"论文中只有{_label_text('表', [t.label for t in tables.values()])}。",
-                    location=self._locate(doc, m)))
+                    status, "table_number_missing", f"正文提到的表 {m.label} 不存在",
+                    severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
 
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "table"):
@@ -261,7 +283,8 @@ class NumberingCheck(Check):
                 mentioned |= _numbered_children(m.label, tables)
         appendix = _appendix_start(doc)
         for label, table in tables.items():
-            if label not in mentioned and not _in_appendix(table.location, appendix):
+            if label not in mentioned and not _in_appendix(table.location, appendix) \
+                    and evidence.mention_line(doc, "table", label, table.location) is None:
                 findings.append(self.finding(
                     Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
                     severity=Severity.MINOR, location=table.location))
@@ -276,11 +299,14 @@ class NumberingCheck(Check):
         for m in (x for x in mentions if x.kind == "equation"):
             if m.label not in equations and m.label not in reported:
                 reported.add(m.label)
+                status = Status.CONFIRMED
+                message = f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。"
+                proof = evidence.equation_line(doc, m.label)
+                if proof is not None:
+                    status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
                 findings.append(self.finding(
-                    Status.CONFIRMED, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
-                    severity=Severity.MINOR,
-                    message=f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。",
-                    location=self._locate(doc, m)))
+                    status, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
+                    severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
         return findings
 
     @staticmethod
@@ -300,7 +326,8 @@ def extract_mentions(text: str) -> list[tuple[str, str, list[str]]]:
     return [(m.kind, m.label, m.subfigures) for m in _scan_mentions(text)]
 
 
-def _scan_mentions(text: str) -> list[_ParsedMention]:
+def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
+    """before：上一行的文字（不成句子的行逐行扫描时，“Supplementary” 可能在上一行末尾）。"""
     out: list[_ParsedMention] = []
     pos = 0
     while True:
@@ -313,6 +340,9 @@ def _scan_mentions(text: str) -> list[_ParsedMention]:
             continue
         if _in_citation(text, prefix.start()):
             pos = prefix.end()            # “[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”：被引文献里的图表
+            continue
+        if SUPPLEMENT_BEFORE_RE.search((before + " " + text[:prefix.start()])[-30:]):
+            pos = prefix.end()            # “Supplementary Fig. 10”“Extended Data Table 2”“补充材料图 3”：另附的材料
             continue
 
         if kind == "equation":
@@ -332,6 +362,9 @@ def _scan_mentions(text: str) -> list[_ParsedMention]:
 
         run_start = len(out)
         label, subs, end = first
+        if re.match(r"(?:\s+[-+]?\d+(?:\.\d+)?%?){2,}", text[end:end + 40]):
+            pos = end                     # “Table 81.4 51.3 73.68 …”：表格数据行（类别名 Table 后面是数值），不是提及
+            continue
         out.append(_ParsedMention(kind, canonical_label(label), subs, text[prefix.start():end]))
         while True:
             separator = SEPARATOR_RE.match(text, end)
@@ -384,6 +417,42 @@ def _is_quantifier(text: str, end: int) -> bool:
     return bool(m)
 
 
+def _implausible(label: str, known: dict) -> bool:
+    """编号远超论文中的最大编号（≥100 且超过 5 倍）：“in the figure 128²” 抽取后成了 “figure 1282”，是数值不是图号。"""
+    numbers = [int(k) for k in known if k.isdigit()]
+    return label.isdigit() and bool(numbers) and int(label) >= 100 and int(label) > 5 * max(numbers)
+
+
+def _without_footnote_marker(doc: PaperDoc, m: "_Mention", known: dict) -> "_Mention":
+    """“shown in Table 1.28”：上标脚注号 28 紧跟在 “Table 1.” 后面，抽取文字时变成了 “1.28”。
+    论文里的图表都是整数编号、原文也没有 “Table 1.28” 这样的图注表注时，按 “表 1” 处理。"""
+    if m.kind not in ("figure", "table") or "-" not in m.label or m.label in known or not known:
+        return m
+    if any("-" in k for k in known) or not re.search(r"\d\.\d", m.raw):
+        return m
+    if evidence.caption_line(doc, m.kind, m.label) is not None:
+        return m
+    return replace(m, label=m.label.split("-", 1)[0])
+
+
+def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: str) -> tuple[Status, str]:
+    """“图/表 N 不存在”的结论：原文中有这个图注、表注时是解析遗漏（无法评估）；
+    带 S 的编号（补充材料中的图表）而论文里没有任何 S 编号时降为提示。"""
+    proof = evidence.caption_line(doc, kind, label)
+    if proof is not None:
+        return Status.NOT_ASSESSABLE, _parse_miss(message, proof)
+    if label.startswith("S") and not any(k.startswith("S") for k in known):
+        name = "图" if kind == "figure" else "表"
+        return Status.ADVISORY, (f"{name} {label} 的编号带 S，通常指补充材料中的{name}；本文件中没有补充材料，"
+                                 f"请确认补充材料随论文一并提交。")
+    return Status.CONFIRMED, message
+
+
+def _parse_miss(message: str, proof) -> str:
+    return (f"{message}但原文第 {proof.page} 页有“{evidence.quote(proof)}”，应是解析时没有识别出来，"
+            f"不作为论文的问题报告，请人工确认。")
+
+
 def _appendix_start(doc: PaperDoc) -> tuple[int, float] | None:
     """参考文献表结束的位置（页, y）。之后的图表在附录、补充材料里，常见的示例图集不在正文提及，不报“未被提及”。"""
     if not doc.references:
@@ -403,6 +472,10 @@ def _in_appendix(location: Location, appendix: tuple[int, float] | None) -> bool
         return False
     page, y = appendix
     return location.page > page or (location.page == page and location.bboxes[0][1] > y)
+
+
+SUPPLEMENT_BEFORE_RE = re.compile(r"(?:Supplementa(?:ry|l)|Suppl\.|Supporting(?:\s+Information)?|Extended\s+Data|"
+                                  r"Online|SI|补充材料|补充|附录|电子附件)\s*(?:[(（]?\s*)$", re.I)
 
 
 def _in_citation(text: str, pos: int) -> bool:
@@ -464,7 +537,8 @@ def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
     if "-" not in m.label or m.label in known or any("-" in k for k in known):
         return [m]
     a, b = m.label.split("-", 1)
-    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 20:
+    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?)\s", m.raw)       # “Tables 6-30 exhibit …”
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= (60 if plural else 20):
         return [m]
     return [_Mention(m.kind, str(n), [], m.raw, m.sentence) for n in range(int(a), int(b) + 1)]
 

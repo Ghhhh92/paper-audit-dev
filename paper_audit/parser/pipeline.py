@@ -23,6 +23,7 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
         page_tables = objects.detect_tables(pdf, lines, dense)
     sents, citations = sentences.build_sentences(lines)
     refs = references.parse_references(lines)
+    citations = sentences.drop_numeric_intervals(citations, refs)
     figures, tables, equations = objects.build_objects(lines)
     objects.fill_tables(tables, page_tables)
     return PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,

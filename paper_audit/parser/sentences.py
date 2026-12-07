@@ -55,6 +55,23 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
     return sentences, citations
 
 
+def drop_numeric_intervals(citations: list[Citation], refs: list) -> list[Citation]:
+    """去掉数值区间：“shorter side randomly sampled in [256, 480]”“scale jittering [256; 512]”。
+    只有两个编号、用逗号或分号隔开、都超出参考文献表的编号，而且第一个远大于（1.5 倍以上）最大编号时才去掉。
+    单个超出范围的编号仍保留——那正是“引用了不存在的文献”。"""
+    numbered = [int(r.label) for r in refs if getattr(r, "numbered", False) and str(r.label).isdigit()]
+    top = max(numbered) if numbered else len(refs)
+    if top <= 0:
+        return citations
+
+    def interval(c: Citation) -> bool:
+        if len(c.labels) != 2 or not re.fullmatch(r"\[\s*\d+\s*[,，;；]\s*\d+\s*\]", c.raw):
+            return False
+        a, b = (int(x) for x in c.labels)
+        return a > top and b > top and a > 1.5 * top
+    return [c for c in citations if not interval(c)]
+
+
 def _citation_labels(inner: str) -> list[str]:
     """引用中的文献编号；“[0, 1]”“[0.5, 1]” 这类区间不是引用，编号 0 一律不算。"""
     labels = expand_citation(inner)
