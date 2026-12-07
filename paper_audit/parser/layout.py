@@ -230,6 +230,10 @@ def _is_page_number(text: str, bbox: BBox, page_height: float) -> bool:
 # 页眉页脚
 # ---------------------------------------------------------------------------
 
+# 图注、表注即使在页边，也不是页眉页脚（整页大图的图注常排在页面最下方）
+CAPTION_EDGE_RE = re.compile(r"^\s*(?:Fig(?:ure)?s?\.?|Tables?|图|表)\s*S?\d+", re.I)
+
+
 def _drop_running_lines(all_rows: list[list[_Row]], heights: list[float]) -> None:
     """去掉页眉页脚。页眉混在正文里会切断跨页的句子，章节名页眉还会被当成章节标题。
 
@@ -250,6 +254,8 @@ def _drop_running_lines(all_rows: list[list[_Row]], heights: list[float]) -> Non
             second = _next_edge_rows(rows, outer, heights[i], edge)
             inner.update(id(r) for r in second)
             for row in outer + second:
+                if CAPTION_EDGE_RE.match(row.text()):
+                    continue          # 整页大图的图注常排在页脚位置，不能当页脚删掉
                 key = re.sub(r"\d+|\b[ivxlcIVXLC]+\b", "#", re.sub(r"\s+", "", row.text()))
                 found.append((edge, row))
                 seen.setdefault((edge, key), set()).add(i)

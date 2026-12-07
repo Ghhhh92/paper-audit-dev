@@ -176,6 +176,26 @@ def test_three_column_gutters_split_rows():
     assert len(rows) == 12                         # 中栏与右栏只隔 8 pt，也不能并成一行
 
 
+def test_figure_caption_at_page_bottom_is_not_running_footer():
+    # Stable Diffusion：第 37/38 页是整页大图，图注排在页面最下方；
+    # 两页图注只差编号和引导系数，去数字后完全相同，原来被当成重复页脚删掉，图 26/27 丢失
+    from paper_audit.parser.layout import _drop_running_lines
+    pages = []
+    for number, scale in [("26", "5.0"), ("27", "3.0")]:
+        pages.append([
+            _frag_row("Random class conditional samples on the ImageNet dataset", 179, 76, 416, 10.0),
+            _frag_row(f"Figure {number}. Random samples from LDM-4 trained on the ImageNet dataset. "
+                      f"Sampled with classifier-free guidance scale s = {scale} and", 50, 699, 545, 9.0),
+            _frag_row("200 DDIM steps with η = 1.0.", 50, 710, 162, 9.0),
+            _frag_row(number, 300, 730, 310, 9.0),
+        ])
+    _drop_running_lines(pages, [792, 792])
+    kept = [[row.text() for row in page] for page in pages]
+    assert any("Figure 26" in text for text in kept[0])
+    assert any("Figure 27" in text for text in kept[1])
+    assert all("Random class conditional samples" not in text for page in kept for text in page)
+
+
 def test_column_end_line_repeated_on_pages_is_kept():
     # ACL：参考文献栏末的 “Linguistics.” 在几页上文字相同，原来被当成页脚删掉，条目被截断
     rows = [_frag_row("6470–6484, Online. Association for Computational", 317, 751, 524, 10.0),
@@ -269,6 +289,17 @@ def test_hanging_references_continue_across_pages():
     assert len(refs) == 2 and refs[0].raw.endswith("ACM.")
 
 
+def test_alphanumeric_reference_labels_are_split():
+    # GPT-3 / VAE：“[ADG+16]”“[BCV13]” 这类字母数字标签，原来整张文献表被并成一条
+    lines = [_ref_line("[ADG+16] Marcin A. Learning to learn by gradient descent. 2016.", 0, 100),
+             _ref_line("Brendan S. and Nando D. Continuation of the first entry.", 0, 110),
+             _ref_line("[BCV13] Yoshua B. Representation learning: a review. 2013.", 1, 130),
+             _ref_line("[BJP12] David B. and Michael J. Latent Dirichlet allocation. 2012.", 1, 140)]
+    refs = parse_references(lines)
+    assert [ref.label for ref in refs] == ["ADG+16", "BCV13", "BJP12"]
+    assert refs[0].raw.endswith("Continuation of the first entry.")
+
+
 def test_arxiv_fragment_is_not_publication_year():
     # CLIP：“arXiv e-prints, pp. arXiv–2008, 2020.” 的年份是 2020
     ref = parse_reference("Doe, J. and Roe, R. Some title. arXiv e-prints, pp. arXiv–2008, 2020.", "17", LOC,
@@ -287,6 +318,17 @@ def test_numeric_intervals_are_not_citations():
             for raw, labels in [("[256, 480]", ["256", "480"]), ("[256; 512]", ["256", "512"]),
                                 ("[61]", ["61"]), ("[45, 61]", ["45", "61"]), ("[3, 5]", ["3", "5"])]]
     assert [c.raw for c in drop_numeric_intervals(cits, refs)] == ["[61]", "[45, 61]", "[3, 5]"]
+
+
+def test_equation_number_inside_algorithm_block_is_evidence():
+    # 雷达 JR22228：算法表里 “2.4 生成新的目标样本向量： , (16)Xvec′r = …”，编号不在行末
+    sentence = "从表1中的式(16)可以看出，少数样本生成的原理是邻域扰动。"
+    lines = [_line(sentence, 0, 100),
+             _line("2.4 生成新的目标样本向量： , (16)Xvec′r = Xvecs + γ ⊙(Xvec n ) γ = rand(1)", 1, 120,
+                   kind="table")]
+    doc = _doc([sentence], lines, equations=[Equation(label="15", location=LOC)])
+    found = {f.title: f.status for f in by_reason(run(doc, "numbering"), "equation_number_missing")}
+    assert found["正文提到的公式 (16) 不存在"] == Status.NOT_ASSESSABLE
 
 
 def test_equation_number_inside_prose_block():

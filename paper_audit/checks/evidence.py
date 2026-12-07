@@ -85,19 +85,25 @@ def mention_line(doc: PaperDoc, kind: str, label: str, own: Optional[Location] =
 
 
 def equation_line(doc: PaperDoc, label: str) -> Optional[Line]:
-    """以公式编号 “(6)”“（2-1）” 结尾、像公式的行（含数学符号，或编号前的内容很短）。"""
-    ending = re.compile(rf"[(（]\s*{label_pattern(label)}\s*[)）]\s*$")
+    """带公式编号 “(6)”“（2-1）” 的行，且像公式本身（含数学符号，或编号前的内容很短）。
+
+    编号不一定在行末：算法表、多栏排版会把 “(16)” 夹在公式中间（“… , (16)X = …”）。
+    """
+    number = re.compile(rf"[(（]\s*{label_pattern(label)}\s*[)）]")
     for ln in doc.lines():
         if ln.kind in ("references", "back"):
             continue
         text = ln.text.strip()
-        m = ending.search(text)
+        m = number.search(text)
         if not m:
             continue
-        before = text[:m.start()]
+        before, after = text[:m.start()], text[m.end():]
         if EQUATION_MENTION_BEFORE.search(before):
             continue          # “见式 (6)”“Eqs. (5) and (6)”：是提及，不是公式本身
-        if MATH_CHARS.search(before) or len(before.strip()) <= 40:
+        if not after.strip():
+            if MATH_CHARS.search(before) or len(before.strip()) <= 40:
+                return ln
+        elif MATH_CHARS.search(before) or MATH_CHARS.search(after):
             return ln
     return None
 

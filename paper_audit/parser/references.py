@@ -19,6 +19,8 @@ from .text import ABBREVIATIONS, TextStream, has_cjk
 # “1.” 后面接作者名：拉丁字母（含 Ø、Ł、É 等带符号字母，以及 van、de 等小写姓氏前缀）、汉字或引号；
 # 不接数字（续行开头的 “2. 2019” 不是新条目）。是否真的切分还要看编号是否接续、行首是否对齐（_split_entries）
 REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
+# GPT-3 等使用字母数字标签：“[ADG+16]”“[BCV13]”“[RWC+19]”。必须带数字，避免把 “[J]” 当标签
+ALNUM_REF_RE = re.compile(r"^\[([A-Za-z][A-Za-z0-9+.\-]*\d[A-Za-z0-9+.\-]*)\]\s+")
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
 ARXIV_RE = re.compile(r"arXiv[:\s]*(\d{4}\.\d{4,5})", re.I)
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}(?=[a-z]?\b)")         # 也认 “2020b”（著者-出版年制同一作者同年多篇）
@@ -40,7 +42,7 @@ def parse_references(lines: list[Line]) -> list[Reference]:
     refs = []
     for i, entry in enumerate(entries, start=1):
         stream = TextStream.from_lines(entry)
-        m = REF_START_RE.match(stream.text) if numbered else None
+        m = (REF_START_RE.match(stream.text) or ALNUM_REF_RE.match(stream.text)) if numbered else None
         label = (m.group(1) or m.group(2)) if m else str(i)
         ref = parse_reference(stream.text, label, stream.locate(0, len(stream.text)), first_year=not numbered)
         ref.numbered = numbered
@@ -58,6 +60,16 @@ def _split_entries(lines: list[Line]) -> tuple[list[list[Line]], bool]:
     """
     if not lines:
         return [], False
+    alnum = [m for m in (ALNUM_REF_RE.match(ln.text) for ln in lines) if m]
+    if len(alnum) >= 3:
+        # 字母数字标签（GPT-3、VAE 等）：每个 “[XXX00]” 行开始一条新文献
+        entries: list[list[Line]] = []
+        for ln in lines:
+            if ALNUM_REF_RE.match(ln.text) or not entries:
+                entries.append([ln])
+            else:
+                entries[-1].append(ln)
+        return entries, True
     matches = [m for m in (REF_START_RE.match(ln.text) for ln in lines) if m]
     labels = [int(m.group(1) or m.group(2)) for m in matches]
     brackets = sum(1 for m in matches if m.group(1) is not None)
@@ -193,7 +205,7 @@ def _looks_numbered(labels: list[int]) -> bool:
 def parse_reference(raw: str, label: str, location: Location, first_year: bool = False) -> Reference:
     """解析一条参考文献。first_year：著者-出版年制（年份紧跟著者，如 “达尔文. 1896. …译. 1996.”）取第一个年份，
     顺序编码制（年份在出处中，如 “期刊, 2020, 36(12)”）取最后一个。"""
-    body = REF_START_RE.sub("", raw).strip()
+    body = ALNUM_REF_RE.sub("", REF_START_RE.sub("", raw)).strip()
     body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)   # DOI 在斜杠后折行时会多出空格：“10.1038/ nature14539”
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
