@@ -23,6 +23,27 @@ def _result_doc(sentence: str, rows: list[list[str]]) -> PaperDoc:
     )
 
 
+def test_crossref_full_name_in_family_and_early_access_pages():
+    # [5] Crossref family 是 “Xiao-Ke Xu”；[14] 记录页码 “1-5” 是早期访问占位
+    from paper_audit.checks.citation_metadata import CitationMetadataCheck
+    from paper_audit.models import Reference
+    ref = Reference(label="5", raw="", authors=["XU Xiaoke"], title="Low observable targets",
+                    venue="IEEE Transactions on Antennas and Propagation", year="2010", pages="1425-1429",
+                    location=LOC)
+    record = {"title": ["Low observable targets"], "author": [{"family": "Xiao-Ke Xu"}],
+              "page": "1425-1429", "container-title": ["IEEE Transactions on Antennas and Propagation"],
+              "issued": {"date-parts": [[2010]]}}
+    assert CitationMetadataCheck()._compare(ref, record) == []
+
+    ref14 = Reference(label="14", raw="", authors=["YAN Yujia"], title="Floating small target",
+                      venue="IEEE Geoscience and Remote Sensing Letters", year="2022", pages="4023405",
+                      location=LOC)
+    record14 = {"title": ["Floating small target"], "author": [{"family": "Yan"}], "page": "1-5",
+                "container-title": ["IEEE Geoscience and Remote Sensing Letters"],
+                "issued": {"date-parts": [[2022]]}}
+    assert CitationMetadataCheck()._compare(ref14, record14) == []
+
+
 def test_version_fit_prefers_journal_over_conference():
     # 同一题名的会议版/期刊版：来源、页码、年份对得上的版本得分更高
     from types import SimpleNamespace
