@@ -17,8 +17,8 @@
 |---|---|
 | 文中编号对应 | 已实现：文献编号、图号、表号、子图号、公式号 |
 | 数值计算准确性 | 已实现：占比、百分点/相对变化、合计、表格合计 |
-| 参考文献真实性 | 已实现（Crossref + DataCite + doi.org，arXiv 编号优先；可选 OpenAlex、Semantic Scholar、DBLP）；中文文献和图书、学位论文等收录很少的类型标为“无法判断” |
-| 引用信息准确性 | 已实现（核对题名、作者、年份、来源、页码、DOI） |
+| 参考文献真实性 | 已实现（Crossref + DataCite + doi.org，arXiv 编号优先；可选 OpenAlex、Semantic Scholar、DBLP）；检查 DOI 是否指向另一篇；中文文献和图书、学位论文等收录很少的类型标为“无法判断” |
+| 引用信息准确性 | 已实现（核对题名、第一作者、作者人数、年份、来源、页码、DOI） |
 | 图片是否疑似 AI 生成 | 已实现（接口未配置时返回无法评估） |
 | 实验结果前后一致性 | 已实现 |
 
@@ -31,7 +31,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 270 passed
+# 测试：应显示 286 passed
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000（经典页）或 /workbench/（React 工作台）
