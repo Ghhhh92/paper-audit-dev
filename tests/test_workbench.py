@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -31,6 +32,35 @@ def test_storage_writes_relative_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     storage.write_json(Path("data") / "reviews" / "x" / "result.json", {"ok": True})
     assert storage.read_json(tmp_path / "data" / "reviews" / "x" / "result.json") == {"ok": True}
+
+
+def test_storage_concurrent_read_write(tmp_path):
+    """后台写入 result.json 时，SSE/API 同时读取不能触发 Windows 文件占用错误。"""
+    path = tmp_path / "result.json"
+    storage.write_json(path, {"n": -1})
+    errors: list[Exception] = []
+
+    def writer() -> None:
+        for index in range(30):
+            try:
+                storage.write_json(path, {"n": index})
+            except Exception as exc:  # pragma: no cover - 失败时给断言提供原因
+                errors.append(exc)
+
+    def reader() -> None:
+        for _ in range(30):
+            try:
+                storage.read_json(path)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert storage.read_json(path) == {"n": 29}
 
 
 def test_async_job_writes_result_and_events(tmp_path):
