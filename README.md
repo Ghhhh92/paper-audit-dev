@@ -27,7 +27,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 208 passed
+# 测试：应显示 250 passed
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试

@@ -17,7 +17,7 @@ import pymupdf
 from ..models import BBox, Equation, Figure, Line, Location, Table
 from .layout import DENSE_DRAWINGS, horizontal_overlap, union_bboxes
 from .regions import match_caption
-from .text import join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
+from .text import has_cjk, join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
 # 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”
@@ -571,6 +571,63 @@ def _best_matching(n_captions: int, n_tables: int, cost: dict[tuple[int, int], f
         best = nxt
     winner = max(best.values(), key=lambda v: v[:2])
     return dict(winner[2])
+
+
+def fill_empty_tables_with_layout(pdf: pymupdf.Document, tables: list[Table]) -> None:
+    """对仍然没有内容的表，用 PyMuPDF 默认的版面模型按表注位置再检测一次。
+
+    传统线条/文字对齐检测接不住的表格（VGG 的宽表、SAM 的附录表等），版面模型往往能找到；
+    这里只补空表，不修改已经解析出的表格，也不把模型结果用于其他判断。
+    """
+    cache: dict[tuple[int, int, int], list] = {}
+    used: dict[int, list[BBox]] = {}
+    for table in tables:
+        if table.rows:
+            continue
+        page_no = table.page or table.location.page
+        if not page_no or not table.location.bboxes:
+            continue
+        if table.caption and has_cjk(table.caption):
+            continue              # 中文表格用规则检测；版面模型对中文表格既慢又不稳定
+        page = pdf[page_no - 1]
+        try:
+            if len(page.get_drawings()) > DENSE_DRAWINGS:
+                continue          # 密集页跑版面模型极慢（round4 的性能问题），保持传统检测结果
+        except Exception:
+            pass
+        cap = union_bboxes(table.location.bboxes)
+        # 只在表注上下 360 pt 的横带内跑版面模型：整页跑会慢很多，表不会离表注那么远
+        y0 = max(0, int(cap[1] - 360))
+        y1 = min(int(page.rect.height), int(cap[3] + 360))
+        key = (page_no, y0, y1)
+        if key not in cache:
+            try:
+                clip = pymupdf.Rect(36, y0, page.rect.width - 36, y1)
+                cache[key] = [t for t in page.find_tables(clip=clip).tables
+                              if _has_content(t) and t.col_count >= 2]
+            except Exception:
+                cache[key] = []
+        candidates = []
+        for raw in cache[key]:
+            if any(_inside(raw.bbox, box) for box in used.get(page_no, [])):
+                continue
+            if horizontal_overlap(raw.bbox, cap) <= 0:
+                continue
+            # 表体在表注下方或上方，取纵向距离最近的一张
+            if raw.bbox[1] >= cap[1]:
+                dy = max(0.0, raw.bbox[1] - cap[3])
+            else:
+                dy = max(0.0, cap[1] - raw.bbox[3])
+            if dy > 360:
+                continue
+            area = (raw.bbox[2] - raw.bbox[0]) * (raw.bbox[3] - raw.bbox[1])
+            candidates.append((dy, -area, raw))
+        if not candidates:
+            continue
+        raw = min(candidates, key=lambda item: item[:2])[2]
+        _fill_table_rows(table, raw)
+        if table.rows:
+            used.setdefault(page_no, []).append(raw.bbox)
 
 
 def _fill_table_rows(table: Table, raw) -> None:

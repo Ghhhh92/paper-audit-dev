@@ -40,7 +40,8 @@ REFERENCES_HEADING_RE = re.compile(r"^\s*(?:\d+\.?\s*)?(?:references?|bibliograp
 # 单独的逗号不算：公式行本身常以 “…R′(r, t), (6)” 结尾。
 EQUATION_MENTION_BEFORE = re.compile(
     r"(?:(?:式|公式|Eqs?\.|Equations?|equations?|and|or|to|和|与|及|至|到)\s*"
-    r"|[(（]\s*[\dA-Za-z.\-–]{1,8}\s*[)）]\s*[,，、]\s*)$")
+    # 括号里必须含数字才是公式编号列表；公式行里的 “(z), (29)” 括号是变量，不是提及
+    r"|[(（]\s*(?=[\dA-Za-z.\-–]*\d)[\dA-Za-z.\-–]{1,8}\s*[)）]\s*[,，、]\s*)$")
 MATH_CHARS = re.compile(r"[=+−×·∑∏∫√≤≥<>^_∂∇∈αβγδεζηθλμνξπρστφχψωΩΣΔΘΛΦΨ]")
 
 

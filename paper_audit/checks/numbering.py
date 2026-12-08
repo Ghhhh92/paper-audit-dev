@@ -44,6 +44,8 @@ SEPARATOR_RE = re.compile(r"\s*(?:,|，|、|and|&|和|与|及)\s*", re.I)
 PAREN_SUB_RE = re.compile(r"\s*[（(]\s*([a-z])\s*[)）]", re.I)
 EN_SUB_RE = re.compile(r"([a-z])(?![a-z])", re.I)
 QUANTIFIERS = set("个种类项篇张例人名年月日次组倍")
+# 附录标题：“Appendix A”“A. …”“附录 A”；主文标题通常是 “3 Methods”“3.1 …”
+APPENDIX_HEADING_RE = re.compile(r"^(?:Appendix\b|APPENDIX\b|附录\b|[A-Z]\.(?:\d+\.)?\s)")
 
 
 @dataclass
@@ -144,8 +146,9 @@ class NumberingCheck(Check):
             surname = _fold(author_surname(ref.authors[0])) if ref.authors else ""
             if len(surname) < 2 or not ref.year:
                 continue
+            # 英文姓氏后面可能直接粘着 “et al.”（PDF 抽取丢空格：“Rebuffiet al., 2017”）
             pattern = (re.escape(surname) if re.search(r"[\u4e00-\u9fff]", surname)
-                       else rf"(?<![a-z]){re.escape(surname.lower())}(?![a-z])")
+                       else rf"(?<![a-z]){re.escape(surname.lower())}(?=(?:et\s*al|[^a-z]))")
             year_re = r"n\.\s?d\." if ref.year == "n.d." else rf"\b{re.escape(ref.year)}[a-z]?\b"
             # 年份一般紧跟姓氏；首页脚注（“*Equal contribution …”）可能插在姓氏和年份之间，窗口放宽到 300 字符
             found = any(re.search(year_re, text[m.end():m.end() + 300], re.I)
@@ -249,6 +252,7 @@ class NumberingCheck(Check):
         appendix = _appendix_start(doc)
         for label, fig in figures.items():
             if label not in mentioned and not _in_appendix(fig.location, appendix) \
+                    and not _in_appendix_section(doc, fig.location) \
                     and evidence.mention_line(doc, "figure", label, fig.location) is None:
                 findings.append(self.finding(
                     Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
@@ -284,6 +288,7 @@ class NumberingCheck(Check):
         appendix = _appendix_start(doc)
         for label, table in tables.items():
             if label not in mentioned and not _in_appendix(table.location, appendix) \
+                    and not _in_appendix_section(doc, table.location) \
                     and evidence.mention_line(doc, "table", label, table.location) is None:
                 findings.append(self.finding(
                     Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
@@ -465,6 +470,21 @@ def _numbered_children(label: str, known: set[str]) -> set[str]:
     """按章编号的父编号：“1” → {“1-1”, “1-2”, …}。"""
     prefix = label + "-"
     return {item for item in known if item.startswith(prefix)}
+
+
+def _in_appendix_section(doc: PaperDoc, location: Location) -> bool:
+    """对象是否位于附录标题之后：DeepSeek-R1 等把附录放在参考文献之前，只按“最后一条参考文献”判断不够。"""
+    if not location.bboxes:
+        return False
+    page, y = location.page, min(box[1] for box in location.bboxes)
+    last = None
+    for ln in doc.lines():
+        if ln.kind != "heading":
+            continue
+        if ln.page < page or (ln.page == page and ln.bbox[1] <= y):
+            if last is None or (ln.page, ln.bbox[1]) > (last.page, last.bbox[1]):
+                last = ln
+    return bool(last and APPENDIX_HEADING_RE.match(last.text.strip()))
 
 
 def _in_appendix(location: Location, appendix: tuple[int, float] | None) -> bool:

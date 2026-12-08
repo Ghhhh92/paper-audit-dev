@@ -21,11 +21,12 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
         lines = [ln for p in pages for ln in p.lines]
         title = regions.mark_regions(lines, layout.body_font_size(lines), {p.number: p.height for p in pages})
         page_tables = objects.detect_tables(pdf, lines, dense)
-    sents, citations = sentences.build_sentences(lines)
-    refs = references.parse_references(lines)
-    citations = sentences.drop_numeric_intervals(citations, refs)
-    figures, tables, equations = objects.build_objects(lines)
-    objects.fill_tables(tables, page_tables)
+        sents, citations = sentences.build_sentences(lines)
+        refs = references.parse_references(lines)
+        citations = sentences.drop_numeric_intervals(citations, refs)
+        figures, tables, equations = objects.build_objects(lines)
+        objects.fill_tables(tables, page_tables)
+        objects.fill_empty_tables_with_layout(pdf, tables)
     return PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
                     sentences=sents, references=refs, citations=citations,
                     figures=figures, tables=tables, equations=equations)

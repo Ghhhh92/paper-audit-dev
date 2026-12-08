@@ -91,7 +91,7 @@ META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识�
 LABEL = r"S?\d+(?:[.\-]\d+)*"
 # 英文图注：“Fig. 3.”“Table 2:”，或中英双语期刊的 “Fig. 8 Amplitude image …”“Tab. 7 Detection …”（编号后直接接大写词）
 EN_CAPTION_RE = re.compile(rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
-                           r"\s*(?:[.:](?!\d)|$|\s+(?=[A-Z“\"])|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”（编号与题目之间没有空格）；
+                           r"\s*(?:[.:|](?!\d)|$|\s+(?=[A-Z“\"])|\s+(?=[a-z][a-z0-9\-]*\d)|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”“Figure 1 | …”“Table 27 int8 …”；
                                                                                     # “Table 5.3, surpassing…” 是正文
 # 中文图注：编号后接空格、冒号、汉字，或引号书名号括号（“图 8 “xxx.mat”数据集幅度图”，规范化后空格被去掉）
 CN_CAPTION_RE = re.compile(rf"^(?P<kind>[图表])\s*(?P<label>{LABEL})"
