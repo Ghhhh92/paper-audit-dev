@@ -85,7 +85,8 @@ class CitationMetadataCheck(Check):
         if ref.title and rec_title and not cross_language and best_title < 0.85:
             diffs.append(("题名", ref.title, rec_title, "major"))
 
-        rec_authors = [str(a.get("family", "")) for a in (record.get("author") or []) if isinstance(a, dict)]
+        # Crossref 有时把全名放进 family（“Xiao-Ke Xu”），不是纯姓氏
+        rec_authors = [_surname(str(a.get("family", ""))) for a in (record.get("author") or []) if isinstance(a, dict)]
         if ref.authors and rec_authors:
             cited_first = _surname(ref.authors[0])
             comparable = _has_cjk(cited_first) == _has_cjk(rec_authors[0])   # 中文姓名与拼音不比较
@@ -110,7 +111,9 @@ class CitationMetadataCheck(Check):
 
         cited_pages = ref.pages or _pages_from_raw(ref.raw)
         rec_pages = str(record.get("page") or "").strip()
-        if cited_pages and rec_pages:
+        # IEEE 早期访问记录常写 “1–5”“1–11”，论文正式发表后是文章编号（4023405）
+        # 或正式页码（1505–1509），两者不可比，不能据此报引用错误
+        if cited_pages and rec_pages and not _early_access_pages(rec_pages):
             cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)
             if cited_start is not None and rec_start is not None:
                 gap = abs(cited_start - rec_start)
@@ -135,6 +138,12 @@ def _pages_from_raw(raw: str) -> str:
 def _first_int(text: str) -> int | None:
     m = re.search(r"\d+", text or "")
     return int(m.group(0)) if m else None
+
+
+def _early_access_pages(pages: str) -> bool:
+    """Crossref 的 “1-5”“1-11” 是早期访问占位页码，不是正式页码。"""
+    m = re.fullmatch(r"1\s*[-–—]\s*(\d{1,3})", pages.strip())
+    return bool(m and int(m.group(1)) <= 20)
 
 
 def _normalize_pages(text: str) -> str:

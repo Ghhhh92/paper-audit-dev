@@ -209,6 +209,8 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     # PDF 常在 DOI 中间插入空格：“10. 1109/TAP.2005.861541”“10.1038/ nature14539”
     body = re.sub(r"\b(10\.)\s*(\d{4,9})\s*/\s*", r"\1\2/", body)
     body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)
+    # DOI 中间的空格：“10.1109/TAP. 2010.2041144”“10.1109/LGRS.2022. 3186283”
+    body = re.sub(r"\b(10\.\d{4,9}/[^\s]+?)\s+(?=\d{1,4}[.\-]\d|\d{5,})", r"\1", body)
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
     arxiv_m = ARXIV_RE.search(body)

@@ -218,6 +218,16 @@ def test_contents_on_same_page_as_introduction():
     assert lines[3].kind == "heading" and lines[4].kind == "body"
 
 
+def test_doi_with_space_inside_suffix():
+    # 雷达学报 [5]：“doi: 10.1109/TAP. 2010.2041144”[19]：“doi: 10.1109/TGRS.2022. 3186283”
+    ref5 = parse_reference("[5] XU Xiaoke. Low observable targets[J]. IEEE Transactions on Antennas and Propagation, "
+                           "2010, 58(4): 1425–1429. doi: 10.1109/TAP. 2010.2041144.", "5", LOC)
+    ref19 = parse_reference("[19] CHEN Simin, et al. Small target detection[J]. IEEE Transactions on Geoscience and "
+                            "Remote Sensing, 2022, 60: 5115011. doi: 10.1109/TGRS.2022. 3186283.", "19", LOC)
+    assert ref5.doi == "10.1109/tap.2010.2041144"
+    assert ref19.doi == "10.1109/tgrs.2022.3186283"
+
+
 def test_doi_with_space_after_10_and_year_from_publication():
     # 雷达学报：“doi: 10. 1109/TAP.2005.861541”，年份应取 2006，不是 DOI 里的 2005
     ref = parse_reference("[6] HU Jing, TUNG W W, and GAO Jianbo. Detection of low observable targets[J]. "
