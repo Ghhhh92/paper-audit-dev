@@ -71,6 +71,8 @@ class Reference(BaseModel):
     doc_type: str = ""                    # GB/T 7714 文献类型标识：J 期刊、C 会议、M 专著、D 学位论文等
     numbered: bool = True                 # 参考文献表是否按编号排列（[1]、1.）；著者-出版年制为 False，label 只是序号
     location: Location
+    parse_status: Literal["parsed", "partial", "missing"] = "parsed"   # 字段解析完整度
+    confidence: float = 1.0               # 0–1，低置信时核查项应降低结论强度
 
 
 class Citation(BaseModel):
@@ -88,6 +90,8 @@ class Figure(BaseModel):
     subfigures: list[str] = Field(default_factory=list)   # 图注中出现的子图标签，如 ["a", "b", "c", "d"]
     location: Location                    # 图注位置
     image_bboxes: list[BBox] = Field(default_factory=list)  # 图片所在区域（AI 图像检测使用）
+    parse_status: Literal["parsed", "partial", "missing"] = "parsed"
+    confidence: float = 1.0
 
 
 class Table(BaseModel):
@@ -98,12 +102,16 @@ class Table(BaseModel):
     rows: list[list[str]] = Field(default_factory=list)       # 单元格文本，第 0 行通常是表头
     cell_bboxes: list[list[Optional[BBox]]] = Field(default_factory=list)  # 与 rows 一一对应
     page: int = 0
+    parse_status: Literal["parsed", "partial", "missing"] = "parsed"
+    confidence: float = 1.0
 
 
 class Equation(BaseModel):
     """带编号的公式。"""
     label: str                            # "1"
     location: Location
+    parse_status: Literal["parsed", "partial", "missing"] = "parsed"
+    confidence: float = 1.0
 
 
 class Page(BaseModel):
@@ -125,6 +133,7 @@ class PaperDoc(BaseModel):
     figures: list[Figure] = Field(default_factory=list)
     tables: list[Table] = Field(default_factory=list)
     equations: list[Equation] = Field(default_factory=list)
+    parse_quality: dict = Field(default_factory=dict)   # 各类对象的解析状态统计（见 quality.py）
 
     def lines(self, kind: Optional[str] = None) -> list[Line]:
         """全文的文本行（按阅读顺序），可按区域筛选。"""

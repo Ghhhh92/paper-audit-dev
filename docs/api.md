@@ -71,9 +71,18 @@ curl -N http://127.0.0.1:8000/api/reviews/d4b8f8cd9375/events
   ],
   "verdicts": [],
   "verdict_revision": 0,
-  "environment": {"pages": 12, "references": 30}
+  "environment": {
+    "pages": 12,
+    "references": 30,
+    "parse_quality": {
+      "references": {"total": 30, "parsed": 27, "partial": 2, "missing": 1, "min_confidence": 0.2},
+      "tables": {"total": 5, "parsed": 4, "partial": 0, "missing": 1, "min_confidence": 0.2}
+    }
+  }
 }
 ```
+
+图、表、参考文献、公式对象带有 `parse_status`（`parsed` / `partial` / `missing`）和 `confidence`（0–1）。依赖低置信对象的“确认问题”会自动降为“疑似”。
 
 ## 人工复核
 

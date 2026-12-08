@@ -259,7 +259,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
               <h2>运行环境</h2>
               <dl>
                 {Object.entries(review.environment ?? {}).map(([key, value]) => (
-                  <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>
+                  <div key={key}>
+                    <dt>{key}</dt>
+                    <dd>{typeof value === "object" && value !== null ? JSON.stringify(value) : String(value)}</dd>
+                  </div>
                 ))}
               </dl>
               <p className="muted">本系统的结论用于辅助人工审查。“待核实”不等于文献不存在，“疑似”类结论需人工复核。</p>

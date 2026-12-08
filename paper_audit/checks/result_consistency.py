@@ -95,7 +95,7 @@ class ResultConsistencyCheck(Check):
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         doc = ctx.doc
-        tables = [t for t in doc.tables if t.rows and len(t.rows) >= 2]
+        tables = [t for t in doc.tables if t.rows and len(t.rows) >= 2 and t.confidence >= 0.6]
         if not tables:
             return self.not_applicable("没有识别到结果表格")
 
