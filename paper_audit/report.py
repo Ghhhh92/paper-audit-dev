@@ -1,4 +1,4 @@
-"""审查报告：把 result.json 渲染成可直接打印或另存为 PDF 的 HTML。"""
+"""审查报告：把 result.json 渲染成可直接打印或另存为 PDF 的 HTML；可选导出 PDF。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,17 @@ STATUS_LABELS = {"confirmed": "确认问题", "suspected": "疑似问题", "to_v
                  "advisory": "提示", "not_assessable": "无法评估"}
 SEVERITY_LABELS = {"major": "重要", "minor": "一般", "info": "信息"}
 DECISION_LABELS = {"confirmed": "确认问题成立", "rejected": "误报", "uncertain": "暂无法判断"}
+
+
+def render_pdf(html: str) -> bytes:
+    """把报告 HTML 转成 PDF；需要可选依赖 weasyprint。"""
+    try:
+        from weasyprint import HTML
+    except ImportError as exc:
+        raise RuntimeError(
+            "导出 PDF 需要安装 weasyprint（pip install weasyprint）；"
+            "也可以在浏览器中打开 HTML 报告后打印为 PDF。") from exc
+    return HTML(string=html).write_pdf()
 
 
 def render_html(data: dict[str, Any]) -> str:

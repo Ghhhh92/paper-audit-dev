@@ -169,6 +169,49 @@ button { cursor: pointer; }
 .info dd { margin: 0; word-break: break-all; }
 .error-panel { margin-top: 20px; padding: 18px; border-color: #b42318; }
 
+/* 连续 PDF 阅读器 */
+.pdf-panel { margin-top: 14px; }
+.pdf-selection {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  padding: 8px 12px; background: #fff; border: 1px solid var(--rule); border-radius: 8px 8px 0 0;
+}
+.pdf-selection span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdf-selection button {
+  flex: 0 0 auto; padding: 4px 10px; border: 1px solid var(--rule); border-radius: 5px; background: #fff;
+}
+.pdf-scroll {
+  height: calc(100vh - 300px); min-height: 480px; overflow: auto; padding: 16px 0 28px;
+  background: var(--desk); border: 1px solid var(--rule); border-top: 0; border-radius: 0 0 8px 8px;
+}
+.pdf-selection + .pdf-scroll { border-top: 0; }
+.pdf-page { position: relative; margin: 0 auto 18px; background: #fff; box-shadow: 0 1px 4px rgba(30, 42, 54, .18); }
+.pdf-page canvas { display: block; }
+.pdf-page-number { position: absolute; left: -28px; top: 4px; color: var(--muted); font-size: 12px; }
+.hl {
+  position: absolute; padding: 0; border: 2px solid var(--hl); border-radius: 2px;
+  background: color-mix(in srgb, var(--hl) 14%, transparent); cursor: pointer;
+}
+.hl.dim { border-style: dashed; background: transparent; opacity: .55; }
+.hl.active { background: color-mix(in srgb, var(--hl) 28%, transparent); }
+.pin {
+  position: absolute; right: -30px; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--hl); color: #fff; font-size: 12px; cursor: pointer;
+}
+.pin.left { left: -30px; right: auto; }
+.pin.active { box-shadow: 0 0 0 3px color-mix(in srgb, var(--hl) 30%, transparent); }
+
+/* 图片墙 */
+.figure-wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+.figure-card { margin: 0; overflow: hidden; background: #fff; border: 1px solid var(--rule); border-radius: 8px; }
+.figure-frame { min-height: 140px; display: grid; place-items: center; padding: 10px; background: var(--desk); }
+.figure-frame img { display: block; max-width: 100%; max-height: 260px; height: auto; }
+.figure-card figcaption { display: grid; gap: 5px; padding: 9px 11px; font-size: 13px; }
+.figure-caption {
+  display: -webkit-box; overflow: hidden; color: var(--muted);
+  -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+}
+.figure-card .link { justify-self: start; color: var(--primary); }
+
 @media (max-width: 1100px) {
   .workbench { grid-template-columns: 160px minmax(0, 1fr); }
   .finding-list { grid-column: 1 / -1; max-height: 300px; }
@@ -178,4 +221,6 @@ button { cursor: pointer; }
   .workbench { grid-template-columns: 1fr; }
   .rail, .finding-list { max-height: none; }
   .history-row { grid-template-columns: 1fr; gap: 4px; }
+  .pdf-scroll { height: 72vh; }
+  .pdf-page-number { display: none; }
 }

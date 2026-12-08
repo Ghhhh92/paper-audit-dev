@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, subscribeEvents } from "../api";
-import type { CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
+import type { BBox, CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
 import { SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
+import FigureWall from "../components/FigureWall";
 import PageViewer from "../components/PageViewer";
+import PdfViewer, { type ScrollTarget } from "../components/PdfViewer";
 import ReferencesTable from "../components/ReferencesTable";
 import VerdictForm from "../components/VerdictForm";
 
@@ -11,10 +13,12 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const [doc, setDoc] = useState<ReviewDoc | null>(null);
   const [error, setError] = useState("");
   const [progress, setProgress] = useState("正在读取审查结果……");
-  const [tab, setTab] = useState<"findings" | "references" | "info">("findings");
+  const [tab, setTab] = useState<"findings" | "pdf" | "figures" | "references" | "info">("findings");
   const [statusFilter, setStatusFilter] = useState<Set<Status>>(new Set(STATUS_ORDER));
   const [checkFilter, setCheckFilter] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pdfTarget, setPdfTarget] = useState<ScrollTarget | null>(null);
+  const [pdfMounted, setPdfMounted] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -90,6 +94,12 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const visible = ordered.filter((finding) =>
     statusFilter.has(finding.status) && (!checkFilter || finding.check_id === checkFilter));
 
+  const locateInPdf = (page: number, bbox?: BBox) => {
+    setPdfTarget({ page, bbox, nonce: Date.now() });
+    setPdfMounted(true);
+    setTab("pdf");
+  };
+
   const toggleStatus = (status: Status) => {
     setStatusFilter((previous) => {
       const next = new Set(previous);
@@ -114,6 +124,7 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
           {finished && (
             <>
               <a className="button" href={api.reportUrl(review.review_id)} target="_blank" rel="noreferrer">HTML 报告</a>
+              <a className="button" href={api.reportUrl(review.review_id, "pdf")}>PDF 报告</a>
               <a className="button" href={api.reportUrl(review.review_id, "json")}>导出 JSON</a>
             </>
           )}
@@ -154,6 +165,19 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
           <nav className="tabs">
             <button type="button" className={tab === "findings" ? "current" : ""} onClick={() => setTab("findings")}>
               发现项 {review.findings.length}
+            </button>
+            <button
+              type="button"
+              className={tab === "pdf" ? "current" : ""}
+              onClick={() => {
+                setPdfMounted(true);
+                setTab("pdf");
+              }}
+            >
+              原文 PDF
+            </button>
+            <button type="button" className={tab === "figures" ? "current" : ""} onClick={() => setTab("figures")}>
+              图表 {doc ? doc.figures.length : ""}
             </button>
             <button type="button" className={tab === "references" ? "current" : ""} onClick={() => setTab("references")}>
               参考文献 {doc ? doc.references.length : ""}
@@ -215,6 +239,7 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
                       onSaved={(revision, verdicts) => {
                         setReview((previous) => previous ? { ...previous, verdict_revision: revision, verdicts } : previous);
                       }}
+                      onLocate={locateInPdf}
                     />
                     <PageViewer
                       reviewId={review.review_id}
@@ -228,6 +253,32 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
                 )}
               </section>
             </div>
+          )}
+
+          {pdfMounted && (
+            <div className="pdf-tab" style={{ display: tab === "pdf" ? "block" : "none" }}>
+              <PdfViewer
+                reviewId={review.review_id}
+                findings={visible}
+                activeFindingId={selectedId}
+                onSelect={(id) => setSelectedId(id)}
+                onOpenDetail={(id) => {
+                  setSelectedId(id);
+                  setTab("findings");
+                }}
+                scrollTo={pdfTarget}
+              />
+            </div>
+          )}
+
+          {tab === "figures" && (
+            <section className="panel page-pad">
+              <FigureWall
+                reviewId={review.review_id}
+                figures={doc?.figures ?? []}
+                onLocate={(page) => locateInPdf(page)}
+              />
+            </section>
           )}
 
           {tab === "references" && (
@@ -275,10 +326,11 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   );
 }
 
-function FindingDetail({ review, finding, onSaved }: {
+function FindingDetail({ review, finding, onSaved, onLocate }: {
   review: ReviewResult;
   finding: Finding;
   onSaved: (revision: number, verdicts: Verdict[]) => void;
+  onLocate: (page: number, bbox?: BBox) => void;
 }) {
   const meta = STATUS_META[finding.status];
   return (
@@ -287,6 +339,15 @@ function FindingDetail({ review, finding, onSaved }: {
         <span className="tag" style={{ background: meta.color }}>{meta.label}</span>
         <span className="tag light">{SEVERITY_LABEL[finding.severity] ?? finding.severity}</span>
         {finding.location && <span className="tag light">第 {finding.location.page} 页</span>}
+        {finding.location && (
+          <button
+            type="button"
+            className="link"
+            onClick={() => onLocate(finding.location!.page, finding.location!.bboxes[0])}
+          >
+            在 PDF 中定位
+          </button>
+        )}
       </div>
       <h2>{finding.title}</h2>
       {finding.message && <p>{finding.message}</p>}

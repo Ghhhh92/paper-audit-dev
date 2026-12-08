@@ -57,9 +57,11 @@ export const api = {
       },
     );
   },
-  reportUrl: (reviewId: string, format: "html" | "json" = "html") =>
+  reportUrl: (reviewId: string, format: "html" | "json" | "pdf" = "html") =>
     `/api/reviews/${reviewId}/report?format=${format}`,
   pageUrl: (reviewId: string, page: number) => `/api/reviews/${reviewId}/pages/${page}.png`,
+  fileUrl: (reviewId: string) => `/api/reviews/${reviewId}/file`,
+  figureUrl: (reviewId: string, index: number) => `/api/reviews/${reviewId}/figures/${index}.png`,
 };
 
 export function subscribeEvents(reviewId: string, onEvent: (event: ReviewEvent) => void): () => void {

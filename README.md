@@ -165,6 +165,9 @@ GROBID/MinerU 在解析完成后做增强，不修改 `paper_audit/parser/` 的�
 Tesseract 及 `chi_sim`、`eng` 语言包），普通有文字层的论文不会触发。OCR 页面的 `read_status` 为 `ocr`，
 仍按扫描件处理（确认问题降为疑似）；OCR 失败时保留原有文字并标记为 `partial`。
 
+工作台的“原文 PDF”标签使用 pdfjs 连续阅读全文并叠加全部发现项高亮；“图表”标签展示按图注位置裁剪的
+图片墙。报告页面的“PDF 报告”需要可选依赖：`pip install weasyprint`（不安装时仍可用浏览器打印 HTML）。
+
 论文全文只在本机处理；查询外部数据库时只发送参考文献的题名、作者、DOI。
 
 ## 许可证

@@ -9,3 +9,6 @@ pyyaml>=6            # 读取 config/*.yaml（核查项阈值、图像识别字�
 
 # 开发依赖
 pytest>=8
+
+# 可选：报告 PDF 导出（未安装时 /report?format=pdf 返回 501，可改用浏览器打印）
+# weasyprint>=62

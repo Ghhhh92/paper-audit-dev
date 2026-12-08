@@ -23,9 +23,11 @@
 | GET | `/api/reviews/{id}/events` | SSE 进度，支持 `?since=序号` |
 | GET | `/api/reviews/{id}/doc` | 解析结果精简版（题名、页数、文献、图、表） |
 | GET | `/api/reviews/{id}/references` | 参考文献总览 |
-| GET | `/api/reviews/{id}/report?format=html\|json` | 导出报告 |
+| GET | `/api/reviews/{id}/report?format=html\|json\|pdf` | 导出报告；PDF 需要可选依赖 weasyprint，未安装时返回 501 |
 | POST | `/api/reviews/{id}/findings/{finding_id}/verdicts` | 人工复核 |
+| GET | `/api/reviews/{id}/file` | 原始 PDF，供前端连续阅读器加载 |
 | GET | `/api/reviews/{id}/pages/{n}.png` | 第 n 页图片（2 倍渲染） |
+| GET | `/api/reviews/{id}/figures/{i}.png` | 第 i 张图的裁剪图（图片墙）；没有图片区域时 404 |
 
 ## 上传与进度
 
