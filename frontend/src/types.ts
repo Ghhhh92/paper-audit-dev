@@ -97,12 +97,20 @@ export interface ReferenceRow {
   findings: Finding[];
 }
 
+export interface FigureSummary {
+  label?: string;
+  caption?: string;
+  page?: number;
+  bboxes: BBox[];
+  image_bboxes: BBox[];
+}
+
 export interface ReviewDoc {
   filename: string;
   title?: string;
   page_count: number;
   references: Reference[];
-  figures: { label?: string; caption?: string; page?: number }[];
+  figures: FigureSummary[];
   tables: { label?: string; caption?: string; page?: number }[];
 }
 

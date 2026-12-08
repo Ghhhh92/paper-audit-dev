@@ -8,9 +8,11 @@
     GET  /api/reviews/{review_id}            审查结果（进行中也可查询）
     GET  /api/reviews/{review_id}/events     SSE 实时进度
     GET  /api/reviews/{review_id}/references 参考文献总览
-    GET  /api/reviews/{review_id}/report     导出报告（html / json）
+    GET  /api/reviews/{review_id}/report     导出报告（html / json / pdf）
     POST /api/reviews/{review_id}/findings/{finding_id}/verdicts   人工复核
+    GET  /api/reviews/{review_id}/file       原始 PDF（前端连续阅读器）
     GET  /api/reviews/{review_id}/pages/{n}.png   第 n 页的图片（用于在页面上画高亮框）
+    GET  /api/reviews/{review_id}/figures/{i}.png 第 i 张图的裁剪图（图片墙）
 
 数据保存在 config.DATA_DIR/reviews/<review_id>/ 下：paper.pdf、result.json、paperdoc.json、pages/*.png。
 接口文档：启动后访问 /docs
@@ -23,7 +25,7 @@ import json
 import re
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import pymupdf
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -35,7 +37,7 @@ from . import config, convert, storage
 from .checks import load_checks
 from .jobs import JobManager
 from .models import now_iso
-from .report import render_html
+from .report import render_html, render_pdf
 from .review import review_pdf
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -203,7 +205,10 @@ def review_doc(review_id: str) -> dict:
     data = storage.read_json(path)
     return {"filename": data.get("filename", ""), "title": data.get("title", ""),
             "page_count": data.get("page_count", 0), "references": data.get("references", []),
-            "figures": [{"label": f.get("label"), "caption": f.get("caption"), "page": (f.get("location") or {}).get("page")}
+            "figures": [{"label": f.get("label"), "caption": f.get("caption"),
+                         "page": (f.get("location") or {}).get("page"),
+                         "bboxes": (f.get("location") or {}).get("bboxes") or [],
+                         "image_bboxes": f.get("image_bboxes") or []}
                         for f in data.get("figures", [])],
             "tables": [{"label": t.get("label"), "caption": t.get("caption"), "page": t.get("page")}
                        for t in data.get("tables", [])]}
@@ -237,12 +242,20 @@ def review_references(review_id: str) -> dict:
 
 
 @app.get("/api/reviews/{review_id}/report")
-def review_report(review_id: str, format: Literal["html", "json"] = "html") -> Response:
+def review_report(review_id: str, format: Literal["html", "json", "pdf"] = "html") -> Response:
     data = storage.read_json(review_dir(review_id) / "result.json")
     if format == "json":
         return Response(json.dumps(data, ensure_ascii=False, indent=2), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="review_{review_id}.json"'})
-    return HTMLResponse(render_html(data))
+    html = render_html(data)
+    if format == "pdf":
+        try:
+            pdf = render_pdf(html)
+        except RuntimeError as exc:
+            raise HTTPException(501, str(exc)) from exc
+        return Response(pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": f'attachment; filename="review_{review_id}.pdf"'})
+    return HTMLResponse(html)
 
 
 @app.post("/api/reviews/{review_id}/findings/{finding_id}/verdicts")
@@ -261,6 +274,62 @@ def add_verdict(review_id: str, finding_id: str, body: VerdictRequest) -> dict:
     data.setdefault("verdicts", []).append(verdict)
     storage.write_json(folder / "result.json", data)
     return {"verdict_revision": revision, "verdicts": data["verdicts"]}
+
+
+@app.get("/api/reviews/{review_id}/file")
+def review_file(review_id: str) -> FileResponse:
+    """原始 PDF，供前端连续阅读器加载。"""
+    return FileResponse(review_dir(review_id) / "paper.pdf", media_type="application/pdf")
+
+
+def _figure_rect(pdf_page: pymupdf.Page, figure: dict) -> Optional[pymupdf.Rect]:
+    """图的显示区域：优先用解析出的图片区域，没有时在页面上找图注上方的图片。"""
+    rect: Optional[pymupdf.Rect] = None
+    for box in figure.get("image_bboxes") or []:
+        rect = pymupdf.Rect(box) if rect is None else rect | pymupdf.Rect(box)
+    if rect is not None:
+        return rect & pdf_page.rect
+    caption_boxes = figure.get("bboxes") or []
+    if not caption_boxes:
+        return None
+    caption = pymupdf.Rect(caption_boxes[0])
+    for box in caption_boxes[1:]:
+        caption |= pymupdf.Rect(box)
+    best: Optional[pymupdf.Rect] = None
+    for info in pdf_page.get_image_info():
+        box = pymupdf.Rect(info["bbox"])
+        if box.y1 > caption.y0 + 2 or box.x0 > caption.x1 or box.x1 < caption.x0:
+            continue          # 只找图注上方、横向有重叠的图片
+        if best is None or box.y1 > best.y1:
+            best = box
+    return best & pdf_page.rect if best is not None else None
+
+
+@app.get("/api/reviews/{review_id}/figures/{index}.png")
+def figure_image(review_id: str, index: int) -> FileResponse:
+    """按图序号裁剪图片，供前端图片墙展示。"""
+    folder = review_dir(review_id)
+    cached = folder / "figures" / f"{index}.png"
+    if not cached.exists():
+        doc_path = folder / "paperdoc.json"
+        if not doc_path.exists():
+            raise HTTPException(404, "解析结果尚未生成")
+        figures = storage.read_json(doc_path).get("figures", [])
+        if not 0 <= index < len(figures):
+            raise HTTPException(404, "图片序号超出范围")
+        page_no = (figures[index].get("location") or {}).get("page")
+        if not page_no:
+            raise HTTPException(404, "这张图没有页码")
+        with pymupdf.open(folder / "paper.pdf") as pdf:
+            if not 1 <= page_no <= pdf.page_count:
+                raise HTTPException(404, "页码超出范围")
+            page = pdf[page_no - 1]
+            rect = _figure_rect(page, figures[index])
+            if rect is None or rect.is_empty:
+                raise HTTPException(404, "没有找到这张图的图片区域")
+            cached.parent.mkdir(exist_ok=True)
+            page.get_pixmap(matrix=pymupdf.Matrix(PAGE_ZOOM, PAGE_ZOOM), clip=rect).save(cached)
+    return FileResponse(cached, media_type="image/png")
 
 
 @app.get("/api/reviews/{review_id}/pages/{page}.png")
