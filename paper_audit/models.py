@@ -119,6 +119,7 @@ class Page(BaseModel):
     width: float
     height: float
     scanned: bool = False                 # 整页被一张图片覆盖：扫描件，文字层由 OCR 生成，可能缺字漏行
+    read_status: Literal["native", "ocr", "partial", "failed"] = "native"  # 文字来源/读取完整度
     lines: list[Line] = Field(default_factory=list)
 
 

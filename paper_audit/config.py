@@ -15,6 +15,8 @@
     PA_LLM_API_KEY      大模型 API key
     PA_LLM_MODEL        模型名，配置后启用大模型兜底
     PA_CONFIG_DIR       YAML 配置目录，默认 ./config
+    PA_OCR              设为 0 关闭扫描页 OCR；默认开启
+    PA_TESSDATA         Tesseract 语言包目录（需包含 chi_sim.traineddata/eng.traineddata）
 """
 
 from __future__ import annotations
@@ -54,6 +56,17 @@ LLM_BASE_URL = os.environ.get("PA_LLM_BASE_URL", "")
 LLM_API_KEY = os.environ.get("PA_LLM_API_KEY", "")
 LLM_MODEL = os.environ.get("PA_LLM_MODEL", "")
 LLM_MAX_CALLS = int(os.environ.get("PA_LLM_MAX_CALLS", "200"))
+OCR_ENABLED = os.environ.get("PA_OCR", "1") == "1"
+
+
+def _default_tessdata() -> str:
+    """Windows 默认语言包目录（%LOCALAPPDATA%\\pa_tessdata）；不存在时返回空，交给 Tesseract 系统目录。"""
+    local = os.environ.get("LOCALAPPDATA")
+    path = Path(local) / "pa_tessdata" if local else None
+    return str(path) if path and path.is_dir() else ""
+
+
+OCR_TESSDATA = os.environ.get("PA_TESSDATA", "") or _default_tessdata()
 
 
 def load_yaml(name: str, config_dir: Path | None = None) -> dict[str, Any]:

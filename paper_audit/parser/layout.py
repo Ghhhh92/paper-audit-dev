@@ -25,6 +25,8 @@ from ..models import BBox, Line, Page
 from .text import is_cjk, normalize_text, tighten_cjk_spaces
 
 DENSE_DRAWINGS = 3000   # 一页矢量图形超过这个数（散点图、密集曲线），按“密集页”处理
+SCAN_MIN_CHARS = 200    # 原生文字少于这个数，才考虑扫描页 OCR
+SCAN_IMAGE_AREA_RATIO = 0.5   # 图片覆盖超过一半页面，才考虑 OCR
 
 
 @dataclass
@@ -67,30 +69,78 @@ class _Row:
 # 入口
 # ---------------------------------------------------------------------------
 
-def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list]] = None) -> list[Page]:
+def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list]] = None,
+                  ocr: bool = True, tessdata: str = "") -> list[Page]:
     """读出所有页面的视觉行（按阅读顺序），去掉页眉页脚，并分好段落。
 
     dense_drawings：传入一个字典时，矢量图形特别多的页（见 DENSE_DRAWINGS）的图形列表会存进去
     （页码 → 列表），供表格检测复用，避免同一页的几万个图形读两遍。
+
+    ocr：只对“原生文字很少且图片覆盖过半”的扫描页尝试 Tesseract，不会每页都跑。
+    tessdata：Tesseract 语言包目录；为空时使用系统默认目录。
     """
     pages = [Page(number=i + 1, width=pg.rect.width, height=pg.rect.height) for i, pg in enumerate(pdf)]
-    page_dicts = [pg.get_text("dict") for pg in pdf]
-    gutters = _line_number_spans(page_dicts)
+    page_dicts, read_statuses = zip(*[_page_dict(pg, ocr, tessdata) for pg in pdf]) if pdf.page_count else ([], [])
+    gutters = _line_number_spans(list(page_dicts))
     all_rows = [_merge_rows(_fragments(pg, d, drop), pg.rect.width) for pg, d, drop in zip(pdf, page_dicts, gutters)]
     _drop_running_lines(all_rows, [p.height for p in pages])
     next_block = 0
-    for page, pg, rows in zip(pages, pdf, all_rows):
+    for page, pg, rows, read_status in zip(pages, pdf, all_rows, read_statuses):
         try:
             drawings = pg.get_drawings()
         except Exception:
             drawings = []
         if dense_drawings is not None and len(drawings) > DENSE_DRAWINGS:
             dense_drawings[page.number] = drawings
-        page.scanned = _is_scanned(pg)
+        page.read_status = read_status
+        page.scanned = read_status != "native" or _is_scanned(pg)
         figure_rows = _rows_in_figures(rows, _figure_regions(pg, drawings))
         ordered, columns = _reading_order(rows, page.width)
         page.lines, next_block = _paragraphs(ordered, columns, page.number, next_block, figure_rows)
     return pages
+
+
+def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str) -> tuple[dict, str]:
+    """返回这一页的文字 dict 和读取状态；扫描页才尝试 OCR。"""
+    data = pg.get_text("dict")
+    text_chars = sum(len(span.get("text", "")) for block in data.get("blocks", [])
+                     if block.get("type") == 0 for line in block.get("lines", []) for span in line.get("spans", []))
+    image_ratio = _image_area_ratio(pg)
+    if text_chars == 0 and image_ratio == 0:
+        return data, "failed"
+    if text_chars >= SCAN_MIN_CHARS or image_ratio <= SCAN_IMAGE_AREA_RATIO:
+        return data, "native"
+    if not ocr:
+        return data, "partial"
+    try:
+        kwargs = {"language": "chi_sim+eng", "dpi": 200, "full": True}
+        if tessdata:
+            kwargs["tessdata"] = tessdata
+        textpage = pg.get_textpage_ocr(**kwargs)
+        ocr_data = pg.get_text("dict", textpage=textpage)
+        ocr_chars = sum(len(span.get("text", "")) for block in ocr_data.get("blocks", [])
+                        if block.get("type") == 0 for line in block.get("lines", []) for span in line.get("spans", []))
+        if ocr_chars:
+            return ocr_data, "ocr"
+    except Exception:
+        # Tesseract/语言包不可用：保持原有文字，页级状态标记为部分读取
+        pass
+    return data, "partial"
+
+
+def _image_area_ratio(pg: pymupdf.Page) -> float:
+    area = pg.rect.width * pg.rect.height
+    if not area:
+        return 0.0
+    try:
+        infos = pg.get_image_info()
+    except Exception:
+        return 0.0
+    covered = 0.0
+    for info in infos:
+        x0, y0, x1, y1 = info["bbox"]
+        covered += max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    return min(1.0, covered / area)
 
 
 def _is_scanned(pg: pymupdf.Page) -> bool:
