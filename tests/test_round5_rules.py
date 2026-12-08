@@ -23,6 +23,19 @@ def _result_doc(sentence: str, rows: list[list[str]]) -> PaperDoc:
     )
 
 
+def test_version_fit_prefers_journal_over_conference():
+    # 同一题名的会议版/期刊版：来源、页码、年份对得上的版本得分更高
+    from types import SimpleNamespace
+    from paper_audit.checks._crossref import _version_fit
+    ref = SimpleNamespace(title="Detection of low observable targets", year="2006", pages="136-143",
+                          venue="IEEE Transactions on Antennas and Propagation")
+    journal = {"container-title": ["IEEE Transactions on Antennas and Propagation"],
+               "page": "136-143", "issued": {"date-parts": [[2006, 1]]}}
+    conference = {"container-title": ["Proceedings. (ICASSP '05). IEEE International Conference on Acoustics"],
+                  "page": "709-712", "issued": {"date-parts": [[None]]}}
+    assert _version_fit(ref, journal) > _version_fit(ref, conference)
+
+
 def test_relative_change_not_compared_with_table():
     # LLaMA：“+10% compared to OPT-175B”是相对差异，不是表格里的绝对结果
     doc = _result_doc(

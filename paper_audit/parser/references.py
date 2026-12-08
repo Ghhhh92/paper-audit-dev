@@ -206,7 +206,9 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     """解析一条参考文献。first_year：著者-出版年制（年份紧跟著者，如 “达尔文. 1896. …译. 1996.”）取第一个年份，
     顺序编码制（年份在出处中，如 “期刊, 2020, 36(12)”）取最后一个。"""
     body = ALNUM_REF_RE.sub("", REF_START_RE.sub("", raw)).strip()
-    body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)   # DOI 在斜杠后折行时会多出空格：“10.1038/ nature14539”
+    # PDF 常在 DOI 中间插入空格：“10. 1109/TAP.2005.861541”“10.1038/ nature14539”
+    body = re.sub(r"\b(10\.)\s*(\d{4,9})\s*/\s*", r"\1\2/", body)
+    body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
     arxiv_m = ARXIV_RE.search(body)

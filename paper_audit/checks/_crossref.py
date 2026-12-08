@@ -175,9 +175,30 @@ def _search(http, ref) -> list[tuple[float, dict[str, Any]]]:
     resp = _get(http, CROSSREF_WORKS, params={"query.bibliographic": query, "rows": 5})
     resp.raise_for_status()
     items = resp.json().get("message", {}).get("items", [])
-    scored = [(_score(ref, item), item) for item in items if isinstance(item, dict)]
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    return scored
+    scored = [(_score(ref, item), _version_fit(ref, item), item)
+              for item in items if isinstance(item, dict)]
+    # 同一题名常有会议版/期刊版：分数相同时，优先来源、页码、年份对得上的版本
+    scored.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
+    return [(score, item) for score, _, item in scored]
+
+
+def _version_fit(ref, record: dict[str, Any]) -> int:
+    """来源、页码、年份各对上一项得 1 分，用于同分候选的版本选择。"""
+    fit = 0
+    rec_venue = _container_title(record)
+    if ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue):
+        if SequenceMatcher(None, _normalize(ref.venue), _normalize(rec_venue)).ratio() >= 0.6:
+            fit += 1
+    if ref.pages and _first_int(ref.pages) is not None and _first_int(ref.pages) == _first_int(str(record.get("page") or "")):
+        fit += 1
+    if ref.year and ref.year == _year(record):
+        fit += 1
+    return fit
+
+
+def _container_title(record: dict[str, Any]) -> str:
+    titles = record.get("container-title") or [""]
+    return str(titles[0]) if titles else ""
 
 
 def _score(ref, record: dict[str, Any]) -> float:
