@@ -21,6 +21,8 @@
 | 图片是否疑似 AI 生成 | 已实现（接口未配置时返回无法评估） |
 | 实验结果前后一致性 | 已实现 |
 
+解析完成后会给图、表、参考文献、公式标注 `parse_status` 和 `confidence`。依赖低置信对象的“确认问题”会自动降为“疑似”，避免把解析问题当成论文问题；统计结果写入审查结果的 `environment.parse_quality`。
+
 ## 运行
 
 需要 Python 3.10 及以上。
@@ -28,7 +30,7 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 267 passed
+# 测试：应显示 270 passed
 pytest
 
 # 网页版：浏览器打开 http://127.0.0.1:8000（经典页）或 /workbench/（React 工作台）

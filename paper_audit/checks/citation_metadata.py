@@ -33,11 +33,12 @@ class CitationMetadataCheck(Check):
         if ctx.services.http is None:
             return self.not_assessable("offline", "离线模式，未核对引用信息")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
-        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
+        resolvable = [ref for ref in refs if ref.confidence >= 0.5]
+        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
 
         findings = []
         compared = 0
-        for ref in refs:
+        for ref in resolvable:
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
             if result.status != "verified" or not result.record:
                 continue

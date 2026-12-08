@@ -62,7 +62,8 @@ def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = Non
             if services.http is not None:
                 services.http.close()
 
-        row["enhancements"] = "；".join(f"{key}: {value}" for key, value in notes.items())
+        # parse_quality 是嵌套统计，不塞进单行 CSV；完整内容仍在 result.json / environment 中
+        row["enhancements"] = "；".join(f"{key}: {value}" for key, value in notes.items() if key != "parse_quality")
         row.update({
             "pages": doc.page_count,
             "sentences": len(doc.sentences),

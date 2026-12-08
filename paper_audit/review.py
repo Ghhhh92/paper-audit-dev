@@ -16,6 +16,7 @@ from .forensics import build_forensics_client
 from .llm import LlmClient
 from .models import CheckRun, Finding, PaperDoc, ReviewResult, Status
 from .parser import parse_pdf
+from .quality import assess_parse_quality, downgrade_low_confidence
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ def parse_document(pdf_path: Path, filename: Optional[str] = None,
     """解析 PDF，并在配置了 GROBID / MinerU 时做后处理增强；返回 (文档, 增强说明)。"""
     doc = parse_pdf(pdf_path, filename)
     notes = enrich_document(doc, pdf_path, http)
+    notes["parse_quality"] = assess_parse_quality(doc)
     return doc, notes
 
 
@@ -66,6 +68,8 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
             kind = "check_failed" if run.status == "failed" else "check_done"
             on_event(kind, {"check": run.model_dump(),
                             "findings": [f.model_dump(mode="json") for f in (outcome.findings if outcome else [])]})
+    # 解析置信度低的图/表/文献不支撑“确认问题”：统一降为疑似，避免把解析问题当成论文问题
+    downgrade_low_confidence(doc, findings)
     if evidence.is_scanned(doc):
         # 扫描件：文字层由 OCR 生成，数字、编号可能识别错，“找不到”也可能是漏识别，确认问题一律降为疑似
         for f in findings:

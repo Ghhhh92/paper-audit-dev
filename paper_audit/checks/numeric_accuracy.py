@@ -339,7 +339,7 @@ class NumericAccuracyCheck(Check):
         for ln in doc.lines():
             page_text[ln.page] = page_text.get(ln.page, "") + " " + ln.text
         for table in doc.tables:
-            if not table.rows or len(table.rows) < 4:
+            if not table.rows or len(table.rows) < 4 or table.confidence < 0.6:
                 continue
             header = table.rows[0]
             for col in range(1, len(header)):
@@ -374,7 +374,7 @@ class NumericAccuracyCheck(Check):
     def _check_table_totals(self, doc: PaperDoc) -> list[Finding]:
         findings: list[Finding] = []
         for table in doc.tables:
-            if not table.rows:
+            if not table.rows or table.confidence < 0.6:
                 continue
             header = table.rows[0]
             total_rows = [r for r in range(1, len(table.rows))

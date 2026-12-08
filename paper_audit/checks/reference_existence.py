@@ -39,11 +39,21 @@ class ReferenceExistenceCheck(Check):
         if ctx.services.http is None:
             return self.not_assessable("offline", "离线模式，未核验参考文献")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
-        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
+        resolvable = [ref for ref in refs if _can_resolve(ref)]
+        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
 
         findings = []
         verified = to_verify = errors = uncovered = 0
         for ref in refs:
+            if not _can_resolve(ref):
+                uncovered += 1
+                findings.append(self.finding(
+                    Status.NOT_ASSESSABLE, "reference_parse_incomplete",
+                    f"参考文献 [{ref.label}] 解析不完整，无法自动核验",
+                    severity=Severity.INFO, location=ref.location,
+                    message="这条文献的题名、作者等字段没有解析出来，系统无法检索；请对照原文人工核对。",
+                    evidence=[Evidence(label="原文", text=ref.raw[:200])], ref_label=ref.label))
+                continue
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
             if result.status == "verified":
                 verified += 1
@@ -104,6 +114,13 @@ class ReferenceExistenceCheck(Check):
                    + (f"，无法自动核验 {uncovered} 条" if uncovered else "")
                    + (f"，查询失败 {errors} 条" if errors else "") + "。")
         return CheckOutcome(findings=findings, summary=summary)
+
+
+def _can_resolve(ref) -> bool:
+    """题名或标识符至少有一个，且解析置信度不是“基本没解析出来”。"""
+    if (ref.doi or ref.arxiv_id) and ref.confidence >= 0.5:
+        return True
+    return ref.confidence >= 0.5 and bool((ref.title or "").strip())
 
 
 def _uncovered_reason(ref) -> tuple[str, str] | None:
