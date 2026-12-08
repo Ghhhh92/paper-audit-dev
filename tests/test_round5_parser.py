@@ -218,6 +218,15 @@ def test_contents_on_same_page_as_introduction():
     assert lines[3].kind == "heading" and lines[4].kind == "body"
 
 
+def test_doi_with_space_after_10_and_year_from_publication():
+    # 雷达学报：“doi: 10. 1109/TAP.2005.861541”，年份应取 2006，不是 DOI 里的 2005
+    ref = parse_reference("[6] HU Jing, TUNG W W, and GAO Jianbo. Detection of low observable targets[J]. "
+                          "IEEE Transactions on Antennas and Propagation, 2006, 54(1): 136–143. "
+                          "doi: 10. 1109/TAP.2005.861541.", "6", LOC)
+    assert ref.doi == "10.1109/tap.2005.861541"
+    assert ref.year == "2006"
+
+
 def test_initial_with_hyphen_is_not_segment_break():
     # DeepSeek-R1：“W.-L. Chiang, L. Zheng, …” 原来在 “W.-L.” 处切断，作者只留下 “W.-L”
     ref = parse_reference("W.-L. Chiang, L. Zheng, Y. Sheng. Chatbot arena. arXiv preprint, 2024.",

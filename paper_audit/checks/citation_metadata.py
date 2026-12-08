@@ -39,6 +39,8 @@ class CitationMetadataCheck(Check):
             result = resolve(ctx.services.http, ref)
             if result.status != "verified" or not result.record:
                 continue
+            if self._ambiguous_version(ref, result):
+                continue          # 会议版/期刊版同题名，无法确定是哪一版：宁可漏报，不误报
             compared += 1
             diffs = self._compare(ref, result.record)
             if not diffs:
@@ -58,6 +60,21 @@ class CitationMetadataCheck(Check):
 
         summary = f"比对了 {compared} 条已核实文献，发现 {len(findings)} 条引用信息不一致。"
         return CheckOutcome(findings=findings, summary=summary)
+
+    def _ambiguous_version(self, ref, result) -> bool:
+        """题名检索返回多个同题名、不同 DOI 的版本，且最佳记录来源与文中不符：
+        这是会议版/期刊版的差异，不是引用错误，跳过比对。"""
+        same_title = []
+        for _, record in (result.candidates or []):
+            if max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0) >= 0.95:
+                same_title.append(record)
+        dois = {str(record.get("DOI") or "").lower() for record in same_title if record.get("DOI")}
+        if len(dois) < 2 or not ref.venue:
+            return False
+        best_venue = _container_title(result.record)
+        if not best_venue or _has_cjk(ref.venue) != _has_cjk(best_venue):
+            return False
+        return SequenceMatcher(None, _normalize(ref.venue), _normalize(best_venue)).ratio() < 0.6
 
     def _compare(self, ref, record: dict) -> list[tuple[str, str, str, str]]:
         diffs: list[tuple[str, str, str, str]] = []
