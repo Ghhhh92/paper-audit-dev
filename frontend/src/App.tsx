@@ -23,6 +23,7 @@ export default function App() {
           论文可信性审查 <span>工作台</span>
         </a>
         <nav>
+          <a href="#/">新建审查</a>
           <a href="/" target="_blank" rel="noreferrer">
             经典页面
           </a>

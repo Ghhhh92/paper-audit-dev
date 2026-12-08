@@ -110,6 +110,7 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
           </p>
         </div>
         <div className="review-actions">
+          <a className="button" href="#/">＋ 新建审查</a>
           {finished && (
             <>
               <a className="button" href={api.reportUrl(review.review_id)} target="_blank" rel="noreferrer">HTML 报告</a>

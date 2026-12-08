@@ -31,7 +31,7 @@ button { cursor: pointer; }
 }
 .brand { font-family: var(--serif); font-size: 18px; font-weight: 700; color: var(--ink); text-decoration: none; }
 .brand span { color: var(--muted); font-size: 13px; font-weight: 400; margin-left: 6px; }
-.topbar nav { margin-left: auto; font-size: 13px; }
+.topbar nav { margin-left: auto; display: flex; gap: 14px; font-size: 13px; }
 
 .home { max-width: 980px; margin: 0 auto; padding: 42px 22px 80px; }
 .home h1 { font-family: var(--serif); font-size: 30px; margin: 0 0 8px; }
@@ -45,6 +45,16 @@ button { cursor: pointer; }
   padding: 8px 20px; border: 0; border-radius: 5px; background: var(--primary); color: #fff;
 }
 .primary:disabled { opacity: .45; cursor: default; }
+.file-list, .batch {
+  margin-top: 12px; padding: 10px 14px; background: #fff; border: 1px solid var(--rule); border-radius: 8px;
+}
+.file-row, .batch-row {
+  display: flex; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px dashed var(--rule);
+}
+.file-row:last-child, .batch-row:last-child { border-bottom: 0; }
+.file-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch h2 { font-size: 15px; margin: 0 0 4px; }
+.batch .button { margin-top: 10px; }
 .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; margin-top: 20px; }
 .check-card { padding: 12px 14px; background: #fff; border: 1px solid var(--rule); border-radius: 6px; }
 .check-card strong { display: block; margin-bottom: 3px; }
