@@ -162,6 +162,23 @@ class Severity(str, Enum):
     INFO = "info"                         # 信息
 
 
+class VerdictDecision(str, Enum):
+    """人工复核结论。"""
+    CONFIRMED = "confirmed"               # 人工确认问题成立
+    REJECTED = "rejected"                 # 人工判断为误报
+    UNCERTAIN = "uncertain"               # 人工暂时无法判断
+
+
+class Verdict(BaseModel):
+    """一条人工复核记录，追加保存，不覆盖历史。"""
+    finding_id: str
+    decision: VerdictDecision
+    reason: str = ""
+    reviewer: str = ""
+    created_at: str = Field(default_factory=lambda: now_iso())
+    revision: int = 0
+
+
 class Evidence(BaseModel):
     """证据：论文中的其他位置（如表格单元格），或外部记录（如 Crossref 条目）。"""
     label: str                            # 如 "表 1 单元格"、"Crossref 记录"
@@ -181,6 +198,8 @@ class Finding(BaseModel):
     location: Optional[Location] = None   # 原文位置（前端高亮）
     evidence: list[Evidence] = Field(default_factory=list)
     computation: str = ""                 # 计算过程，如 "30 / 120 × 100 = 25.0%，文中为 26.0%"
+    ref_label: str = ""                   # 关联的参考文献编号（参考文献总览使用）
+    details: dict = Field(default_factory=dict)   # 结构化补充信息（如图像检测分数、来源）
 
 
 class CheckRun(BaseModel):
@@ -203,6 +222,11 @@ class ReviewResult(BaseModel):
     created_at: str = Field(default_factory=now_iso)
     checks: list[CheckRun] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
+    status: str = "done"                  # parsing / checking / done / failed；旧结果没有该字段时视为 done
+    error: str = ""
+    verdicts: list[Verdict] = Field(default_factory=list)
+    verdict_revision: int = 0
+    environment: dict = Field(default_factory=dict)   # 解析规模、外部服务配置等运行信息
 
     def counts(self) -> dict[str, int]:
         out = {s.value: 0 for s in Status}

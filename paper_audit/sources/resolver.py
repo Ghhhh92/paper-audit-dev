@@ -1,0 +1,153 @@
+"""多源文献核验的调度：按需查询 DataCite 和额外的题名检索来源。
+
+设计原则：
+- 外部请求都通过调用方的 httpx.Client（ctx.services.http），不新建客户端；
+- Crossref 查不到 DOI 时先问 DataCite（arXiv 等等），仍查不到再由 checks/_crossref.py 问 doi.org；
+- 额外的题名检索来源默认关闭，由 PA_EXTRA_SOURCES 控制，避免每次审查都请求多个限速接口；
+- 中文文献不查这些来源：它们对中文期刊的覆盖很差，查了也只会增加等待时间。
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import weakref
+from typing import Any, Callable, Optional
+
+from .. import config
+from ..parser.references import author_surname
+from ..parser.text import has_cjk
+from .base import DEFAULT_RATES, BibRecord, HttpClient, SourceError
+from .providers import Arxiv, DataCite, Dblp, OpenAlex, SemanticScholar
+
+SOURCE_ALIASES = {
+    "openalex": "openalex",
+    "semantic_scholar": "semantic_scholar",
+    "semanticscholar": "semantic_scholar",
+    "s2": "semantic_scholar",
+    "arxiv": "arxiv",
+    "dblp": "dblp",
+}
+
+# 每个 httpx.Client 一份适配器，复用限速器和本次审查内的 URL 缓存
+_ADAPTERS: "weakref.WeakKeyDictionary[Any, HttpClient]" = weakref.WeakKeyDictionary()
+_ADAPTERS_LOCK = threading.Lock()
+
+Scorer = Callable[[Any, dict[str, Any]], float]
+
+
+def _http(client: Any) -> HttpClient:
+    with _ADAPTERS_LOCK:
+        adapter = _ADAPTERS.get(client)
+        if adapter is None:
+            adapter = HttpClient(client, DEFAULT_RATES)
+            _ADAPTERS[client] = adapter
+        return adapter
+
+
+def enabled_source_names() -> list[str]:
+    """PA_EXTRA_SOURCES 中配置且支持的来源，保持去重后的顺序。"""
+    out: list[str] = []
+    for raw in sorted(getattr(config, "EXTRA_SOURCES", set())):
+        name = SOURCE_ALIASES.get(str(raw).strip().lower())
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def datacite_lookup(client: Any, doi: str) -> Optional[dict[str, Any]]:
+    """DataCite 的 DOI 记录，转换成与 Crossref message 相同的结构；查不到或出错时返回 None。"""
+    try:
+        record = DataCite(_http(client)).lookup_doi(doi)
+    except SourceError:
+        return None        # 补充来源失败不影响 Crossref 主流程
+    return bib_to_crossref(record) if record else None
+
+
+def arxiv_lookup(client: Any, arxiv_id: str) -> Optional[dict[str, Any]]:
+    """按 arXiv 编号取元数据；编号能唯一确定文献，比题名检索可靠。"""
+    try:
+        record = Arxiv(_http(client)).lookup_id(arxiv_id)
+    except SourceError:
+        return None
+    return bib_to_crossref(record) if record else None
+
+
+def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85
+                 ) -> list[tuple[float, dict[str, Any]]]:
+    """在额外来源中按题名检索，返回 [(分数, Crossref 风格记录)]；找到可靠匹配就停止。"""
+    names = enabled_source_names()
+    if not names or not ref.title or has_cjk(ref.title):
+        return []
+    adapter = _http(client)
+    author = author_surname(ref.authors[0]) if ref.authors else None
+    found: list[tuple[float, dict[str, Any]]] = []
+    for name in names:
+        provider = _provider(name, adapter)
+        if provider is None or not getattr(provider, "enabled", True):
+            continue
+        try:
+            records = provider.search(ref.title, author, ref.year)
+        except SourceError:
+            continue       # 单个来源失败不影响其他来源
+        scored = []
+        for record in records:
+            item = bib_to_crossref(record)
+            scored.append((scorer(ref, item), item))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        found.extend(scored)
+        if scored and scored[0][0] >= accept_score:
+            break          # 已有可靠匹配，不必再查其他来源
+    return _dedupe(found)
+
+
+def _provider(name: str, http: HttpClient):
+    if name == "openalex":
+        return OpenAlex(http, getattr(config, "OPENALEX_API_KEY", ""))
+    if name == "semantic_scholar":
+        return SemanticScholar(http, getattr(config, "SEMANTIC_SCHOLAR_API_KEY", ""))
+    if name == "arxiv":
+        return Arxiv(http)
+    if name == "dblp":
+        return Dblp(http)
+    return None
+
+
+def bib_to_crossref(record: BibRecord) -> dict[str, Any]:
+    """把 BibRecord 转成 Crossref message 的结构，复用现有的打分和引用信息比对逻辑。"""
+    authors = []
+    for name in record.authors:
+        surname = author_surname(name) or name
+        given = name[len(surname):].strip() if name.startswith(surname) else ""
+        authors.append({"family": surname, "given": given})
+    title = [record.title] if record.title else []
+    venue = [record.venue] if record.venue else []
+    url = record.url or (f"https://doi.org/{record.doi}" if record.doi else "")
+    return {
+        "DOI": record.doi or "",
+        "title": title,
+        "author": authors,
+        "issued": {"date-parts": [[record.year]]} if record.year else {},
+        "container-title": venue,
+        "volume": record.volume or "",
+        "issue": record.issue or "",
+        "page": record.pages or "",
+        "URL": url,
+        "type": record.type or "",
+        "_source": record.source,
+    }
+
+
+def _dedupe(items: list[tuple[float, dict[str, Any]]]) -> list[tuple[float, dict[str, Any]]]:
+    """同一篇文献可能被多个来源返回：按 DOI 或规范化题名去重，保留分数最高的一条。"""
+    best: dict[str, tuple[float, dict[str, Any]]] = {}
+    for score, record in items:
+        key = (record.get("DOI") or "").lower() or _normalize_title(record)
+        if key and (key not in best or score > best[key][0]):
+            best[key] = (score, record)
+    return sorted(best.values(), key=lambda pair: pair[0], reverse=True)
+
+
+def _normalize_title(record: dict[str, Any]) -> str:
+    titles = record.get("title") or [""]
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(titles[0] if titles else "").lower())

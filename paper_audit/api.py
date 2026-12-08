@@ -4,10 +4,15 @@
     GET  /api/checks                         核查项列表
     POST /api/reviews                        上传 PDF 并审查（同步执行，返回结果）
     GET  /api/reviews                        历史审查
-    GET  /api/reviews/{review_id}            审查结果
+    POST /api/reviews/async                  上传 PDF 后立即返回，审查在后台执行
+    GET  /api/reviews/{review_id}            审查结果（进行中也可查询）
+    GET  /api/reviews/{review_id}/events     SSE 实时进度
+    GET  /api/reviews/{review_id}/references 参考文献总览
+    GET  /api/reviews/{review_id}/report     导出报告（html / json）
+    POST /api/reviews/{review_id}/findings/{finding_id}/verdicts   人工复核
     GET  /api/reviews/{review_id}/pages/{n}.png   第 n 页的图片（用于在页面上画高亮框）
 
-数据保存在 config.DATA_DIR/reviews/<review_id>/ 下：paper.pdf、result.json、pages/*.png。
+数据保存在 config.DATA_DIR/reviews/<review_id>/ 下：paper.pdf、result.json、paperdoc.json、pages/*.png。
 接口文档：启动后访问 /docs
 """
 
@@ -18,13 +23,19 @@ import json
 import re
 import uuid
 from pathlib import Path
+from typing import Literal
 
 import pymupdf
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-from . import config, convert
+from . import config, convert, storage
 from .checks import load_checks
+from .jobs import JobManager
+from .models import now_iso
+from .report import render_html
 from .review import review_pdf
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -32,6 +43,14 @@ PAGE_ZOOM = 2          # 页面图片的放大倍数：图片像素 = PDF 坐标
 MAX_UPLOAD_MB = 80
 
 app = FastAPI(title="学术论文可信性审查（demo）")
+jobs = JobManager()
+
+
+class VerdictRequest(BaseModel):
+    decision: Literal["confirmed", "rejected", "uncertain"]
+    reason: str = Field(min_length=1, max_length=1000)
+    reviewer: str = Field(min_length=1, max_length=64)
+    expected_revision: int
 
 
 def review_dir(review_id: str) -> Path:
@@ -53,8 +72,8 @@ def list_checks() -> list[dict]:
     return [{"id": c.id, "name": c.name, "description": c.description} for c in load_checks()]
 
 
-@app.post("/api/reviews")
-async def create_review(file: UploadFile = File(...)) -> dict:
+async def _prepare_upload(file: UploadFile) -> tuple[Path, str]:
+    """校验上传文件并转换成 PDF，返回 (PDF 路径, 原始文件名)。"""
     content = await file.read()
     if not content:
         raise HTTPException(400, "文件为空")
@@ -79,19 +98,38 @@ async def create_review(file: UploadFile = File(...)) -> dict:
         out_dir = tmp / f"{token}_pdf"
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
-            pdf_path = await asyncio.to_thread(convert.to_pdf, upload, out_dir)
+            return await asyncio.to_thread(convert.to_pdf, upload, out_dir), name
         except convert.ConversionError as exc:
             raise HTTPException(400, str(exc)) from exc
-    else:
-        pdf_path = upload
+    return upload, name
+
+
+@app.post("/api/reviews")
+async def create_review(file: UploadFile = File(...)) -> dict:
+    """同步审查：上传后等待全部核查完成再返回（命令行和旧前端使用）。"""
+    pdf_path, name = await _prepare_upload(file)
 
     # 审查要访问外部数据库，可能持续几十秒；放到线程里执行，避免阻塞其他请求
-    result, _doc = await asyncio.to_thread(review_pdf, pdf_path, filename=name)
+    result, doc = await asyncio.to_thread(review_pdf, pdf_path, filename=name)
     folder = config.DATA_DIR / "reviews" / result.review_id
     folder.mkdir(parents=True)
     pdf_path.replace(folder / "paper.pdf")
-    (folder / "result.json").write_text(result.model_dump_json(indent=1), encoding="utf-8")
+    result.status = "done"
+    storage.write_json(folder / "result.json", result.model_dump(mode="json"))
+    storage.write_json(folder / "paperdoc.json", doc.model_dump(mode="json"))
     return _with_counts(result.model_dump(mode="json"))
+
+
+@app.post("/api/reviews/async")
+async def create_review_async(file: UploadFile = File(...)) -> dict:
+    """异步审查：立即返回 review_id，进度通过 /events 的 SSE 推送。"""
+    pdf_path, name = await _prepare_upload(file)
+    review_id = uuid.uuid4().hex[:12]
+    folder = config.DATA_DIR / "reviews" / review_id
+    folder.mkdir(parents=True)
+    pdf_path.replace(folder / "paper.pdf")
+    jobs.submit(review_id, folder / "paper.pdf", folder, name)
+    return {"review_id": review_id, "status": "parsing"}
 
 
 @app.get("/api/reviews")
@@ -99,18 +137,130 @@ def list_reviews() -> list[dict]:
     root = config.DATA_DIR / "reviews"
     if not root.exists():
         return []
+    files = []
+    for path in root.glob("*/result.json"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
     items = []
-    for path in sorted(root.glob("*/result.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:50]:
-        data = json.loads(path.read_text(encoding="utf-8"))
+    for _, path in sorted(files, key=lambda pair: pair[0], reverse=True)[:50]:
+        try:
+            data = storage.read_json(path)
+        except (OSError, ValueError):
+            continue      # 结果正在写入或被清理：跳过这一条，不影响其他记录
         items.append({"review_id": data["review_id"], "filename": data["filename"],
-                      "created_at": data["created_at"], "counts": _with_counts(data)["counts"]})
+                      "created_at": data["created_at"], "status": data.get("status", "done"),
+                      "counts": _with_counts(data)["counts"]})
     return items
 
 
 @app.get("/api/reviews/{review_id}")
 def get_review(review_id: str) -> dict:
-    data = json.loads((review_dir(review_id) / "result.json").read_text(encoding="utf-8"))
+    data = storage.read_json(review_dir(review_id) / "result.json")
     return _with_counts(data)
+
+
+@app.get("/api/reviews/{review_id}/events")
+def review_events(review_id: str, since: int = 0) -> StreamingResponse:
+    """SSE 进度：status、parsed、check_done、check_failed、done、failed。"""
+    folder = review_dir(review_id)
+    data = storage.read_json(folder / "result.json")
+
+    async def stream():
+        if not jobs.known(review_id):
+            # 服务重启后任务已不在内存：已完成的告知结果，进行中的告知中断
+            status = data.get("status", "done")
+            if status in ("parsing", "checking"):
+                yield _sse("failed", {"error": "服务重启，审查已中断，请重新上传。"})
+                return
+            yield _sse("status", {"status": status, "message": _status_message(status)})
+            yield _sse(status, {"counts": _with_counts(data)["counts"], "error": data.get("error", "")})
+            return
+        seq = since
+        while True:
+            events = await asyncio.to_thread(jobs.events_since, review_id, seq, 15.0)
+            if not events:
+                yield ": keep-alive\n\n"
+                continue
+            for event in events:
+                seq = event["seq"] + 1
+                yield _sse(event["type"], event)
+                if event["type"] in ("done", "failed"):
+                    return
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/reviews/{review_id}/doc")
+def review_doc(review_id: str) -> dict:
+    """解析结果的精简版：题名、页数、参考文献、图、表；不返回逐行文本。"""
+    folder = review_dir(review_id)
+    path = folder / "paperdoc.json"
+    if not path.exists():
+        raise HTTPException(404, "解析结果尚未生成，请等待审查开始")
+    data = storage.read_json(path)
+    return {"filename": data.get("filename", ""), "title": data.get("title", ""),
+            "page_count": data.get("page_count", 0), "references": data.get("references", []),
+            "figures": [{"label": f.get("label"), "caption": f.get("caption"), "page": (f.get("location") or {}).get("page")}
+                        for f in data.get("figures", [])],
+            "tables": [{"label": t.get("label"), "caption": t.get("caption"), "page": t.get("page")}
+                       for t in data.get("tables", [])]}
+
+
+@app.get("/api/reviews/{review_id}/references")
+def review_references(review_id: str) -> dict:
+    """参考文献总览：每条文献 + 两个参考文献核查项的结果。"""
+    folder = review_dir(review_id)
+    data = storage.read_json(folder / "result.json")
+    doc_path = folder / "paperdoc.json"
+    refs = storage.read_json(doc_path).get("references", []) if doc_path.exists() else []
+    related: dict[str, list[dict]] = {}
+    for finding in data.get("findings", []):
+        label = finding.get("ref_label") or ""
+        if label and finding.get("check_id") in ("reference_existence", "citation_metadata"):
+            related.setdefault(label, []).append(finding)
+
+    existence = next((c for c in data.get("checks", []) if c.get("check_id") == "reference_existence"), None)
+    rows = []
+    for ref in refs:
+        findings = related.get(str(ref.get("label", "")), [])
+        if findings:
+            status = findings[0].get("status", "")
+        elif existence and existence.get("status") == "done":
+            status = "verified"
+        else:
+            status = "unknown"
+        rows.append({"reference": ref, "status": status, "findings": findings})
+    return {"references": rows, "note": "" if doc_path.exists() else "这篇论文还没有保存解析结果，请重新审查。"}
+
+
+@app.get("/api/reviews/{review_id}/report")
+def review_report(review_id: str, format: Literal["html", "json"] = "html") -> Response:
+    data = storage.read_json(review_dir(review_id) / "result.json")
+    if format == "json":
+        return Response(json.dumps(data, ensure_ascii=False, indent=2), media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="review_{review_id}.json"'})
+    return HTMLResponse(render_html(data))
+
+
+@app.post("/api/reviews/{review_id}/findings/{finding_id}/verdicts")
+def add_verdict(review_id: str, finding_id: str, body: VerdictRequest) -> dict:
+    """追加人工复核意见；expected_revision 与当前版本不一致时拒绝，防止多人同时修改互相覆盖。"""
+    folder = review_dir(review_id)
+    data = storage.read_json(folder / "result.json")
+    if body.expected_revision != data.get("verdict_revision", 0):
+        raise HTTPException(409, "结果已有新的复核记录，请刷新后重试")
+    if not any(f.get("id") == finding_id for f in data.get("findings", [])):
+        raise HTTPException(404, f"发现项不存在：{finding_id}")
+    revision = data.get("verdict_revision", 0) + 1
+    verdict = {"finding_id": finding_id, "decision": body.decision, "reason": body.reason.strip(),
+               "reviewer": body.reviewer.strip(), "created_at": now_iso(), "revision": revision}
+    data["verdict_revision"] = revision
+    data.setdefault("verdicts", []).append(verdict)
+    storage.write_json(folder / "result.json", data)
+    return {"verdict_revision": revision, "verdicts": data["verdicts"]}
 
 
 @app.get("/api/reviews/{review_id}/pages/{page}.png")
@@ -131,3 +281,18 @@ def _with_counts(data: dict) -> dict:
     for f in data.get("findings", []):
         counts[f["status"]] = counts.get(f["status"], 0) + 1
     return {**data, "counts": counts, "page_zoom": PAGE_ZOOM}
+
+
+def _status_message(status: str) -> str:
+    return {"parsing": "正在解析文档", "checking": "正在运行核查项",
+            "done": "审查完成", "failed": "审查失败"}.get(status, status)
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+# React 工作台构建产物（frontend/dist）。没有构建时继续使用静态页。
+WORKBENCH_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if WORKBENCH_DIST.exists():
+    app.mount("/workbench", StaticFiles(directory=WORKBENCH_DIST, html=True), name="workbench")

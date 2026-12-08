@@ -1,0 +1,325 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, subscribeEvents } from "../api";
+import type { CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
+import { SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
+import PageViewer from "../components/PageViewer";
+import ReferencesTable from "../components/ReferencesTable";
+import VerdictForm from "../components/VerdictForm";
+
+export default function ReviewPage({ reviewId }: { reviewId: string }) {
+  const [review, setReview] = useState<ReviewResult | null>(null);
+  const [doc, setDoc] = useState<ReviewDoc | null>(null);
+  const [error, setError] = useState("");
+  const [progress, setProgress] = useState("正在读取审查结果……");
+  const [tab, setTab] = useState<"findings" | "references" | "info">("findings");
+  const [statusFilter, setStatusFilter] = useState<Set<Status>>(new Set(STATUS_ORDER));
+  const [checkFilter, setCheckFilter] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await api.review(reviewId);
+      setReview(result);
+      if (result.status === "done" || result.status === "failed") {
+        api.doc(reviewId).then(setDoc).catch(() => undefined);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, [reviewId]);
+
+  useEffect(() => {
+    setReview(null);
+    setDoc(null);
+    setSelectedId(null);
+    setError("");
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!review || review.status === "done" || review.status === "failed") return;
+    setProgress("正在连接审查任务……");
+    return subscribeEvents(reviewId, (event) => {
+      if (event.type === "status") setProgress(String(event.message ?? event.status ?? ""));
+      if (event.type === "parsed") {
+        setProgress(`已解析 ${event.pages} 页、${event.references} 条参考文献、${event.figures} 张图、${event.tables} 张表，正在核查……`);
+      }
+      if (event.type === "check_done") {
+        const check = event.check as CheckRun;
+        setProgress(`已完成：${check.name}`);
+        load();
+      }
+      if (event.type === "check_failed") {
+        const check = event.check as CheckRun;
+        setProgress(`核查项「${check.name}」出错，继续执行其他项……`);
+        load();
+      }
+      if (event.type === "done") load();
+      if (event.type === "failed") {
+        setProgress(`审查失败：${String(event.error ?? "未知错误")}`);
+        load();
+      }
+    });
+  }, [reviewId, review?.status, load]);
+
+  const ordered = useMemo(() => {
+    if (!review) return [];
+    return STATUS_ORDER.flatMap((status) => review.findings.filter((finding) => finding.status === status));
+  }, [review]);
+
+  useEffect(() => {
+    if (selectedId || ordered.length === 0) return;
+    setSelectedId(ordered[0].id);
+  }, [ordered, selectedId]);
+
+  if (error) {
+    return (
+      <main className="centered">
+        <h1>无法打开这次审查</h1>
+        <p className="error">{error}</p>
+        <a href="#/">返回首页</a>
+      </main>
+    );
+  }
+  if (!review) {
+    return <main className="centered muted">正在读取审查结果……</main>;
+  }
+
+  const finished = review.status === "done" || review.status === "failed";
+  const selected = review.findings.find((finding) => finding.id === selectedId) ?? null;
+  const visible = ordered.filter((finding) =>
+    statusFilter.has(finding.status) && (!checkFilter || finding.check_id === checkFilter));
+
+  const toggleStatus = (status: Status) => {
+    setStatusFilter((previous) => {
+      const next = new Set(previous);
+      if (next.has(status)) next.delete(status);
+      else next.add(status);
+      return next;
+    });
+  };
+
+  return (
+    <main className="review">
+      <header className="review-head">
+        <div>
+          <h1>{doc?.title || review.filename}</h1>
+          <p className="muted">
+            {review.filename}，{formatDate(review.created_at)} 提交
+            {doc ? `，共 ${doc.page_count} 页` : ""}
+          </p>
+        </div>
+        <div className="review-actions">
+          {finished && (
+            <>
+              <a className="button" href={api.reportUrl(review.review_id)} target="_blank" rel="noreferrer">HTML 报告</a>
+              <a className="button" href={api.reportUrl(review.review_id, "json")}>导出 JSON</a>
+            </>
+          )}
+        </div>
+      </header>
+
+      {!finished ? (
+        <section className="progress">
+          <div className="progress-bar"><span /></div>
+          <p>{progress}</p>
+          <p className="muted">{review.checks.length} 个核查项已完成</p>
+        </section>
+      ) : review.status === "failed" ? (
+        <section className="panel error-panel">
+          <h2>审查失败</h2>
+          <p>{review.error}</p>
+        </section>
+      ) : (
+        <>
+          <div className="status-strip" role="group" aria-label="按结论类型筛选">
+            {STATUS_ORDER.map((status) => (
+              <button
+                key={status}
+                type="button"
+                className="status-chip"
+                aria-pressed={statusFilter.has(status)}
+                disabled={!review.counts[status]}
+                style={{ ["--chip-color" as string]: STATUS_META[status].color }}
+                title={STATUS_META[status].hint}
+                onClick={() => toggleStatus(status)}
+              >
+                {STATUS_META[status].label}
+                <strong>{review.counts[status] ?? 0}</strong>
+              </button>
+            ))}
+          </div>
+
+          <nav className="tabs">
+            <button type="button" className={tab === "findings" ? "current" : ""} onClick={() => setTab("findings")}>
+              发现项 {review.findings.length}
+            </button>
+            <button type="button" className={tab === "references" ? "current" : ""} onClick={() => setTab("references")}>
+              参考文献 {doc ? doc.references.length : ""}
+            </button>
+            <button type="button" className={tab === "info" ? "current" : ""} onClick={() => setTab("info")}>
+              审查信息
+            </button>
+          </nav>
+
+          {tab === "findings" && (
+            <div className="workbench">
+              <nav className="rail" aria-label="按核查项筛选">
+                <RailItem
+                  label="全部核查项"
+                  count={ordered.filter((finding) => statusFilter.has(finding.status)).length}
+                  current={checkFilter === null}
+                  onClick={() => setCheckFilter(null)}
+                />
+                {review.checks.map((check) => (
+                  <RailItem
+                    key={check.check_id}
+                    label={check.name}
+                    note={check.status === "failed" ? "运行出错" : undefined}
+                    count={ordered.filter((finding) => finding.check_id === check.check_id && statusFilter.has(finding.status)).length}
+                    current={checkFilter === check.check_id}
+                    onClick={() => setCheckFilter(check.check_id)}
+                  />
+                ))}
+              </nav>
+
+              <aside className="finding-list" aria-label="发现项">
+                {visible.length === 0 && <p className="muted pad">当前筛选下没有发现项。</p>}
+                {visible.map((finding, index) => (
+                  <button
+                    key={finding.id}
+                    type="button"
+                    className={`finding-row ${selectedId === finding.id ? "selected" : ""}`}
+                    style={{ ["--row-color" as string]: STATUS_META[finding.status].color }}
+                    onClick={() => setSelectedId(finding.id)}
+                  >
+                    <span className="finding-index">{index + 1}</span>
+                    <span>
+                      <strong>{finding.title}</strong>
+                      <small>
+                        {STATUS_META[finding.status].label}
+                        {finding.location ? ` · 第 ${finding.location.page} 页` : ""}
+                      </small>
+                    </span>
+                  </button>
+                ))}
+              </aside>
+
+              <section className="finding-content">
+                {selected ? (
+                  <>
+                    <FindingDetail
+                      review={review}
+                      finding={selected}
+                      onSaved={(revision, verdicts) => {
+                        setReview((previous) => previous ? { ...previous, verdict_revision: revision, verdicts } : previous);
+                      }}
+                    />
+                    <PageViewer
+                      reviewId={review.review_id}
+                      location={selected.location}
+                      status={selected.status}
+                      pageZoom={review.page_zoom ?? 2}
+                    />
+                  </>
+                ) : (
+                  <p className="muted pad">选择左侧的发现项查看详情。</p>
+                )}
+              </section>
+            </div>
+          )}
+
+          {tab === "references" && (
+            <section className="panel page-pad">
+              <ReferencesTable
+                reviewId={review.review_id}
+                onSelectFinding={(id) => {
+                  setSelectedId(id);
+                  setTab("findings");
+                }}
+              />
+            </section>
+          )}
+
+          {tab === "info" && (
+            <section className="panel page-pad info">
+              <h2>核查项</h2>
+              <table>
+                <thead><tr><th>核查项</th><th>状态</th><th>结果</th></tr></thead>
+                <tbody>
+                  {review.checks.map((check) => (
+                    <tr key={check.check_id}>
+                      <td>{check.name}</td>
+                      <td>{check.status === "done" ? "完成" : check.status === "failed" ? "出错" : "未实现"}</td>
+                      <td>{check.error || check.summary}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <h2>运行环境</h2>
+              <dl>
+                {Object.entries(review.environment ?? {}).map(([key, value]) => (
+                  <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>
+                ))}
+              </dl>
+              <p className="muted">本系统的结论用于辅助人工审查。“待核实”不等于文献不存在，“疑似”类结论需人工复核。</p>
+            </section>
+          )}
+        </>
+      )}
+    </main>
+  );
+}
+
+function FindingDetail({ review, finding, onSaved }: {
+  review: ReviewResult;
+  finding: Finding;
+  onSaved: (revision: number, verdicts: Verdict[]) => void;
+}) {
+  const meta = STATUS_META[finding.status];
+  return (
+    <article className="detail">
+      <div className="detail-head">
+        <span className="tag" style={{ background: meta.color }}>{meta.label}</span>
+        <span className="tag light">{SEVERITY_LABEL[finding.severity] ?? finding.severity}</span>
+        {finding.location && <span className="tag light">第 {finding.location.page} 页</span>}
+      </div>
+      <h2>{finding.title}</h2>
+      {finding.message && <p>{finding.message}</p>}
+      {finding.location?.quote && <blockquote>{finding.location.quote}</blockquote>}
+      {finding.computation && <pre>{finding.computation}</pre>}
+      {finding.evidence.map((evidence, index) => (
+        <p className="evidence" key={index}>
+          <span className="muted">{evidence.label}：</span>
+          {evidence.text}
+          {evidence.url && <a href={evidence.url} target="_blank" rel="noreferrer"> 查看记录</a>}
+        </p>
+      ))}
+      <VerdictForm
+        reviewId={review.review_id}
+        finding={finding}
+        revision={review.verdict_revision}
+        verdicts={review.verdicts}
+        onSaved={onSaved}
+      />
+    </article>
+  );
+}
+
+function RailItem({ label, note, count, current, onClick }: {
+  label: string;
+  note?: string;
+  count: number;
+  current: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className="rail-item" aria-current={current} onClick={onClick}>
+      <span>
+        {label}
+        {note && <small>{note}</small>}
+      </span>
+      <span className="rail-count">{count}</span>
+    </button>
+  );
+}

@@ -4,14 +4,26 @@
     PA_DATA_DIR         上传文件和审查结果的存放目录，默认 ./data
     PA_OFFLINE          设为 1 时不访问外部文献数据库
     PA_CROSSREF_MAILTO  联系邮箱，填写后 Crossref 限流更宽松
+    PA_EXTRA_SOURCES    Crossref 之外的文献来源，逗号分隔（openalex、semantic_scholar、arxiv、dblp），默认不启用
+    PA_OPENALEX_API_KEY        OpenAlex 的 API key（2026 年 2 月起必需）
+    PA_SEMANTIC_SCHOLAR_API_KEY Semantic Scholar 的 API key（可选，提高限速）
     PA_FORENSICS_URL    AI 图像识别接口地址
     PA_FORENSICS_TOKEN  AI 图像识别接口令牌
+    PA_GROBID_URL       GROBID 服务地址（可选，用于增强参考文献字段）
+    PA_MINERU_CMD       MinerU 命令（可选，用于补全没有单元格的表格）
+    PA_LLM_BASE_URL     OpenAI 兼容接口地址（可选）
+    PA_LLM_API_KEY      大模型 API key
+    PA_LLM_MODEL        模型名，配置后启用大模型兜底
+    PA_CONFIG_DIR       YAML 配置目录，默认 ./config
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 
 def _load_dotenv(path: Path = Path(".env")) -> None:
@@ -28,12 +40,31 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
 _load_dotenv()
 
 DATA_DIR = Path(os.environ.get("PA_DATA_DIR", "data"))
+CONFIG_DIR = Path(os.environ.get("PA_CONFIG_DIR", "config"))
 OFFLINE = os.environ.get("PA_OFFLINE", "0") == "1"
 CROSSREF_MAILTO = os.environ.get("PA_CROSSREF_MAILTO", "")
+EXTRA_SOURCES = {name.strip().lower() for name in os.environ.get("PA_EXTRA_SOURCES", "").split(",") if name.strip()}
+OPENALEX_API_KEY = os.environ.get("PA_OPENALEX_API_KEY", "")
+SEMANTIC_SCHOLAR_API_KEY = os.environ.get("PA_SEMANTIC_SCHOLAR_API_KEY", "")
 FORENSICS_URL = os.environ.get("PA_FORENSICS_URL", "")
 FORENSICS_TOKEN = os.environ.get("PA_FORENSICS_TOKEN", "")
+GROBID_URL = os.environ.get("PA_GROBID_URL", "")
+MINERU_CMD = os.environ.get("PA_MINERU_CMD", "")
+LLM_BASE_URL = os.environ.get("PA_LLM_BASE_URL", "")
+LLM_API_KEY = os.environ.get("PA_LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("PA_LLM_MODEL", "")
+LLM_MAX_CALLS = int(os.environ.get("PA_LLM_MAX_CALLS", "200"))
+
+
+def load_yaml(name: str, config_dir: Path | None = None) -> dict[str, Any]:
+    """读取 config/ 下的 YAML；文件不存在或内容为空时返回空字典。"""
+    path = (config_dir or CONFIG_DIR) / name
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
 
 # 各核查项的参数，覆盖核查项类里的 default_config。键是核查项 id。
-CHECK_CONFIG: dict[str, dict] = {
-    # "ai_image": {"suspect_threshold": 0.7},
-}
+# 优先写 config/checks.yaml，便于不改代码调整阈值。
+CHECK_CONFIG: dict[str, dict] = dict((load_yaml("checks.yaml").get("checks") or {}))

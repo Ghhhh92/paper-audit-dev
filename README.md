@@ -1,6 +1,7 @@
 # 学术论文可信性审查系统（最小可运行版）
 
 上传 PDF 或 Word（.docx/.doc）论文，系统解析全文，逐项核查，并在原文页面上标出每个问题的位置。
+提供经典静态页（`/`）和 React 工作台（`/workbench/`），支持后台任务进度、参考文献总览、人工复核和报告导出。
 
 当前状态：框架、PDF 解析、网页、命令行和六项核查均已完成；任务卡 T1–T8 已全部实现并通过测试。
 第三阶段：在真实中英文论文上批量测试并修复了一批误报（见 `tests/test_real_papers.py`）；评测工具 T15–T17 已完成。
@@ -15,8 +16,8 @@
 |---|---|
 | 文中编号对应 | 已实现：文献编号、图号、表号、子图号、公式号 |
 | 数值计算准确性 | 已实现：占比、百分点/相对变化、合计、表格合计 |
-| 参考文献真实性 | 已实现（Crossref + doi.org）；中文文献和图书、学位论文等 Crossref 收录很少的类型标为“无法判断” |
-| 引用信息准确性 | 已实现 |
+| 参考文献真实性 | 已实现（Crossref + DataCite + doi.org，arXiv 编号优先；可选 OpenAlex、Semantic Scholar、DBLP）；中文文献和图书、学位论文等收录很少的类型标为“无法判断” |
+| 引用信息准确性 | 已实现（核对题名、作者、年份、来源、页码、DOI） |
 | 图片是否疑似 AI 生成 | 已实现（接口未配置时返回无法评估） |
 | 实验结果前后一致性 | 已实现 |
 
@@ -27,11 +28,14 @@
 ```bash
 pip install -r requirements.txt
 
-# 测试：应显示 254 passed
+# 测试：应显示 267 passed
 pytest
 
-# 网页版：浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
+# 网页版：浏览器打开 http://127.0.0.1:8000（经典页）或 /workbench/（React 工作台）
 python -m paper_audit
+
+# 构建 React 工作台（可选；需要 Node 20+）
+cd frontend && npm ci && npm run build && cd ..
 
 # 命令行
 python -m paper_audit.cli tests/fixtures/sample_paper.pdf --offline
@@ -55,6 +59,17 @@ python -m paper_audit.regress compare corpus/snapshots/基线.json corpus/snapsh
 ```
 
 快照和对比报告放在 `corpus/snapshots/`、`corpus/diff*.md`，已在 `.gitignore` 中排除。
+
+### Docker
+
+```bash
+docker build -t paper-audit .
+docker run --rm -p 8000:8000 -v "$PWD/data:/app/data" paper-audit
+```
+
+镜像会构建 React 工作台并挂载到 `/workbench/`；上传的论文和审查结果保存在挂载的 `data/` 目录。
+
+接口说明见 [docs/api.md](docs/api.md)，启动后也可访问 `/docs`。
 
 ## 公开论文语料
 
@@ -121,9 +136,22 @@ TRAE_GUIDE.md    开发说明书（任务卡）
 PA_DATA_DIR=data                  # 上传文件和结果的存放目录
 PA_OFFLINE=0                      # 1 表示不访问外部文献数据库
 PA_CROSSREF_MAILTO=you@example.com   # 填写后 Crossref 限流更宽松（T5 起使用）
+PA_EXTRA_SOURCES=                 # Crossref 之外的来源，逗号分隔：openalex,semantic_scholar,arxiv,dblp
+PA_OPENALEX_API_KEY=              # OpenAlex 的 API key（2026 年 2 月起必需）
+PA_SEMANTIC_SCHOLAR_API_KEY=      # 可选，提高 Semantic Scholar 的限速
 PA_FORENSICS_URL=                 # AI 图像识别接口地址（T7 起使用）
 PA_FORENSICS_TOKEN=
+PA_CONFIG_DIR=config              # YAML 配置目录
+PA_GROBID_URL=                    # 可选：GROBID 服务地址，用于增强参考文献字段
+PA_MINERU_CMD=                    # 可选：MinerU 命令，用于补全没有单元格的表格
+PA_LLM_BASE_URL=                  # 可选：OpenAI 兼容接口地址
+PA_LLM_API_KEY=
+PA_LLM_MODEL=                     # 配置后启用大模型兜底
+PA_LLM_MAX_CALLS=200
 ```
+
+`config/checks.yaml` 配置核查项阈值和并发数；`config/forensics.yaml` 配置图像识别接口的请求/响应字段映射。
+GROBID/MinerU 在解析完成后做增强，不修改 `paper_audit/parser/` 的解析规则。
 
 论文全文只在本机处理；查询外部数据库时只发送参考文献的题名、作者、DOI。
 

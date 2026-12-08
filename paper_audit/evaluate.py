@@ -18,13 +18,13 @@ from typing import Any
 
 from .cache import parse_cached
 from .checks import Services
-from .parser import parse_pdf
-from .review import default_services, run_checks
+from .review import default_services, parse_document, run_checks
 
 SUMMARY_FIELDS = [
     "file", "pages", "seconds", "sentences", "abstract_sentences", "headings", "references",
     "citations", "max_citation_label", "figures", "tables", "equations",
-    "confirmed", "suspected", "to_verify", "advisory", "not_assessable", "error", "anomalies",
+    "confirmed", "suspected", "to_verify", "advisory", "not_assessable", "enhancements",
+    "error", "anomalies",
 ]
 
 
@@ -49,15 +49,20 @@ def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = Non
     path = Path(path_text)
     started = time.perf_counter()
     row = _empty_row(path.name)
+    services = default_services(path) if online else Services(pdf_path=path)
     try:
-        doc = parse_cached(path, Path(cache_dir_text)) if cache_dir_text else parse_pdf(path)
-        services = default_services(path) if online else Services(pdf_path=path)
+        if cache_dir_text:
+            doc = parse_cached(path, Path(cache_dir_text))
+            notes = {}
+        else:
+            doc, notes = parse_document(path, http=services.http)
         try:
             runs, findings = run_checks(doc, services)
         finally:
-            if online and services.http is not None:
+            if services.http is not None:
                 services.http.close()
 
+        row["enhancements"] = "；".join(f"{key}: {value}" for key, value in notes.items())
         row.update({
             "pages": doc.page_count,
             "sentences": len(doc.sentences),
@@ -91,8 +96,10 @@ def _evaluate_one(path_text: str, online: bool, cache_dir_text: str | None = Non
 
 
 def _empty_row(filename: str) -> dict[str, Any]:
-    row: dict[str, Any] = {key: 0 for key in SUMMARY_FIELDS if key not in {"file", "seconds", "error", "anomalies"}}
-    row.update({"file": filename, "seconds": 0.0, "error": "", "anomalies": [], "findings": []})
+    row: dict[str, Any] = {key: 0 for key in SUMMARY_FIELDS
+                           if key not in {"file", "seconds", "error", "anomalies", "enhancements"}}
+    row.update({"file": filename, "seconds": 0.0, "enhancements": "", "error": "", "anomalies": [],
+                "findings": []})
     return row
 
 

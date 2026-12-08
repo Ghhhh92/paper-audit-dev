@@ -5,6 +5,7 @@ opentelemetry-api<1.46    # fastapi 0.165 在 opentelemetry-api 1.46 下请求�
 uvicorn>=0.29        # Web 服务器
 python-multipart>=0.0.9   # 文件上传
 httpx>=0.27          # 访问外部接口（Crossref 等，任务 T5 起使用）
+pyyaml>=6            # 读取 config/*.yaml（核查项阈值、图像识别字段映射）
 
 # 开发依赖
 pytest>=8

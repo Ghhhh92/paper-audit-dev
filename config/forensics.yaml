@@ -1,0 +1,20 @@
+# AI 图像识别接口的字段映射。接口返回格式变化时只改这里，不改代码。
+# mode: http 使用 PA_FORENSICS_URL；none 表示未配置；mock 仅用于测试。
+mode: http
+auth_header: Authorization
+auth_prefix: "Bearer "
+timeout: 60
+
+request:
+  mode: multipart          # multipart 或 json_base64
+  file_field: file
+  image_field: image
+  extra_fields: {}
+
+response:
+  score_path: score        # 支持点号路径，如 data.result.0.score
+  score_scale: 1           # 分数满值，如接口给 0-100 则填 100
+  score_means: ai_probability   # ai_probability 或 real_probability
+  label_path: label
+  heatmap_path: heatmap
+  model_version_path: model_version

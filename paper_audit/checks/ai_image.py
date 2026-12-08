@@ -45,7 +45,8 @@ class AiImageCheck(Check):
                 applicable += 1
                 png = page.get_pixmap(clip=image_box, dpi=150).tobytes("png")
                 try:
-                    score = float(client.detect(png))
+                    result = client.analyze(png) if hasattr(client, "analyze") else None
+                    score = float(result.score) if result is not None else float(client.detect(png))
                 except Exception as exc:  # 单张图失败不影响其他图
                     findings.append(self.finding(
                         Status.NOT_ASSESSABLE, "forensics_error", f"图 {fig.label} 检测失败",
@@ -55,6 +56,12 @@ class AiImageCheck(Check):
                     ))
                     continue
                 sent += 1
+                details = {"score": round(score, 4), "threshold": threshold}
+                if result is not None:
+                    details.update({k: v for k, v in {
+                        "label": result.label, "model_version": result.model_version,
+                        "heatmap_png": result.heatmap_png,
+                    }.items() if v})
                 if score >= threshold:
                     suspected += 1
                     findings.append(self.finding(
@@ -63,6 +70,7 @@ class AiImageCheck(Check):
                         message="检测分数只表示可能性，请结合原始数据人工复核。",
                         location=Location(page=fig.location.page, bboxes=[image_box], quote=fig.caption[:200]),
                         computation=f"检测分数 {score:.2f}（阈值 {threshold:.2f}）",
+                        details={"forensics": details},
                     ))
 
         summary = f"共 {len(figures)} 个图，适用检测 {applicable} 个，疑似 {suspected} 个。"

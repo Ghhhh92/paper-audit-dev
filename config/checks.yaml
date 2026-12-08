@@ -1,0 +1,9 @@
+# 核查项配置：键是核查项 id，值会合并到该类自己的 default_config 上。
+# 修改后重启后端生效；不需要调整时保持注释即可。
+checks:
+  ai_image:
+    suspect_threshold: 0.7
+  reference_existence:
+    workers: 4
+  citation_metadata:
+    workers: 4

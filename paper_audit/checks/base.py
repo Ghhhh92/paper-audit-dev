@@ -40,6 +40,7 @@ class Services:
     http: Optional[httpx.Client] = None            # 访问外部文献数据库（离线模式下为 None）
     forensics: Optional[ForensicsClient] = None    # AI 图像识别接口
     pdf_path: Optional[Path] = None                # 原始 PDF，需要取图片时使用
+    llm: Optional[Any] = None                      # 可选的大模型客户端（未配置时为 None）
 
 
 @dataclass
@@ -75,12 +76,13 @@ class Check:
 
     def finding(self, status: Status, reason_code: str, title: str, *, severity: Severity = Severity.MINOR,
                 message: str = "", location: Optional[Location] = None, evidence: Optional[list[Evidence]] = None,
-                computation: str = "") -> Finding:
+                computation: str = "", ref_label: str = "", details: Optional[dict] = None) -> Finding:
         """生成一条发现项，id 自动编号为 “<核查项 id>-<序号>”。"""
         self._count += 1
         return Finding(id=f"{self.id}-{self._count}", check_id=self.id, status=status, severity=severity,
                        reason_code=reason_code, title=title, message=message, location=location,
-                       evidence=evidence or [], computation=computation)
+                       evidence=evidence or [], computation=computation, ref_label=ref_label,
+                       details=details or {})
 
     def not_assessable(self, reason_code: str, title: str, message: str = "") -> CheckOutcome:
         """条件不满足、无法判断时返回“无法评估”（产生一条发现项，提醒人工处理）。"""

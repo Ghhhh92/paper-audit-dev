@@ -17,7 +17,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 应显示 254 passed
+   pytest                       # 应显示 267 passed
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -1088,6 +1088,11 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 第四轮真实论文修复（雷达学报 [22]–[28] 丢失、解析 100 秒、表格漏识别、双行页眉、脚注引用、附录图表等） | ✅ | 2026-12-04 | 测试见 tests/test_real_radar_paper.py、tests/test_round4_rules.py |
 | T18 回归对比工具 | ✅ | 2026-12-06 | |
 | T19 评测报告中的表格与耗时异常 | ✅ | 2026-12-06 | |
+| 多源文献核验（DataCite、arXiv 编号、OpenAlex/S2/DBLP 可选） | ✅ | 2026-12-08 | 新增 paper_audit/sources/；测试见 tests/test_sources.py |
+| Web 工作台增强（后台任务、SSE 进度、参考文献总览、人工复核、HTML 报告） | ✅ | 2026-12-08 | 新增 jobs.py、storage.py、report.py；测试见 tests/test_workbench.py |
+| YAML 配置、可选 LLM、图像识别字段映射、GROBID/MinerU 后处理 | ✅ | 2026-12-08 | 新增 config/、llm.py、enrich.py；不改 parser/；测试见 tests/test_phase3.py |
+| React 工作台（上传、进度、发现项、原文高亮、参考文献、人工复核、报告） | ✅ | 2026-12-08 | frontend/，构建后挂载 /workbench/ |
+| CI、Docker、pyproject、API 文档、评测适配 | ✅ | 2026-12-08 | .github/workflows/ci.yml、Dockerfile、pyproject.toml、docs/api.md |
 | 第五轮真实论文评测（18 篇）与核查规则误报修复 | ✅ | 2026-12-06 | 测试见 tests/test_round5_rules.py；解析器待修问题见 docs/bug-round5-corpus.md |
 | 第五轮解析器改进（A1–A5、原文证据复核、审稿版行号等，PARSER_VERSION 5） | ✅ | 2026-12-06 | 分支 round5-parser；说明与评测结果见 docs/parser-round5-report.md；测试见 tests/test_round5_parser.py |
 | 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 15） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 12 篇复评；测试 254 条 |

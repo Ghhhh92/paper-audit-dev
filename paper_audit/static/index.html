@@ -66,11 +66,38 @@
   .recent { list-style: none; padding: 0; margin: 0; }
   .recent li { padding: 6px 0; border-bottom: 1px dashed var(--rule); }
   .recent a { color: var(--primary); }
+
+  .progress { margin-top: 14px; padding: 12px 16px; background: #fff; border: 1px solid var(--rule); border-radius: 4px; }
+  .progress .bar { height: 4px; background: #e6eaee; border-radius: 2px; overflow: hidden; margin-bottom: 8px; }
+  .progress .bar span { display: block; height: 100%; width: 30%; background: var(--primary); animation: slide 1.4s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  .actions a, .actions button { padding: 5px 10px; border: 1px solid var(--rule); border-radius: 4px; background: #fff; color: var(--primary); text-decoration: none; font: inherit; }
+  .actions a:hover, .actions button:hover { background: var(--bg); }
+
+  .refs { margin-top: 18px; overflow-x: auto; }
+  .refs table { width: 100%; border-collapse: collapse; background: #fff; }
+  .refs th, .refs td { border-bottom: 1px solid #eef1f4; padding: 7px 10px; text-align: left; vertical-align: top; }
+  .refs th { background: #eef1f4; font-weight: 600; white-space: nowrap; }
+  .refs .ok { color: #0e7c7b; }
+  .refs .muted { color: var(--ink-2); }
+
+  .verdict-box { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--rule); }
+  .verdict-box .title { font-weight: 600; margin-bottom: 6px; }
+  .verdict-item { padding: 4px 0; color: var(--ink-2); }
+  .verdict-form { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .verdict-form input { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 4px; font: inherit; }
+  .verdict-form input[name="reason"] { flex: 1 1 220px; }
+  .verdict-form input[name="reviewer"] { width: 110px; }
+  .verdict-form button { padding: 5px 10px; border: 1px solid var(--rule); border-radius: 4px; background: #fff; color: var(--ink); }
+  .verdict-form button:hover { background: var(--bg); }
+  .verdict-msg { color: var(--ink-2); margin-left: 4px; align-self: center; }
+  .verdict-msg.error { color: var(--confirmed); }
   @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
-<header><strong>论文可信性审查</strong><span>演示版</span></header>
+<header><strong>论文可信性审查</strong><span>演示版</span><a href="/workbench/" style="margin-left:auto;color:var(--primary)">React 工作台</a></header>
 <main>
   <section id="start">
     <h1>审查一篇论文</h1>
@@ -80,6 +107,10 @@
       <button class="primary" id="submit" type="submit">开始审查</button>
       <span id="message" role="status"></span>
     </form>
+    <div class="progress" id="progress" hidden>
+      <div class="bar"><span></span></div>
+      <div id="progress-text">正在上传……</div>
+    </div>
     <h2>审查记录</h2>
     <ul class="recent" id="recent"><li class="empty">还没有审查记录</li></ul>
   </section>
@@ -87,7 +118,14 @@
   <section id="result" hidden>
     <div class="result-head">
       <div><h1 id="filename"></h1><div id="meta" class="lead" style="margin:0"></div></div>
-      <div class="counts" id="counts"></div>
+      <div>
+        <div class="counts" id="counts"></div>
+        <div class="actions" style="margin-top:8px;justify-content:flex-end">
+          <button id="show-refs" type="button">参考文献</button>
+          <a id="report-link" href="#" target="_blank" rel="noreferrer">HTML 报告</a>
+          <a id="json-link" href="#">导出 JSON</a>
+        </div>
+      </div>
     </div>
     <div class="grid">
       <div>
@@ -100,6 +138,10 @@
         <div class="desk" id="desk"></div>
       </div>
     </div>
+    <section id="references" hidden>
+      <h2>参考文献</h2>
+      <div class="panel refs" id="refs-table"></div>
+    </section>
   </section>
 </main>
 
@@ -107,8 +149,10 @@
 const STATUS = {
   confirmed: "确认问题", suspected: "疑似问题", to_verify: "待核实", advisory: "提示", not_assessable: "无法评估",
 };
+const DECISION = { confirmed: "确认问题成立", rejected: "误报", uncertain: "暂无法判断" };
 const $ = (id) => document.getElementById(id);
 let current = null;   // 当前显示的审查结果
+let source = null;    // 当前的 SSE 连接
 
 // 用 textContent 填充文字，避免论文内容被当作 HTML
 function el(tag, attrs = {}, ...children) {
@@ -126,18 +170,30 @@ $("form").onsubmit = async (e) => {
   if (!file) return;
   $("submit").disabled = true;
   $("message").className = "";
-  $("message").textContent = "正在审查，请稍候……";
+  $("message").textContent = "";
+  $("progress").hidden = false;
+  $("progress-text").textContent = "正在上传……";
   try {
     const form = new FormData();
     form.append("file", file);
-    const resp = await fetch("/api/reviews", { method: "POST", body: form });
+    const resp = await fetch("/api/reviews/async", { method: "POST", body: form });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || resp.statusText);
-    $("message").textContent = "";
+    current = null;
     location.hash = data.review_id;
-    show(data);
+    $("result").hidden = false;
+    $("filename").textContent = file.name;
+    $("meta").textContent = "正在审查……";
+    $("counts").replaceChildren();
+    $("checks").replaceChildren();
+    $("findings").replaceChildren();
+    $("references").hidden = true;
+    $("detail").replaceChildren(el("span", { style: "color:var(--ink-2)" }, "审查完成后可查看说明和原文位置。"));
+    $("desk").replaceChildren();
+    watch(data.review_id);
     loadRecent();
   } catch (err) {
+    $("progress").hidden = true;
     $("message").className = "error";
     $("message").textContent = `审查失败：${err.message}`;
   } finally {
@@ -145,11 +201,64 @@ $("form").onsubmit = async (e) => {
   }
 };
 
+function watch(reviewId) {
+  if (source) { source.close(); source = null; }
+  if (!window.EventSource) { $("progress-text").textContent = "浏览器不支持实时进度，请稍后刷新。"; return; }
+  $("progress").hidden = false;
+  $("progress-text").textContent = "正在连接审查任务……";
+  source = new EventSource(`/api/reviews/${reviewId}/events`);
+  source.addEventListener("status", (event) => {
+    const data = JSON.parse(event.data);
+    $("progress-text").textContent = data.message || data.status;
+  });
+  source.addEventListener("parsed", (event) => {
+    const data = JSON.parse(event.data);
+    $("progress-text").textContent =
+      `已解析 ${data.pages} 页、${data.references} 条参考文献、${data.figures} 张图、${data.tables} 张表，正在核查……`;
+  });
+  source.addEventListener("check_done", (event) => {
+    const data = JSON.parse(event.data);
+    $("progress-text").textContent = `已完成：${data.check.name}`;
+  });
+  source.addEventListener("check_failed", (event) => {
+    const data = JSON.parse(event.data);
+    $("progress-text").textContent = `核查项「${data.check.name}」出错，继续执行其他项……`;
+  });
+  source.addEventListener("done", async () => {
+    source.close();
+    source = null;
+    $("progress").hidden = true;
+    await loadResult(reviewId);
+    loadRecent();
+  });
+  source.addEventListener("failed", (event) => {
+    const data = JSON.parse(event.data);
+    source.close();
+    source = null;
+    $("progress").hidden = true;
+    $("message").className = "error";
+    $("message").textContent = `审查失败：${data.error || "未知错误"}`;
+  });
+}
+
+async function loadResult(reviewId) {
+  const resp = await fetch(`/api/reviews/${reviewId}`);
+  if (!resp.ok) return;
+  show(await resp.json());
+}
+
 function show(data) {
+  if (source) { source.close(); source = null; }
   current = data;
   $("result").hidden = false;
+  $("references").hidden = true;
   $("filename").textContent = data.filename;
-  $("meta").textContent = `${data.page_count} 页，${new Date(data.created_at).toLocaleString("zh-CN")} 审查`;
+  const meta = [`${data.page_count} 页`, `${new Date(data.created_at).toLocaleString("zh-CN")} 审查`];
+  if (data.status === "failed") meta.push(`审查失败：${data.error || "未知错误"}`);
+  $("meta").textContent = meta.join("，");
+  document.title = `${data.filename} - 论文可信性审查`;
+  $("report-link").href = `/api/reviews/${data.review_id}/report?format=html`;
+  $("json-link").href = `/api/reviews/${data.review_id}/report?format=json`;
 
   $("counts").replaceChildren(...Object.keys(STATUS).filter((s) => data.counts[s]).map((s) =>
     el("span", { class: "count", style: `--c: var(--${s})` }, STATUS[s], el("b", {}, String(data.counts[s])))));
@@ -188,6 +297,7 @@ function select(f) {
     ...f.evidence.map((ev) => el("blockquote", {}, `${ev.label}：${ev.text || ""}`,
       ev.url ? el("a", { href: ev.url, target: "_blank", rel: "noreferrer", style: "margin-left:6px" }, "查看记录") : null)),
   ].filter(Boolean));
+  $("detail").append(verdictBox(f));
   const desk = $("desk");
   desk.replaceChildren();
   if (!f.location) { desk.append("这条发现项没有原文位置。"); return; }
@@ -207,19 +317,117 @@ function select(f) {
   desk.append(page);
 }
 
+function verdictBox(f) {
+  const box = el("div", { class: "verdict-box" });
+  box.append(el("div", { class: "title" }, "人工复核"));
+  const mine = (current.verdicts || []).filter((v) => v.finding_id === f.id);
+  for (const v of mine) {
+    box.append(el("div", { class: "verdict-item" },
+      `${DECISION[v.decision] || v.decision}　${v.reviewer}：${v.reason}`));
+  }
+  const reason = el("input", { name: "reason", placeholder: "复核理由（必填）", maxlength: "1000" });
+  const reviewer = el("input", { name: "reviewer", placeholder: "复核人", maxlength: "64",
+    value: localStorage.getItem("pa-reviewer") || "" });
+  const message = el("span", { class: "verdict-msg" });
+  const form = el("div", { class: "verdict-form" }, reason, reviewer, message);
+  for (const [decision, label] of Object.entries(DECISION)) {
+    form.append(el("button", { type: "button", onclick: () => submitVerdict(f, decision, reason, reviewer, message) }, label));
+  }
+  box.append(form);
+  return box;
+}
+
+async function submitVerdict(finding, decision, reasonInput, reviewerInput, message) {
+  const reason = reasonInput.value.trim();
+  const reviewer = reviewerInput.value.trim();
+  if (!reason || !reviewer) {
+    message.className = "verdict-msg error";
+    message.textContent = "请填写理由和复核人";
+    return;
+  }
+  message.className = "verdict-msg";
+  message.textContent = "正在保存……";
+  const resp = await fetch(`/api/reviews/${current.review_id}/findings/${finding.id}/verdicts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decision, reason, reviewer, expected_revision: current.verdict_revision || 0 }),
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    message.className = "verdict-msg error";
+    message.textContent = data.detail || "保存失败";
+    return;
+  }
+  localStorage.setItem("pa-reviewer", reviewer);
+  current.verdict_revision = data.verdict_revision;
+  current.verdicts = data.verdicts;
+  select(finding);
+}
+
+$("show-refs").onclick = async () => {
+  const section = $("references");
+  section.hidden = !section.hidden;
+  if (!section.hidden) await loadReferences();
+};
+
+async function loadReferences() {
+  const box = $("refs-table");
+  box.replaceChildren(el("div", { class: "empty" }, "正在读取……"));
+  const resp = await fetch(`/api/reviews/${current.review_id}/references`);
+  const data = await resp.json();
+  if (!data.references.length) {
+    box.replaceChildren(el("div", { class: "empty" }, data.note || "没有参考文献。"));
+    return;
+  }
+  const head = el("tr", {}, ...["编号", "题名", "作者", "年份", "来源", "状态"].map((h) => el("th", {}, h)));
+  const rows = data.references.map((row) => {
+    const ref = row.reference;
+    const status = row.status === "verified" ? "已核实"
+      : row.status === "unknown" ? "—" : (STATUS[row.status] || row.status);
+    const title = ref.doi
+      ? el("a", { href: `https://doi.org/${ref.doi}`, target: "_blank", rel: "noreferrer" }, ref.title || ref.raw)
+      : (ref.title || ref.raw);
+    return el("tr", {},
+      el("td", {}, `[${ref.label}]`),
+      el("td", {}, title),
+      el("td", {}, (ref.authors || []).join("，")),
+      el("td", {}, ref.year || ""),
+      el("td", {}, ref.venue || ""),
+      el("td", { class: row.status === "verified" ? "ok" : "muted" }, status));
+  });
+  box.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows)));
+}
+
 async function loadRecent() {
   const items = await (await fetch("/api/reviews")).json();
   if (!items.length) return;
   $("recent").replaceChildren(...items.map((r) => el("li", {},
     el("a", { href: `#${r.review_id}` }, r.filename), `　${new Date(r.created_at).toLocaleString("zh-CN")}　`,
-    Object.entries(r.counts).map(([s, n]) => `${STATUS[s]} ${n}`).join("，"))));
+    r.status && r.status !== "done" ? (r.status === "failed" ? "审查失败" : "审查中") :
+      Object.entries(r.counts).map(([s, n]) => `${STATUS[s]} ${n}`).join("，"))));
 }
 
 async function openFromHash() {
   const id = location.hash.slice(1);
   if (!id || current?.review_id === id) return;
   const resp = await fetch(`/api/reviews/${id}`);
-  if (resp.ok) show(await resp.json());
+  if (!resp.ok) return;
+  const data = await resp.json();
+  if (data.status && data.status !== "done" && data.status !== "failed") {
+    // 进行中的审查：显示进度并连接 SSE
+    $("result").hidden = false;
+    $("filename").textContent = data.filename;
+    $("meta").textContent = "正在审查……";
+    $("counts").replaceChildren();
+    $("checks").replaceChildren();
+    $("findings").replaceChildren();
+    $("detail").replaceChildren(el("span", { style: "color:var(--ink-2)" }, "审查完成后可查看说明和原文位置。"));
+    $("desk").replaceChildren();
+    $("references").hidden = true;
+    watch(id);
+    return;
+  }
+  show(data);
 }
 
 window.onhashchange = openFromHash;

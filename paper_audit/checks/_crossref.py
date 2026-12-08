@@ -3,6 +3,12 @@
 DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
 所有请求都通过调用方传入的 http（即 ctx.services.http），测试时会换成模拟接口。
 
+补充来源（可选）：
+- Crossref 查不到 DOI 时，先问 DataCite（arXiv 等等），再问 doi.org 是否存在；
+- Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、
+  arXiv、DBLP，结果转换成 Crossref 记录格式后与 Crossref 候选一起打分；
+- 额外来源默认关闭，中文文献也不查这些来源。
+
 中文文献的特殊处理：
 - 很多中文期刊的 DOI 不在 Crossref 登记（由其他 DOI 注册机构登记），Crossref 查不到时
   再问 doi.org 的 Handle 接口，DOI 存在就不算“DOI 无法解析”；
@@ -22,6 +28,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from ..parser import author_surname
+from ..sources.resolver import arxiv_lookup, datacite_lookup, search_extra
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
 DOI_HANDLES = "https://doi.org/api/handles"
@@ -52,28 +59,31 @@ RETRY_STATUSES = {429, 500, 502, 503, 504}
 MAX_RETRIES = 3
 
 
-def resolve(http, ref) -> Resolution:
-    """核验一条参考文献；同一条文献在同一个 http 客户端下只请求一次。"""
+def resolve(http, ref, adjudicator=None) -> Resolution:
+    """核验一条参考文献；同一条文献在同一个 http 客户端下只请求一次。
+
+    adjudicator：可选的大模型裁决函数，只在“弱匹配”时调用，返回候选下标或 None。
+    """
     with _CACHE_LOCK:
         cache = _CACHE.setdefault(http, {})
     key = ((ref.doi or "").lower(), _normalize(ref.title) + "|" + ref.year)
     if key in cache:
         return cache[key]
     try:
-        result = _resolve(http, ref)
+        result = _resolve(http, ref, adjudicator)
     except Exception as exc:  # 网络或 JSON 解析错误：单项失败，不影响其他文献
         result = Resolution(status="error", error=f"{type(exc).__name__}: {exc}")
     cache[key] = result
     return result
 
 
-def resolve_all(http, refs, workers: int = 4) -> dict[str, Resolution]:
+def resolve_all(http, refs, workers: int = 4, adjudicator=None) -> dict[str, Resolution]:
     """并发核验一组文献，返回 {ref.label: Resolution}；后续 resolve 会命中缓存。"""
     if not refs:
         return {}
     workers = max(1, min(int(workers or 1), 8))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda ref: resolve(http, ref), refs))
+        results = list(pool.map(lambda ref: resolve(http, ref, adjudicator), refs))
     return {ref.label: result for ref, result in zip(refs, results)}
 
 
@@ -103,12 +113,12 @@ def _retry_after(resp) -> Optional[float]:
         return None
 
 
-def _resolve(http, ref) -> Resolution:
+def _resolve(http, ref, adjudicator=None) -> Resolution:
     doi_record = None
     doi_not_found = doi_elsewhere = False
 
     if ref.doi:
-        doi_record = _lookup_doi(http, ref.doi)
+        doi_record = _lookup_doi(http, ref.doi) or datacite_lookup(http, ref.doi)
         if doi_record:
             if (_title_similarity(ref.title, _title(doi_record)) >= DOI_TITLE_MATCH
                     or _cross_language_match(ref, doi_record)):
@@ -118,7 +128,21 @@ def _resolve(http, ref) -> Resolution:
         else:
             doi_not_found = True
 
+    # arXiv 编号能唯一确定文献；先按编号核验，避免题名检索匹配到年份或来源不对的版本
+    if ref.arxiv_id:
+        arxiv_record = arxiv_lookup(http, ref.arxiv_id)
+        if arxiv_record:
+            if not ref.title:
+                return Resolution("verified", record=arxiv_record, score=1.0)
+            score = _score(ref, arxiv_record)
+            if score >= REJECT_SCORE:
+                return Resolution("verified", record=arxiv_record, score=score)
+
     candidates = _search(http, ref)
+    if not candidates or candidates[0][0] < ACCEPT_SCORE:
+        extra = search_extra(http, ref, _score, ACCEPT_SCORE)
+        if extra:
+            candidates = _merge_candidates(ref, candidates, extra)
     if candidates:
         best_score, best_record = candidates[0]
         if best_score >= ACCEPT_SCORE:
@@ -129,6 +153,14 @@ def _resolve(http, ref) -> Resolution:
     if doi_elsewhere:      # DOI 有效但拿不到元数据：文献存在，只是无法比对题名
         return Resolution("doi_registered", doi_elsewhere=True, candidates=candidates)
     if candidates and candidates[0][0] >= REJECT_SCORE:
+        if adjudicator:
+            pick = adjudicator(ref, candidates[:3])
+            if pick is not None and 0 <= pick < min(3, len(candidates)):
+                score, record = candidates[pick]
+                return Resolution("verified", record=record, score=score,
+                                  doi_not_found=doi_not_found, doi_record=doi_record,
+                                  doi_points_elsewhere=bool(doi_record and doi_record is not record),
+                                  candidates=candidates)
         return Resolution("weak_match", score=candidates[0][0], doi_not_found=doi_not_found,
                           doi_record=doi_record,
                           doi_points_elsewhere=bool(doi_record and doi_record is not candidates[0][1]),
@@ -180,6 +212,20 @@ def _search(http, ref) -> list[tuple[float, dict[str, Any]]]:
     # 同一题名常有会议版/期刊版：分数相同时，优先来源、页码、年份对得上的版本
     scored.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
     return [(score, item) for score, _, item in scored]
+
+
+def _merge_candidates(ref, *groups: list[tuple[float, dict[str, Any]]]) -> list[tuple[float, dict[str, Any]]]:
+    """合并多个来源的候选：同一 DOI 只保留分数最高的一条，再按分数和版本匹配度排序。"""
+    best: dict[str, tuple[float, dict[str, Any]]] = {}
+    for group in groups:
+        for score, record in group:
+            key = (str(record.get("DOI") or "").lower()
+                   or "_title:" + _normalize(_title(record)))
+            if key not in best or score > best[key][0]:
+                best[key] = (score, record)
+    merged = list(best.values())
+    merged.sort(key=lambda pair: (pair[0], _version_fit(ref, pair[1])), reverse=True)
+    return merged
 
 
 def _version_fit(ref, record: dict[str, Any]) -> int:

@@ -5,13 +5,15 @@ from __future__ import annotations
 import logging
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
 from . import config
 from .checks import CheckContext, Services, evidence, load_checks
-from .forensics import HttpForensicsClient
+from .enrich import enrich_document
+from .forensics import build_forensics_client
+from .llm import LlmClient
 from .models import CheckRun, Finding, PaperDoc, ReviewResult, Status
 from .parser import parse_pdf
 
@@ -26,11 +28,21 @@ def default_services(pdf_path: Optional[Path] = None) -> Services:
     if not config.OFFLINE:
         agent = "paper-audit-demo/0.1" + (f" (mailto:{config.CROSSREF_MAILTO})" if config.CROSSREF_MAILTO else "")
         http = httpx.Client(timeout=20, headers={"User-Agent": agent}, follow_redirects=True)
-    forensics = HttpForensicsClient(config.FORENSICS_URL, config.FORENSICS_TOKEN) if config.FORENSICS_URL else None
-    return Services(http=http, forensics=forensics, pdf_path=pdf_path)
+    forensics = build_forensics_client(config, http)
+    llm = LlmClient.from_config(config, http)
+    return Services(http=http, forensics=forensics, pdf_path=pdf_path, llm=llm)
 
 
-def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]] = None
+def parse_document(pdf_path: Path, filename: Optional[str] = None,
+                   http: Optional[httpx.Client] = None) -> tuple[PaperDoc, dict]:
+    """解析 PDF，并在配置了 GROBID / MinerU 时做后处理增强；返回 (文档, 增强说明)。"""
+    doc = parse_pdf(pdf_path, filename)
+    notes = enrich_document(doc, pdf_path, http)
+    return doc, notes
+
+
+def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]] = None,
+               on_event: Optional[Callable[[str, dict[str, Any]], None]] = None
                ) -> tuple[list[CheckRun], list[Finding]]:
     runs: list[CheckRun] = []
     findings: list[Finding] = []
@@ -39,6 +51,7 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
             continue
         cfg = {**cls.default_config, **config.CHECK_CONFIG.get(cls.id, {})}
         run = CheckRun(check_id=cls.id, name=cls.name, status="done")
+        outcome = None
         try:
             outcome = cls().run(CheckContext(doc=doc, services=services, config=cfg))
             run.summary = outcome.summary
@@ -49,6 +62,10 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
             log.exception("核查项 %s 出错", cls.id)
             run.status, run.error = "failed", f"{type(exc).__name__}: {exc}"
         runs.append(run)
+        if on_event:
+            kind = "check_failed" if run.status == "failed" else "check_done"
+            on_event(kind, {"check": run.model_dump(),
+                            "findings": [f.model_dump(mode="json") for f in (outcome.findings if outcome else [])]})
     if evidence.is_scanned(doc):
         # 扫描件：文字层由 OCR 生成，数字、编号可能识别错，“找不到”也可能是漏识别，确认问题一律降为疑似
         for f in findings:
@@ -60,15 +77,17 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
 
 
 def review_pdf(pdf_path: Path, filename: Optional[str] = None, services: Optional[Services] = None,
-               check_ids: Optional[list[str]] = None) -> tuple[ReviewResult, PaperDoc]:
-    doc = parse_pdf(pdf_path, filename)
+               check_ids: Optional[list[str]] = None,
+               on_event: Optional[Callable[[str, dict[str, Any]], None]] = None
+               ) -> tuple[ReviewResult, PaperDoc]:
     own_services = services is None
     services = services or default_services(pdf_path)
     try:
-        runs, findings = run_checks(doc, services, check_ids)
+        doc, notes = parse_document(pdf_path, filename, services.http)
+        runs, findings = run_checks(doc, services, check_ids, on_event=on_event)
     finally:
         if own_services and services.http is not None:
             services.http.close()      # 自己创建的 HTTP 客户端用完关闭
     result = ReviewResult(review_id=uuid.uuid4().hex[:12], filename=doc.filename, page_count=doc.page_count,
-                          checks=runs, findings=findings)
+                          checks=runs, findings=findings, environment=notes)
     return result, doc

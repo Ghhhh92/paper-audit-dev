@@ -1,0 +1,112 @@
+# 接口文档
+
+启动后端后打开 `http://127.0.0.1:8000/docs` 可查看 FastAPI 自动生成的交互式文档。本文列出工作台实际使用的接口。
+
+## 审查流程
+
+1. `POST /api/reviews/async` 上传 PDF/Word，立即返回 `review_id`；
+2. `GET /api/reviews/{review_id}/events` 订阅 SSE 进度；
+3. 收到 `done` 后 `GET /api/reviews/{review_id}` 取结果；
+4. 可选：查看参考文献、提交人工复核、导出报告。
+
+同步接口 `POST /api/reviews` 保留给命令行和旧页面，会等到审查结束再返回。
+
+## 接口列表
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/checks` | 核查项列表 |
+| POST | `/api/reviews/async` | 上传文件并开始异步审查 |
+| POST | `/api/reviews` | 上传文件并同步审查 |
+| GET | `/api/reviews` | 最近 50 次审查 |
+| GET | `/api/reviews/{id}` | 审查结果（进行中也可查询） |
+| GET | `/api/reviews/{id}/events` | SSE 进度，支持 `?since=序号` |
+| GET | `/api/reviews/{id}/doc` | 解析结果精简版（题名、页数、文献、图、表） |
+| GET | `/api/reviews/{id}/references` | 参考文献总览 |
+| GET | `/api/reviews/{id}/report?format=html\|json` | 导出报告 |
+| POST | `/api/reviews/{id}/findings/{finding_id}/verdicts` | 人工复核 |
+| GET | `/api/reviews/{id}/pages/{n}.png` | 第 n 页图片（2 倍渲染） |
+
+## 上传与进度
+
+```bash
+curl -F "file=@paper.pdf" http://127.0.0.1:8000/api/reviews/async
+# {"review_id":"d4b8f8cd9375","status":"parsing"}
+
+curl -N http://127.0.0.1:8000/api/reviews/d4b8f8cd9375/events
+# event: status
+# data: {"status":"parsing","message":"正在解析文档",...}
+# event: parsed
+# data: {"pages":12,"references":30,...}
+# event: check_done
+# data: {"check":{"check_id":"reference_existence",...},...}
+# event: done
+# data: {"counts":{"confirmed":1,...}}
+```
+
+事件类型：`status`、`parsed`、`check_done`、`check_failed`、`done`、`failed`。
+
+## 审查结果
+
+```json
+{
+  "review_id": "d4b8f8cd9375",
+  "filename": "paper.pdf",
+  "page_count": 12,
+  "status": "done",
+  "counts": {"confirmed": 1, "suspected": 2, "to_verify": 0, "advisory": 3, "not_assessable": 1},
+  "checks": [{"check_id": "reference_existence", "name": "参考文献真实性", "status": "done", "summary": "..."}],
+  "findings": [
+    {
+      "id": "reference_existence-1",
+      "check_id": "reference_existence",
+      "status": "to_verify",
+      "severity": "major",
+      "reason_code": "not_found",
+      "title": "参考文献 [3] 待核实",
+      "message": "...",
+      "location": {"page": 8, "bboxes": [[100, 200, 500, 220]], "quote": "[3] ..."},
+      "ref_label": "3"
+    }
+  ],
+  "verdicts": [],
+  "verdict_revision": 0,
+  "environment": {"pages": 12, "references": 30}
+}
+```
+
+## 人工复核
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/reviews/d4b8f8cd9375/findings/reference_existence-1/verdicts \
+  -H "Content-Type: application/json" \
+  -d '{"decision":"confirmed","reason":"已人工核对原文","reviewer":"张三","expected_revision":0}'
+```
+
+`decision` 取值：`confirmed`（确认问题成立）、`rejected`（误报）、`uncertain`（暂无法判断）。
+`expected_revision` 与当前版本不一致时返回 `409`，前端刷新后重试，避免多人同时修改互相覆盖。
+
+## 参考文献总览
+
+```json
+{
+  "references": [
+    {
+      "reference": {"label": "1", "title": "...", "authors": ["He K"], "year": "2016", "doi": "..."},
+      "status": "verified",
+      "findings": []
+    }
+  ]
+}
+```
+
+`status` 为 `verified`（已核实）、`unknown`（未运行）或某条发现项的结论类型。
+
+## 配置
+
+YAML 配置在 `config/`：
+
+- `config/checks.yaml`：核查项阈值、并发数；
+- `config/forensics.yaml`：AI 图像识别接口的请求/响应字段映射。
+
+环境变量见 README 的“配置”一节。

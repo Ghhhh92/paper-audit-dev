@@ -1,0 +1,247 @@
+"""Crossref 之外的文献源客户端。每个类把对方的返回格式转换为 BibRecord。
+
+Crossref 本身仍由 checks/_crossref.py 负责；这里只补 Crossref 覆盖不到的情况：
+    DataCite        https://api.datacite.org     （arXiv 等使用 10.48550 前缀的 DOI 注册在这里）
+    OpenAlex        https://api.openalex.org     （2026 年 2 月起需要 API key）
+    Semantic Scholar https://api.semanticscholar.org/graph/v1
+    arXiv           https://export.arxiv.org/api/query
+    DBLP            https://dblp.org/search/publ/api
+
+各来源默认全部关闭，由环境变量 PA_EXTRA_SOURCES 控制（见 config.py）。
+"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from typing import Any, Optional
+from urllib.parse import quote
+
+from .base import BibRecord, HttpClient, SourceError
+
+
+def _first(items: Any) -> Optional[str]:
+    if isinstance(items, list):
+        return str(items[0]) if items else None
+    return str(items) if items else None
+
+
+def _pages(first: Optional[str], last: Optional[str]) -> Optional[str]:
+    if first and last and first != last:
+        return f"{first}-{last}"
+    return first or None
+
+
+def _author_name(name: str) -> str:
+    """“Kaiming He” → “He K”，与 Crossref 记录的姓氏写法保持一致。"""
+    parts = (name or "").split()
+    if len(parts) >= 2:
+        return f"{parts[-1]} {''.join(p[0] for p in parts[:-1])}"
+    return parts[0] if parts else ""
+
+
+# ---------------------------------------------------------------------------
+# DataCite
+# ---------------------------------------------------------------------------
+
+class DataCite:
+    name = "datacite"
+    base = "https://api.datacite.org"
+
+    def __init__(self, http: HttpClient):
+        self.http = http
+
+    def lookup_doi(self, doi: str) -> Optional[BibRecord]:
+        data = self.http.get(f"{self.base}/dois/{quote(doi, safe='/')}", cache_key=f"datacite:doi:{doi}")
+        if not data or "data" not in data:
+            return None
+        a = data["data"].get("attributes", {})
+        authors = []
+        for c in a.get("creators", []) or []:
+            family = c.get("familyName") or c.get("name") or ""
+            given = c.get("givenName") or ""
+            initials = "".join(p[0] for p in re.split(r"[\s\-.]+", given) if p)
+            authors.append(f"{family} {initials}".strip())
+        titles = a.get("titles") or [{}]
+        container = (a.get("container") or {}).get("title") or a.get("publisher")
+        arxiv = None
+        if doi.lower().startswith("10.48550/arxiv."):
+            arxiv = doi.split("arxiv.", 1)[1]
+        return BibRecord(source=self.name, record_id=doi, url=f"https://doi.org/{doi}",
+                         title=titles[0].get("title"), authors=authors,
+                         year=str(a["publicationYear"]) if a.get("publicationYear") else None,
+                         venue=container if isinstance(container, str) else None,
+                         doi=doi.lower(), arxiv_id=arxiv,
+                         type=(a.get("types") or {}).get("resourceTypeGeneral"))
+
+
+# ---------------------------------------------------------------------------
+# OpenAlex
+# ---------------------------------------------------------------------------
+
+class OpenAlex:
+    name = "openalex"
+    base = "https://api.openalex.org"
+
+    def __init__(self, http: HttpClient, api_key: str = ""):
+        self.http = http
+        self.api_key = api_key
+        # 2026 年 2 月起 OpenAlex 要求 API key，未配置时跳过该来源
+        self.enabled = bool(api_key)
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
+        params: dict[str, Any] = {"search": title, "per_page": 5}
+        if self.api_key:
+            params["api_key"] = self.api_key
+        data = self.http.get(f"{self.base}/works", params=params, cache_key=f"openalex:search:{title}")
+        return [self._record(w) for w in (data or {}).get("results", [])]
+
+    def _record(self, w: dict) -> BibRecord:
+        authors = []
+        for au in w.get("authorships", []) or []:
+            name = (au.get("author") or {}).get("display_name") or ""
+            if name:
+                authors.append(_author_name(name))
+        biblio = w.get("biblio") or {}
+        source = ((w.get("primary_location") or {}).get("source") or {})
+        doi = (w.get("doi") or "").replace("https://doi.org/", "").lower() or None
+        return BibRecord(source=self.name, record_id=w.get("id"), url=w.get("id"),
+                         title=w.get("title") or w.get("display_name"), authors=authors,
+                         year=str(w["publication_year"]) if w.get("publication_year") else None,
+                         venue=source.get("display_name"), volume=biblio.get("volume"),
+                         issue=biblio.get("issue"),
+                         pages=_pages(biblio.get("first_page"), biblio.get("last_page")), doi=doi,
+                         type=w.get("type"), retracted=bool(w.get("is_retracted")))
+
+
+# ---------------------------------------------------------------------------
+# Semantic Scholar
+# ---------------------------------------------------------------------------
+
+class SemanticScholar:
+    name = "semantic_scholar"
+    base = "https://api.semanticscholar.org/graph/v1"
+    fields = "title,authors,year,venue,externalIds,journal"
+
+    def __init__(self, http: HttpClient, api_key: str = ""):
+        self.http = http
+        self.api_key = api_key
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
+        headers = {"x-api-key": self.api_key} if self.api_key else None
+        data = self.http.get(f"{self.base}/paper/search",
+                             params={"query": title, "limit": 5, "fields": self.fields},
+                             headers=headers, cache_key=f"s2:search:{title}")
+        return [self._record(p) for p in (data or {}).get("data", []) or []]
+
+    def _record(self, p: dict) -> BibRecord:
+        authors = []
+        for a in p.get("authors", []) or []:
+            name = _author_name(a.get("name") or "")
+            if name:
+                authors.append(name)
+        ext = p.get("externalIds") or {}
+        journal = p.get("journal") or {}
+        return BibRecord(source=self.name, record_id=p.get("paperId"),
+                         url=f"https://www.semanticscholar.org/paper/{p.get('paperId')}",
+                         title=p.get("title"), authors=authors,
+                         year=str(p["year"]) if p.get("year") else None,
+                         venue=journal.get("name") or p.get("venue") or None,
+                         volume=journal.get("volume"),
+                         pages=(journal.get("pages") or "").strip() or None,
+                         doi=(ext.get("DOI") or "").lower() or None, arxiv_id=ext.get("ArXiv"))
+
+
+# ---------------------------------------------------------------------------
+# arXiv
+# ---------------------------------------------------------------------------
+
+ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+
+
+class Arxiv:
+    name = "arxiv"
+    base = "https://export.arxiv.org/api/query"
+
+    def __init__(self, http: HttpClient):
+        self.http = http
+
+    def lookup_id(self, arxiv_id: str) -> Optional[BibRecord]:
+        text = self.http.get(self.base, params={"id_list": arxiv_id}, cache_key=f"arxiv:id:{arxiv_id}",
+                             as_json=False)
+        if not text:
+            return None
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError as exc:
+            raise SourceError(f"arXiv 返回内容无法解析：{exc}") from exc
+        entry = root.find("a:entry", ATOM)
+        return self._record(entry) if entry is not None else None
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
+        query = f'ti:"{title}"'
+        if author:
+            query += f' AND au:"{author}"'
+        text = self.http.get(self.base, params={"search_query": query, "max_results": 5},
+                             cache_key=f"arxiv:search:{query}", as_json=False)
+        if not text:
+            return []
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError as exc:
+            raise SourceError(f"arXiv 返回内容无法解析：{exc}") from exc
+        return [record for entry in root.iterfind("a:entry", ATOM)
+                if (record := self._record(entry)) is not None]
+
+    def _record(self, entry: ET.Element) -> Optional[BibRecord]:
+        title = " ".join((entry.findtext("a:title", default="", namespaces=ATOM)).split())
+        if not title or title.lower() == "error":
+            return None
+        entry_id = entry.findtext("a:id", default="", namespaces=ATOM)
+        arxiv_id = entry_id.rsplit("/", 1)[-1] if entry_id else None
+        authors = []
+        for name in entry.iterfind("a:author/a:name", ATOM):
+            author = _author_name(name.text or "")
+            if author:
+                authors.append(author)
+        published = entry.findtext("a:published", default="", namespaces=ATOM)
+        doi = entry.findtext("arxiv:doi", default=None, namespaces=ATOM)
+        return BibRecord(source=self.name, record_id=arxiv_id, url=entry_id or None,
+                         title=title, authors=authors, year=published[:4] or None, venue="arXiv",
+                         arxiv_id=arxiv_id, doi=doi.lower() if doi else None, type="preprint")
+
+
+# ---------------------------------------------------------------------------
+# DBLP
+# ---------------------------------------------------------------------------
+
+class Dblp:
+    name = "dblp"
+    base = "https://dblp.org/search/publ/api"
+
+    def __init__(self, http: HttpClient):
+        self.http = http
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
+        data = self.http.get(self.base, params={"q": title, "format": "json", "h": 5},
+                             cache_key=f"dblp:{title}")
+        hits = (((data or {}).get("result") or {}).get("hits") or {}).get("hit") or []
+        out = []
+        for h in hits:
+            info = h.get("info") or {}
+            raw_authors = (info.get("authors") or {}).get("author") or []
+            if isinstance(raw_authors, dict):
+                raw_authors = [raw_authors]
+            authors = []
+            for a in raw_authors:
+                name = re.sub(r"\s+\d{4}$", "", a.get("text", ""))
+                author_name = _author_name(name)
+                if author_name:
+                    authors.append(author_name)
+            out.append(BibRecord(source=self.name, record_id=info.get("key"), url=info.get("url"),
+                                 title=(info.get("title") or "").rstrip("."), authors=authors,
+                                 year=info.get("year"),
+                                 venue=info.get("venue") if isinstance(info.get("venue"), str) else None,
+                                 volume=info.get("volume"), pages=info.get("pages"),
+                                 doi=(info.get("doi") or "").lower() or None))
+        return out

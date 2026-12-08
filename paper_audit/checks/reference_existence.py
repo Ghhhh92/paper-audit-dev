@@ -1,7 +1,8 @@
 """参考文献真实性：按 DOI 或题名、作者到 Crossref 核实文献是否存在。
 
-有 DOI 时先查 Crossref；DOI 查不到或题名不相符时，再按题名检索并打分。
-查不到可靠记录的标为“待核实”，不判定为编造。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
+有 DOI 时先查 Crossref，Crossref 没有时再查 DataCite；DOI 查不到或题名不相符时，再按题名检索并打分。
+Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
+（默认关闭）。查不到可靠记录的标为“待核实”，不判定为编造。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
 
 Crossref 覆盖不到的文献不标“待核实”，而是“无法判断”，并说明原因：
 - 中文文献（多数中文期刊、学位论文、图书不在 Crossref 登记）；
@@ -37,12 +38,13 @@ class ReferenceExistenceCheck(Check):
             return self.not_applicable("论文没有参考文献表")
         if ctx.services.http is None:
             return self.not_assessable("offline", "离线模式，未核验参考文献")
-        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4))
+        adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
+        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
 
         findings = []
         verified = to_verify = errors = uncovered = 0
         for ref in refs:
-            result = resolve(ctx.services.http, ref)
+            result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
             if result.status == "verified":
                 verified += 1
                 continue
@@ -53,7 +55,8 @@ class ReferenceExistenceCheck(Check):
                     severity=Severity.INFO, location=ref.location,
                     message="该 DOI 已在 doi.org 登记，但不是 Crossref 登记的（中文期刊常见），"
                             "系统拿不到它的题名和作者，请打开链接核对是否为同一篇文献。",
-                    evidence=[Evidence(label="DOI 链接", text=ref.doi, url=f"https://doi.org/{ref.doi}")]))
+                    evidence=[Evidence(label="DOI 链接", text=ref.doi, url=f"https://doi.org/{ref.doi}")],
+                    ref_label=ref.label))
                 continue
             if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
                 uncovered += 1
@@ -61,14 +64,15 @@ class ReferenceExistenceCheck(Check):
                     Status.NOT_ASSESSABLE, _uncovered_reason(ref)[0], f"参考文献 [{ref.label}] 无法自动核验",
                     severity=Severity.INFO, location=ref.location, message=_uncovered_reason(ref)[1],
                     evidence=[Evidence(label="在百度学术中检索", text=ref.title or ref.raw[:80],
-                                       url="https://xueshu.baidu.com/s?wd=" + quote(ref.title or ref.raw[:80]))]))
+                                       url="https://xueshu.baidu.com/s?wd=" + quote(ref.title or ref.raw[:80]))],
+                    ref_label=ref.label))
                 continue
             if result.status == "error":
                 errors += 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "source_error", f"参考文献 [{ref.label}] 查询失败",
                     severity=Severity.INFO, location=ref.location,
-                    message=result.error or "查询外部数据库失败，请稍后重试。"))
+                    message=result.error or "查询外部数据库失败，请稍后重试。", ref_label=ref.label))
                 continue
 
             to_verify += 1
@@ -79,7 +83,7 @@ class ReferenceExistenceCheck(Check):
             else:
                 reason = "not_found"
             severity = Severity.MAJOR if reason in ("doi_not_found", "not_found") else Severity.MINOR
-            message = "未在 Crossref 中找到可靠记录，不等于文献不存在，请人工核对。"
+            message = "未在 Crossref 等外部数据库中找到可靠记录，不等于文献不存在，请人工核对。"
             if result.doi_not_found and ref.doi:
                 message += f" DOI {ref.doi} 无法解析。"
             evidence = []
@@ -93,6 +97,7 @@ class ReferenceExistenceCheck(Check):
             findings.append(self.finding(
                 Status.TO_VERIFY, reason, f"参考文献 [{ref.label}] 待核实",
                 severity=severity, message=message, location=ref.location, evidence=evidence,
+                ref_label=ref.label,
             ))
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"

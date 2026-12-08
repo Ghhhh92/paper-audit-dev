@@ -1,6 +1,7 @@
-"""引用信息准确性：核对题名、作者、年份、发表来源、页码是否与 Crossref 记录一致。
+"""引用信息准确性：核对题名、作者、年份、发表来源、页码是否与外部记录一致。
 
-只比对 T5 已核实的文献；每条文献最多产生一条发现项，所有字段差异写进 computation。
+只比对 T5 已核实的文献；记录可能来自 Crossref，也可能来自 DataCite 或 PA_EXTRA_SOURCES 配置的补充来源。
+每条文献最多产生一条发现项，所有字段差异写进 computation。
 有重要差异时结论为“疑似问题”，只有一般差异时结论为“提示”。
 """
 
@@ -31,12 +32,13 @@ class CitationMetadataCheck(Check):
             return self.not_applicable("论文没有参考文献表")
         if ctx.services.http is None:
             return self.not_assessable("offline", "离线模式，未核对引用信息")
-        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4))
+        adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
+        resolve_all(ctx.services.http, refs, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
 
         findings = []
         compared = 0
         for ref in refs:
-            result = resolve(ctx.services.http, ref)
+            result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
             if result.status != "verified" or not result.record:
                 continue
             if self._ambiguous_version(ref, result):
@@ -48,14 +50,15 @@ class CitationMetadataCheck(Check):
             major = any(level == "major" for _, _, _, level in diffs)
             findings.append(self.finding(
                 Status.SUSPECTED if major else Status.ADVISORY, "metadata_mismatch",
-                f"参考文献 [{ref.label}] 的引用信息与 Crossref 记录不一致",
+                f"参考文献 [{ref.label}] 的引用信息与外部记录不一致",
                 severity=Severity.MAJOR if major else Severity.MINOR,
                 location=ref.location,
                 computation="\n".join(f"{field}：文中 {cited}，记录 {record}"
                                       for field, cited, record, _ in diffs),
-                evidence=[Evidence(label="Crossref 记录", text=_title(result.record),
+                evidence=[Evidence(label="外部记录", text=_title(result.record),
                                    url=result.record.get("URL") or
                                    (f"https://doi.org/{result.record.get('DOI')}" if result.record.get("DOI") else ""))],
+                ref_label=ref.label,
             ))
 
         summary = f"比对了 {compared} 条已核实文献，发现 {len(findings)} 条引用信息不一致。"
