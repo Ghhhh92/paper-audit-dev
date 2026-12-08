@@ -5,5 +5,6 @@ checks:
     suspect_threshold: 0.7
   reference_existence:
     workers: 4
+    check_retraction: true      # 被引文献已撤稿时给出提示
   citation_metadata:
     workers: 4

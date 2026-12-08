@@ -17,6 +17,9 @@
     PA_CONFIG_DIR       YAML 配置目录，默认 ./config
     PA_OCR              设为 0 关闭扫描页 OCR；默认开启
     PA_TESSDATA         Tesseract 语言包目录（需包含 chi_sim.traineddata/eng.traineddata）
+    PA_SOURCE_CACHE     设为 0 关闭外部文献接口的持久缓存；默认开启
+    PA_SOURCE_CACHE_DAYS 缓存有效期（天），默认 30
+    PA_SOURCE_CACHE_PATH 缓存文件路径，默认 ./data/sources.sqlite
 """
 
 from __future__ import annotations
@@ -67,6 +70,9 @@ def _default_tessdata() -> str:
 
 
 OCR_TESSDATA = os.environ.get("PA_TESSDATA", "") or _default_tessdata()
+SOURCE_CACHE = os.environ.get("PA_SOURCE_CACHE", "1") == "1"
+SOURCE_CACHE_DAYS = float(os.environ.get("PA_SOURCE_CACHE_DAYS", "30"))
+SOURCE_CACHE_PATH = Path(os.environ.get("PA_SOURCE_CACHE_PATH", str(DATA_DIR / "sources.sqlite")))
 
 
 def load_yaml(name: str, config_dir: Path | None = None) -> dict[str, Any]:

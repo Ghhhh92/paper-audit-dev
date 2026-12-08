@@ -10,6 +10,7 @@ import pytest
 from paper_audit import config
 from paper_audit.checks import _crossref
 from paper_audit.models import Location, Reference
+from paper_audit.sources.base import Cache, HttpClient
 
 
 def _reference(doi: str = "", title: str = "A Test Paper for Multi Source Verification",
@@ -100,6 +101,46 @@ def test_arxiv_id_is_checked_before_title_search():
 
     assert result.status == "verified"
     assert result.record and result.record["issued"]["date-parts"] == [["2017"]]
+
+
+def test_source_cache_persists_across_http_clients(tmp_path):
+    """外部接口响应写入 SQLite：新的 httpx 客户端也能命中，避免重跑时重复请求。"""
+    path = tmp_path / "sources.sqlite"
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    client = HttpClient(httpx.Client(transport=httpx.MockTransport(handler)),
+                        rates={"example.com": 1000}, cache=Cache(path))
+    assert client.get("https://example.com/api", cache_key="k") == {"ok": True}
+    assert client.get("https://example.com/api", cache_key="k") == {"ok": True}
+    assert len(calls) == 1
+
+    client2 = HttpClient(httpx.Client(transport=httpx.MockTransport(handler)),
+                         rates={"example.com": 1000}, cache=Cache(path))
+    assert client2.get("https://example.com/api", cache_key="k") == {"ok": True}
+    assert len(calls) == 1
+
+
+def test_source_cache_caches_404_and_expires(tmp_path):
+    path = tmp_path / "sources.sqlite"
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(404)
+
+    client = HttpClient(httpx.Client(transport=httpx.MockTransport(handler)),
+                        rates={"example.com": 1000}, cache=Cache(path))
+    assert client.get("https://example.com/missing", cache_key="missing") is None
+    assert client.get("https://example.com/missing", cache_key="missing") is None
+    assert len(calls) == 1
+
+    expired = Cache(path, max_age_days=0)
+    expired.set("k", {"x": 1})
+    assert expired.get("k") is None
 
 
 def test_extra_sources_are_off_by_default(monkeypatch):

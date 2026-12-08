@@ -153,9 +153,12 @@ PA_LLM_MODEL=                     # 配置后启用大模型兜底
 PA_LLM_MAX_CALLS=200
 PA_OCR=1                          # 设为 0 关闭扫描页 OCR
 PA_TESSDATA=                      # Tesseract 语言包目录；默认用 %LOCALAPPDATA%\pa_tessdata
+PA_SOURCE_CACHE=1                 # 设为 0 关闭外部文献接口的持久缓存
+PA_SOURCE_CACHE_DAYS=30           # 缓存有效期（天）
+PA_SOURCE_CACHE_PATH=data/sources.sqlite   # 缓存文件位置
 ```
 
-`config/checks.yaml` 配置核查项阈值和并发数；`config/forensics.yaml` 配置图像识别接口的请求/响应字段映射。
+`config/checks.yaml` 配置核查项阈值和并发数；`config/metrics.yaml` 配置指标方向与取值范围；`config/forensics.yaml` 配置图像识别接口的请求/响应字段映射。
 GROBID/MinerU 在解析完成后做增强，不修改 `paper_audit/parser/` 的解析规则。
 
 扫描页 OCR：只有当页面原生文字少于 200 字符、且图片覆盖超过一半页面时才调用 Tesseract（需要安装

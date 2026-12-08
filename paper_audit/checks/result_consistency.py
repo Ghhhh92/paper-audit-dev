@@ -18,8 +18,10 @@ from decimal import Decimal
 
 from ..models import Evidence, Location, Severity, Status
 from ..parser import locate_text
+from .. import config
 from ..parser.text import canonical_label
 from ._numbers import to_decimal, within_rounding
+from ._vocab import load_vocabulary
 from .base import Check, CheckContext, CheckOutcome, register
 
 PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
@@ -157,7 +159,7 @@ class ResultConsistencyCheck(Check):
 
         每个说法只检查它所在分句点名的列（没有点名时看前面最近的分句）；“在所有数据集上均优于”检查全部列。
         方向：“最高/高于其他” 查最大值，“最低/低于其他” 查最小值，“最优/优于” 按指标方向
-        （虚警率、错误率、损失、时间等越小越好）。
+        （config/metrics.yaml 优先；词表未收录的指标退回“虚警率、错误率、损失、时间等越小越好”）。
         """
         findings = []
         proposed = self.proposed
@@ -252,7 +254,9 @@ class ResultConsistencyCheck(Check):
                 elif MIN_WORDS_RE.search(word):
                     lower = True
                 else:
-                    lower = bool(LOWER_BETTER_RE.search(metric or header[col]))
+                    # 优先用 config/metrics.yaml 的指标方向；词表里没有时退回内置的“越小越好”正则
+                    known = load_vocabulary(config.CONFIG_DIR).metric_in(metric or header[col])
+                    lower = (not known.higher_is_better) if known else bool(LOWER_BETTER_RE.search(metric or header[col]))
                 ours_value = _cell_number(table, ours_row, col)
                 if ours_value is None:
                     continue
