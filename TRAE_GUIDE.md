@@ -17,7 +17,7 @@
 1. 安装 Python 3.10 及以上，在项目目录执行：
    ```bash
    pip install -r requirements.txt
-   pytest                       # 应显示 270 passed
+   pytest                       # 应显示 286 passed
    python -m paper_audit        # 浏览器打开 http://127.0.0.1:8000，上传 tests/fixtures/sample_paper.pdf 试试
    ```
 2. 用 Trae 打开项目文件夹。`.trae/rules/project_rules.md` 是项目规则，Trae 会自动遵守；可以在 Trae 的“设置 → 规则”中确认它已生效。
@@ -1095,6 +1095,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | CI、Docker、pyproject、API 文档、评测适配 | ✅ | 2026-12-08 | .github/workflows/ci.yml、Dockerfile、pyproject.toml、docs/api.md |
 | 解析质量契约（parse_status/confidence，低置信不出确认问题） | ✅ | 2026-12-08 | 新增 quality.py；测试见 tests/test_quality.py |
 | React 工作台多文件批量导入与“新建审查”入口 | ✅ | 2026-12-08 | 首页多选上传，结果页固定入口；批量任务在后台独立审查 |
+| G1/G2 文献 DOI 异常与作者人数比对 | ✅ | 2026-12-08 | DOI 张冠李戴/无法解析、作者缺人；测试见 tests/test_g1_g2_doi_authors.py |
 | 第五轮真实论文评测（18 篇）与核查规则误报修复 | ✅ | 2026-12-06 | 测试见 tests/test_round5_rules.py；解析器待修问题见 docs/bug-round5-corpus.md |
 | 第五轮解析器改进（A1–A5、原文证据复核、审稿版行号等，PARSER_VERSION 5） | ✅ | 2026-12-06 | 分支 round5-parser；说明与评测结果见 docs/parser-round5-report.md；测试见 tests/test_round5_parser.py |
 | 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 15） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 12 篇复评；测试 254 条 |

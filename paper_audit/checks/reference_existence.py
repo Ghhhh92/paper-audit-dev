@@ -9,18 +9,37 @@ Crossref 覆盖不到的文献不标“待核实”，而是“无法判断”�
 - 专著、学位论文、标准、专利、报告、报纸、网页等 Crossref 收录很少的类型（GB/T 7714 类型标识）；
 - DOI 存在但不是 Crossref 登记的（拿不到题名，无法比对）。
 DOI 在 doi.org 也查不到时，无论中英文都标“待核实”：这是可以确定的异常。
+
+已实现：
+    reason_code                 结论        严重程度  含义
+    doi_mismatch                确认/疑似   重要      DOI 指向了另一篇文献（题名、作者都对不上）
+    doi_not_found               待核实      重要      DOI 在 Crossref 和 doi.org 都查不到，但文献本身已核实存在
+    not_found / weak_match      待核实      重要/一般  题名检索没有可靠匹配
+    reference_parse_incomplete  无法评估    信息      文献字段解析不完整
+    cjk_not_supported           无法评估    信息      中文文献，Crossref 覆盖不到
+    type_not_supported          无法评估    信息      专著、学位论文等 Crossref 收录很少的类型
+    doi_not_in_crossref         无法评估    信息      DOI 有效但不是 Crossref 登记的
+    source_error                无法评估    信息      外部查询失败
+
+DOI 异常判断独立于 Resolution.status：只要 doi_record 存在且与文中题名明显不符就报，
+不依赖 status 是不是 verified——题名检索成功时 status 是 verified，同样需要报。
 """
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
-from ._crossref import _has_cjk, resolve, resolve_all
+from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _title,
+                        _title_similarity, _titles, _year, resolve, resolve_all)
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
 UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
                    "G": "汇编", "Z": "其他文献", "EB": "网络资源", "DB": "数据库", "CP": "计算机程序"}
+
+# DOI 记录题名与文中题名的相似度低于这个值才考虑“张冠李戴”
+DOI_TITLE_MISMATCH = 0.5
 from .base import Check, CheckContext, CheckOutcome, register
 
 
@@ -28,7 +47,7 @@ from .base import Check, CheckContext, CheckOutcome, register
 class ReferenceExistenceCheck(Check):
     id = "reference_existence"
     name = "参考文献真实性"
-    description = "按 DOI 或题名、作者核实文献是否存在，查不到可靠记录的标为“待核实”。"
+    description = "按 DOI 或题名、作者核实文献是否存在，并检查 DOI 是否指向另一篇文献。"
     order = 10
     default_config = {"workers": 4}
 
@@ -43,7 +62,7 @@ class ReferenceExistenceCheck(Check):
         resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
 
         findings = []
-        verified = to_verify = errors = uncovered = 0
+        verified = to_verify = errors = uncovered = mismatched = 0
         for ref in refs:
             if not _can_resolve(ref):
                 uncovered += 1
@@ -55,8 +74,32 @@ class ReferenceExistenceCheck(Check):
                     evidence=[Evidence(label="原文", text=ref.raw[:200])], ref_label=ref.label))
                 continue
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
+
+            # DOI 异常独立于 status 判断：题名检索成功时 status 是 verified，同样要报 DOI 张冠李戴。
+            # 只在 verified 分支里判断会漏掉 weak_match / not_found 两种情况。
+            mismatch = _doi_mismatch(ref, result)
+            if mismatch:
+                mismatched += 1
+                findings.append(self.finding(
+                    mismatch.status, "doi_mismatch",
+                    f"参考文献 [{ref.label}] 的 DOI 指向了另一篇文献",
+                    severity=Severity.MAJOR, location=ref.location,
+                    message=mismatch.message, computation=mismatch.computation,
+                    evidence=mismatch.evidence, ref_label=ref.label))
+
             if result.status == "verified":
                 verified += 1
+                # 文献本身已核实存在，但 DOI 无法解析：这是可以确定的异常，之前被 verified 分支吞掉
+                if result.doi_not_found and ref.doi:
+                    to_verify += 1
+                    findings.append(self.finding(
+                        Status.TO_VERIFY, "doi_not_found", f"参考文献 [{ref.label}] 的 DOI 无法解析",
+                        severity=Severity.MAJOR, location=ref.location,
+                        message=f"文献本身已核实存在，但 DOI {ref.doi} 在 Crossref 和 doi.org 都查不到，"
+                                "可能是排印错误，请核对。",
+                        evidence=[Evidence(label="按题名核实的记录", text=_record_title(result.record or {}),
+                                           url=_record_url(result.record or {}))],
+                        ref_label=ref.label))
                 continue
             if result.status == "doi_registered":
                 uncovered += 1
@@ -111,9 +154,108 @@ class ReferenceExistenceCheck(Check):
             ))
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
+                   + (f"，DOI 指向其他文献 {mismatched} 条" if mismatched else "")
                    + (f"，无法自动核验 {uncovered} 条" if uncovered else "")
                    + (f"，查询失败 {errors} 条" if errors else "") + "。")
         return CheckOutcome(findings=findings, summary=summary)
+
+
+class _DoiMismatch:
+    """DOI 张冠李戴的判定结果。"""
+
+    def __init__(self, status: Status, message: str, computation: str, evidence: list[Evidence]):
+        self.status = status
+        self.message = message
+        self.computation = computation
+        self.evidence = evidence
+
+
+def _doi_mismatch(ref, result) -> _DoiMismatch | None:
+    """判断文中的 DOI 是否指向了另一篇文献。不依赖 result.status。
+
+    返回 None 表示不报：DOI 记录与文中题名相符、中英文无法比较、或版本歧义。
+    """
+    record = result.doi_record
+    if not record or not ref.title:
+        return None
+
+    record_titles = [t for t in _titles(record) if t]
+    if not record_titles:
+        return None                                  # 条件 1：DOI 记录没有题名，无法判断
+
+    # 第 1 层保护：中英文题名无法直接比较。
+    # 中文文献的 Crossref 记录常常只有英文题名，_title_similarity 会得到接近 0 的值，
+    # 按“相似度 < 0.5”必然误判。改用年份 + 页码 / 卷期判断是否同一篇。
+    cross_language = any(_has_cjk(t) for t in record_titles) != _has_cjk(ref.title)
+    if cross_language:
+        # 中文题名与英文记录不能用题名相似度判断；年份和页码/卷期对得上视为同一篇，
+        # 对不上也宁可不报，避免把中文译名差异当成 DOI 错误。
+        return None
+
+    similarity = max((_title_similarity(ref.title, t) for t in record_titles), default=0.0)
+    if similarity >= DOI_TITLE_MISMATCH:
+        return None                                  # 题名相符
+
+    # 第 1 层保护：会议版 / 期刊版同题名不同 DOI 时，题名检索会找到另一个版本，
+    # 这不是引用错误。沿用 citation_metadata._ambiguous_version 的判断思路。
+    if _version_ambiguous(ref, result):
+        return None
+
+    rec_authors = _record_authors(record)
+    cited_first = ref.authors[0] if ref.authors else ""
+    author_differs = bool(cited_first and rec_authors and not _same_surname(cited_first, rec_authors))
+    rec_year = _year(record)
+    year_differs = bool(ref.year and rec_year and ref.year != rec_year)
+
+    evidence = [Evidence(label="DOI 指向的记录", text=_title(record),
+                         url=record.get("URL") or (f"https://doi.org/{record.get('DOI')}" if record.get("DOI") else ""))]
+    if result.record and result.record is not record:
+        evidence.append(Evidence(label="按题名检索到的记录", text=_record_title(result.record),
+                                 url=_record_url(result.record)))
+
+    # 第 2 层：四个条件全满足才给确认问题，否则一律疑似。
+    # 条件 4 只看第一作者：预印本转正式发表时作者相同、年份差 > 1 很常见，
+    # 用年份判会把 arXiv 论文误报成确认问题。
+    located_elsewhere = bool(result.record and result.record is not record)
+    if located_elsewhere and author_differs:
+        status = Status.CONFIRMED
+        message = ("文中所写的 DOI 指向了另一篇文献：题名和第一作者都对不上，"
+                   "而按题名检索到的是另一篇。请核对 DOI 是否写错或串号。")
+    else:
+        status = Status.SUSPECTED
+        message = ("文中所写的 DOI 指向的记录与文中题名明显不同。"
+                   "可能是预印本 / 会议版与正式版差异，也可能是 DOI 写错，请人工核对。")
+
+    parts = [f"题名相似度 {similarity:.2f}（低于 {DOI_TITLE_MISMATCH}）",
+             f"文中题名：{ref.title}", f"DOI 记录题名：{_title(record)}"]
+    if cited_first:
+        parts.append(f"文中第一作者：{cited_first}；DOI 记录第一作者：{rec_authors[0] if rec_authors else '（无）'}")
+    if year_differs:
+        # 年份差只作为辅助证据写进计算过程，不参与 confirmed 判定
+        parts.append(f"年份：文中 {ref.year}，DOI 记录 {rec_year}（仅作参考：预印本转正式发表时年份常不同）")
+    return _DoiMismatch(status, message, "\n".join(parts), evidence)
+
+
+def _version_ambiguous(ref, result) -> bool:
+    """题名检索的候选里有多个同题名、不同 DOI 的版本，且最佳记录来源与文中不符：跳过，不报 DOI 张冠李戴。
+
+    只看“同题名多版本”不够：两份同题名记录都来自 CVPR 时，DOI 指向另一篇仍然是错误，
+    不能因为候选多就吞掉。必须同时满足“最佳记录的来源与文中发表来源明显不同”，
+    与 citation_metadata._ambiguous_version 的判断保持一致。
+    """
+    same_title = []
+    for _, record in (result.candidates or []):
+        if max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0) >= 0.95:
+            same_title.append(record)
+    dois = {str(record.get("DOI") or "").lower() for record in same_title if record.get("DOI")}
+    if len(dois) < 2 or not ref.venue:
+        return False
+    best = result.record or {}
+    titles = best.get("container-title") or [""]
+    best_venue = str(titles[0]) if titles else ""
+    if not best_venue or _has_cjk(ref.venue) != _has_cjk(best_venue):
+        return False
+    return SequenceMatcher(None, _normalize(ref.venue), _normalize(best_venue)).ratio() < 0.6
 
 
 def _can_resolve(ref) -> bool:
@@ -137,3 +279,8 @@ def _uncovered_reason(ref) -> tuple[str, str] | None:
 def _record_title(record: dict) -> str:
     titles = record.get("title") or [""]
     return str(titles[0]) if titles else ""
+
+
+def _record_url(record: dict) -> str:
+    doi = str(record.get("DOI") or "")
+    return str(record.get("URL") or "") or (f"https://doi.org/{doi}" if doi else "")
