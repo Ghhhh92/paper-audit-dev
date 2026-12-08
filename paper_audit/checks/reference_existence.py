@@ -20,6 +20,7 @@ DOI 在 doi.org 也查不到时，无论中英文都标“待核实”：这是�
     type_not_supported          无法评估    信息      专著、学位论文等 Crossref 收录很少的类型
     doi_not_in_crossref         无法评估    信息      DOI 有效但不是 Crossref 登记的
     source_error                无法评估    信息      外部查询失败
+    cited_work_retracted        提示        重要      被引文献已被撤稿（Crossref updated-by / OpenAlex）
 
 DOI 异常判断独立于 Resolution.status：只要 doi_record 存在且与文中题名明显不符就报，
 不依赖 status 是不是 verified——题名检索成功时 status 是 verified，同样需要报。
@@ -32,7 +33,7 @@ from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
 from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _title,
-                        _title_similarity, _titles, _year, resolve, resolve_all)
+                        _title_similarity, _titles, _year, resolve, resolve_all, retraction_note)
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
 UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
@@ -49,7 +50,7 @@ class ReferenceExistenceCheck(Check):
     name = "参考文献真实性"
     description = "按 DOI 或题名、作者核实文献是否存在，并检查 DOI 是否指向另一篇文献。"
     order = 10
-    default_config = {"workers": 4}
+    default_config = {"workers": 4, "check_retraction": True}
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         refs = ctx.doc.references
@@ -62,7 +63,7 @@ class ReferenceExistenceCheck(Check):
         resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
 
         findings = []
-        verified = to_verify = errors = uncovered = mismatched = 0
+        verified = to_verify = errors = uncovered = mismatched = retracted = 0
         for ref in refs:
             if not _can_resolve(ref):
                 uncovered += 1
@@ -98,6 +99,16 @@ class ReferenceExistenceCheck(Check):
                         message=f"文献本身已核实存在，但 DOI {ref.doi} 在 Crossref 和 doi.org 都查不到，"
                                 "可能是排印错误，请核对。",
                         evidence=[Evidence(label="按题名核实的记录", text=_record_title(result.record or {}),
+                                           url=_record_url(result.record or {}))],
+                        ref_label=ref.label))
+                note = retraction_note(result.record) if ctx.cfg("check_retraction", True) else ""
+                if note:
+                    retracted += 1
+                    findings.append(self.finding(
+                        Status.ADVISORY, "cited_work_retracted", f"参考文献 [{ref.label}] 已被撤稿",
+                        severity=Severity.MAJOR, location=ref.location,
+                        message="引用已撤稿文献需要说明理由；数据来自 Crossref（含 Retraction Watch）或 OpenAlex。",
+                        evidence=[Evidence(label="撤稿记录", text=note,
                                            url=_record_url(result.record or {}))],
                         ref_label=ref.label))
                 continue
@@ -155,6 +166,7 @@ class ReferenceExistenceCheck(Check):
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
                    + (f"，DOI 指向其他文献 {mismatched} 条" if mismatched else "")
+                   + (f"，已撤稿 {retracted} 条" if retracted else "")
                    + (f"，无法自动核验 {uncovered} 条" if uncovered else "")
                    + (f"，查询失败 {errors} 条" if errors else "") + "。")
         return CheckOutcome(findings=findings, summary=summary)

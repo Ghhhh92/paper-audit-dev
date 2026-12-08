@@ -1,0 +1,82 @@
+# 指标词表：结果一致性与数值范围检查共用。
+#   label              中文显示名（报告和提示中使用）
+#   aliases            文中可能出现的写法（大小写不敏感）
+#   higher_is_better   指标方向，用于判断“最优”表述
+#   bounds             取值范围（百分制写法）；小数写法（0–1）会自动换算
+# 新增指标直接在这里加一项即可。
+metrics:
+  accuracy:
+    label: 准确率
+    aliases: [accuracy, acc, acc., top-1, top1, top-1 accuracy, 准确率, 正确率, 识别率, 精度]
+    higher_is_better: true
+    bounds: [0, 100]
+  precision:
+    label: 精确率
+    aliases: [precision, prec, 精确率, 查准率]
+    higher_is_better: true
+    bounds: [0, 100]
+  recall:
+    label: 召回率
+    aliases: [recall, sensitivity, 召回率, 查全率, 灵敏度]
+    higher_is_better: true
+    bounds: [0, 100]
+  specificity:
+    label: 特异度
+    aliases: [specificity, 特异度, 特异性]
+    higher_is_better: true
+    bounds: [0, 100]
+  f1:
+    label: F1 值
+    aliases: [f1, f1-score, f1 score, f-score, f-measure, f1值, macro-f1, micro-f1]
+    higher_is_better: true
+    bounds: [0, 100]
+  auc:
+    label: AUC
+    aliases: [auc, auroc, roc-auc, auc-roc]
+    higher_is_better: true
+    bounds: [0, 100]
+  iou:
+    label: 交并比
+    aliases: [iou, miou, jaccard, 交并比]
+    higher_is_better: true
+    bounds: [0, 100]
+  dice:
+    label: Dice 系数
+    aliases: [dice, dsc, dice coefficient]
+    higher_is_better: true
+    bounds: [0, 100]
+  map:
+    label: 平均精度
+    aliases: [map, mAP, mean average precision]
+    higher_is_better: true
+    bounds: [0, 100]
+  bleu:
+    label: BLEU
+    aliases: [bleu]
+    higher_is_better: true
+    bounds: [0, 100]
+  rouge:
+    label: ROUGE
+    aliases: [rouge, rouge-l, rouge-1, rouge-2]
+    higher_is_better: true
+    bounds: [0, 100]
+  error:
+    label: 错误率
+    aliases: [error, error rate, err, 错误率, 误差率, 误报率, 漏报率, wer, cer]
+    higher_is_better: false
+    bounds: [0, 100]
+  loss:
+    label: 损失
+    aliases: [loss, 损失]
+    higher_is_better: false
+  mse:
+    label: 均方误差
+    aliases: [mse, rmse, mae, 均方误差, 平均绝对误差]
+    higher_is_better: false
+  perplexity:
+    label: 困惑度
+    aliases: [perplexity, ppl, 困惑度]
+    higher_is_better: false
+
+# 表示“本文方法”的写法，用于在表格中找到作者自己的方法那一行
+ours_aliases: [ours, our method, our model, our approach, proposed, the proposed method, 本文方法, 本文, 我们的方法, 所提方法]

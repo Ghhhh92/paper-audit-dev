@@ -7,7 +7,12 @@ fixtures/clean_paper.pdf 是改正了全部错误的版本，任何核查项都�
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+# 测试默认关闭外部接口的 SQLite 持久缓存：模拟接口的数据不能写进真实缓存目录，
+# 否则不同测试、不同次运行之间会互相污染。需要测缓存的用例自己建临时 Cache。
+os.environ.setdefault("PA_SOURCE_CACHE", "0")
 
 import pytest
 

@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 from .. import config
 from ..parser.references import author_surname
 from ..parser.text import has_cjk
-from .base import DEFAULT_RATES, BibRecord, HttpClient, SourceError
+from .base import DEFAULT_RATES, BibRecord, Cache, HttpClient, SourceError
 from .providers import Arxiv, DataCite, Dblp, OpenAlex, SemanticScholar
 
 SOURCE_ALIASES = {
@@ -29,18 +29,32 @@ SOURCE_ALIASES = {
     "dblp": "dblp",
 }
 
-# 每个 httpx.Client 一份适配器，复用限速器和本次审查内的 URL 缓存
+# 每个 httpx.Client 一份适配器，复用限速器和持久缓存
 _ADAPTERS: "weakref.WeakKeyDictionary[Any, HttpClient]" = weakref.WeakKeyDictionary()
 _ADAPTERS_LOCK = threading.Lock()
+_CACHE: Optional[Cache] = None
 
 Scorer = Callable[[Any, dict[str, Any]], float]
 
 
+def _source_cache() -> Optional[Cache]:
+    """全进程共用一个 SQLite 缓存；PA_SOURCE_CACHE=0 时关闭。"""
+    global _CACHE
+    if not getattr(config, "SOURCE_CACHE", True):
+        return None
+    with _ADAPTERS_LOCK:
+        if _CACHE is None:
+            _CACHE = Cache(getattr(config, "SOURCE_CACHE_PATH", None),
+                           getattr(config, "SOURCE_CACHE_DAYS", 30.0))
+        return _CACHE
+
+
 def _http(client: Any) -> HttpClient:
+    cache = _source_cache()          # 先取缓存，再进适配器锁，避免锁重入
     with _ADAPTERS_LOCK:
         adapter = _ADAPTERS.get(client)
         if adapter is None:
-            adapter = HttpClient(client, DEFAULT_RATES)
+            adapter = HttpClient(client, DEFAULT_RATES, cache=cache)
             _ADAPTERS[client] = adapter
         return adapter
 
@@ -135,6 +149,8 @@ def bib_to_crossref(record: BibRecord) -> dict[str, Any]:
         "URL": url,
         "type": record.type or "",
         "_source": record.source,
+        "retracted": record.retracted,
+        "retraction_note": record.retraction_note or "",
     }
 
 

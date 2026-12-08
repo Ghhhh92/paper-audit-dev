@@ -37,6 +37,23 @@ ACCEPT_SCORE = 0.85
 REJECT_SCORE = 0.6
 
 
+def retraction_note(record: Optional[dict[str, Any]]) -> str:
+    """返回撤稿说明；没有撤稿信息时返回空字符串。
+
+    Crossref 用 updated-by 列出撤稿声明（含 Retraction Watch 数据），
+    额外来源（OpenAlex 等）在转换记录时写入 retracted / retraction_note。
+    """
+    if not record:
+        return ""
+    if record.get("retracted"):
+        return str(record.get("retraction_note") or "外部来源将这条文献标记为已撤稿")
+    for update in record.get("updated-by") or []:
+        if "retract" in str(update.get("type", "")).lower():
+            doi = update.get("DOI")
+            return f"撤稿声明 DOI：{doi}" if doi else "Crossref 记录包含撤稿声明"
+    return ""
+
+
 @dataclass
 class Resolution:
     status: str                         # verified / doi_registered / weak_match / not_found / error

@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -43,6 +46,58 @@ class SourceError(RuntimeError):
     pass
 
 
+# 404 也缓存：避免每次审查都为查不到的 DOI / 题名重复请求
+NOT_FOUND = {"__not_found__": True}
+
+
+# ---------------------------------------------------------------------------
+# 缓存
+# ---------------------------------------------------------------------------
+
+class Cache:
+    """SQLite 键值缓存，外部接口响应按查询键保存，默认 30 天过期。
+
+    缓存不可用（目录无权限、文件损坏）时静默退化为不缓存，不影响审查。
+    """
+
+    def __init__(self, path: Optional[Path], max_age_days: float = 30.0):
+        self.max_age = max_age_days * 86400
+        self._lock = threading.Lock()
+        self._db: Optional[sqlite3.Connection] = None
+        if path is None:
+            return
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(str(path), check_same_thread=False)
+            self._db.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, created REAL)")
+            self._db.commit()
+        except (OSError, sqlite3.Error):
+            self._db = None
+
+    def get(self, key: str) -> Optional[Any]:
+        if self._db is None:
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT value, created FROM cache WHERE key = ?", (key,)).fetchone()
+        if not row or time.time() - row[1] > self.max_age:
+            return None
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return None
+
+    def set(self, key: str, value: Any) -> None:
+        if self._db is None:
+            return
+        try:
+            payload = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?)", (key, payload, time.time()))
+            self._db.commit()
+
+
 # ---------------------------------------------------------------------------
 # 限速
 # ---------------------------------------------------------------------------
@@ -75,13 +130,13 @@ MAX_RETRIES = 2
 
 
 class HttpClient:
-    """包装调用方的 httpx.Client：统一 404、限速与重试，按 URL 做本次审查内的缓存。"""
+    """包装调用方的 httpx.Client：统一 404、限速、重试与持久缓存。"""
 
     def __init__(self, client: httpx.Client, rates: Optional[dict[str, float]] = None,
-                 cache: Optional[dict[str, Any]] = None):
+                 cache: Optional[Cache] = None):
         self.client = client
         self.rates = rates or {}
-        self.cache = cache if cache is not None else {}
+        self.cache = cache or Cache(None)
         self._limiters: dict[str, RateLimiter] = {}
         self._lock = threading.Lock()
 
@@ -94,8 +149,10 @@ class HttpClient:
     def get(self, url: str, *, params: Optional[dict] = None, headers: Optional[dict] = None,
             cache_key: Optional[str] = None, as_json: bool = True) -> Optional[Any]:
         """GET 请求。404 返回 None；网络错误重试后抛出 SourceError。"""
-        if cache_key and cache_key in self.cache:
-            return self.cache[cache_key]
+        if cache_key:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                return None if cached == NOT_FOUND else cached
         host = urlparse(url).netloc
         last_exc: Optional[Exception] = None
         for attempt in range(MAX_RETRIES + 1):
@@ -109,7 +166,7 @@ class HttpClient:
                 continue
             if resp.status_code == 404:
                 if cache_key:
-                    self.cache[cache_key] = None
+                    self.cache.set(cache_key, NOT_FOUND)
                 return None
             if resp.status_code in RETRY_STATUSES:
                 last_exc = SourceError(f"{host} 返回 {resp.status_code}")
@@ -121,7 +178,7 @@ class HttpClient:
             except ValueError as exc:
                 raise SourceError(f"{host} 返回内容无法解析：{exc}") from exc
             if cache_key:
-                self.cache[cache_key] = data
+                self.cache.set(cache_key, data)
             return data
         raise SourceError(f"请求失败：{url}（{last_exc}）")
 

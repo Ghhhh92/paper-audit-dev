@@ -8,6 +8,7 @@
     pp_written_as_percent   提示               一般      数值等于百分点差，却写成“提高 x%”
     table_total_mismatch    确认问题           重要      表格合计行与各数据行之和不符
     table_number_malformed  疑似问题           一般      表格中数值格式异常：同列都是 0.xxxx，某格写成 08630（漏写小数点）
+    value_out_of_bounds     确认问题/疑似问题  重要      指标取值超出定义范围（如准确率 120%）；表格置信度低时降为疑似
 
     “n/N (x%)” 分母写明了，算错即确认问题。
     “n (x%)” 的分母要从句中找（“of the 120 …”“共 120 例”）：同一句中另有一个 “n (x%)” 用这个分母算是对的，
@@ -25,9 +26,11 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
+from .. import config
 from ..models import Finding, Location, PaperDoc, Sentence, Severity, Status
 from ..parser import locate_text
 from ._numbers import decimals_of, fmt, to_decimal, within_rounding
+from ._vocab import load_vocabulary
 from .base import Check, CheckContext, CheckOutcome, register
 
 NUM = r"\d+(?:\.\d+)?"
@@ -94,6 +97,9 @@ SUM_PARTS_START_RE = re.compile(r"(?:of\s+which|including|among\s+(?:them|which)
 # 表格合计行：“Total”“合计”“总计”等
 TABLE_TOTAL_ROW_RE = re.compile(r"^\s*(?:total|sum|overall|all|合计|总计|总数|总和|共计|小计)\s*$", re.I)
 
+# 可参与取值范围检查的单元格：纯数字，可带百分号；带 ±、<、> 的格跳过，避免把区间当成单值
+CELL_NUMBER_RE = re.compile(rf"^\s*(?P<v>{NUM})\s*(?P<pct>[%％])?\s*$")
+
 
 @register
 class NumericAccuracyCheck(Check):
@@ -115,6 +121,7 @@ class NumericAccuracyCheck(Check):
                 findings += found
                 checked += n
         findings += self._check_table_totals(doc)
+        findings += self._check_table_bounds(doc)
         findings += self._check_number_format(doc)
         summary = f"核算了 {checked} 处数值，发现 {len(findings)} 处不符。"
         return CheckOutcome(findings=findings, summary=summary)
@@ -415,5 +422,58 @@ class NumericAccuracyCheck(Check):
                         message="各数据行相加与合计行不一致，请核对原表。",
                         location=location,
                         computation=f"{' + '.join(data_texts)} = {fmt(computed, 0)}，表中合计为 {total_text}",
+                    ))
+        return findings
+
+    def _check_table_bounds(self, doc: PaperDoc) -> list[Finding]:
+        """指标列的取值应落在定义范围内（如准确率、错误率为 0–100%）。
+
+        取值范围来自 config/metrics.yaml；只检查纯数字单元格，带 ± 或不等号的格跳过。
+        表格解析置信度低时结论降为疑似，避免把列错位当成论文问题。
+        """
+        vocab = load_vocabulary(config.CONFIG_DIR)
+        findings: list[Finding] = []
+        for table in doc.tables:
+            if not table.rows or table.confidence < 0.6:
+                continue
+            header = table.rows[0]
+            caption_metric = vocab.metric_in(table.caption or "")
+            for col in range(1, len(header)):
+                metric = vocab.metric_in(header[col]) or caption_metric
+                if not metric or not metric.bounds:
+                    continue
+                cells = []      # (行号, 原文, 数值, 是否带百分号)
+                for row in range(1, len(table.rows)):
+                    if col >= len(table.rows[row]):
+                        continue
+                    text = table.rows[row][col].strip()
+                    m = CELL_NUMBER_RE.match(text)
+                    if m:
+                        cells.append((row, text, Decimal(m.group("v")), bool(m.group("pct"))))
+                if not cells:
+                    continue
+                # 全列都是 0–1 的小数写法且没有百分号时，按 0–1 的范围比较
+                fraction = all(cell[2] <= 1 for cell in cells) and not any(cell[3] for cell in cells)
+                lo, hi = metric.bounds
+                if fraction:
+                    lo, hi = lo / 100, hi / 100
+                for row, text, value, _ in cells:
+                    if Decimal(str(lo)) <= value <= Decimal(str(hi)):
+                        continue
+                    bbox = None
+                    if row < len(table.cell_bboxes) and col < len(table.cell_bboxes[row]):
+                        bbox = table.cell_bboxes[row][col]
+                    status = Status.CONFIRMED if table.confidence >= 0.7 else Status.SUSPECTED
+                    name = f"表 {table.label}" if table.label else "表格"
+                    row_name = table.rows[row][0].strip() or f"第 {row + 1} 行"
+                    column = header[col].strip() or f"第 {col + 1} 列"
+                    findings.append(self.finding(
+                        status, "value_out_of_bounds",
+                        f"{name} 中 {metric.display_name} 取值越界：{text}",
+                        severity=Severity.MAJOR,
+                        message=f"“{row_name} / {column}”的值超出常见范围，可能是排印错误或表格列错位，请核对原表。",
+                        location=Location(page=table.page or 1,
+                                          bboxes=[bbox] if bbox else table.location.bboxes, quote=text),
+                        computation=f"{text} 不在 {lo}–{hi} 范围内（{metric.display_name}）",
                     ))
         return findings
