@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import config
 from .cache import parse_cached
 from .checks import Services
 from .parser import parse_pdf
@@ -31,7 +32,8 @@ def snapshot(paths: list[Path], cache_dir: Path | None = None) -> dict[str, dict
     for path in sorted((Path(p) for p in paths), key=lambda p: p.name):
         started = time.perf_counter()
         try:
-            doc = parse_cached(path, cache_dir) if cache_dir else parse_pdf(path)
+            doc = (parse_cached(path, cache_dir) if cache_dir
+                   else parse_pdf(path, ocr=config.OCR_ENABLED, tessdata=config.OCR_TESSDATA))
             _, findings = run_checks(doc, Services(pdf_path=path))
             out[path.name] = {
                 "seconds": round(time.perf_counter() - started, 3),

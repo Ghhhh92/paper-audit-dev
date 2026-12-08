@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from . import config
 from .models import PaperDoc
 from .parser import PARSER_VERSION, parse_pdf
 
@@ -21,6 +22,6 @@ def parse_cached(path: Path, cache_dir: Path) -> PaperDoc:
         doc = PaperDoc.model_validate_json(cache_file.read_text(encoding="utf-8"))
         doc.filename = path.name
         return doc
-    doc = parse_pdf(path)
+    doc = parse_pdf(path, ocr=config.OCR_ENABLED, tessdata=config.OCR_TESSDATA)
     cache_file.write_text(doc.model_dump_json(), encoding="utf-8")
     return doc

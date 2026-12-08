@@ -2,11 +2,12 @@
 
 import sys
 
+from .. import config
 from .pipeline import parse_pdf
 
 
 def main(path: str) -> None:
-    doc = parse_pdf(path)
+    doc = parse_pdf(path, ocr=config.OCR_ENABLED, tessdata=config.OCR_TESSDATA)
     print(f"题名：{doc.title}\n页数：{doc.page_count}\n")
     for ln in doc.lines():
         style = ("B" if ln.bold else " ") + f"{ln.size:>4.1f}"

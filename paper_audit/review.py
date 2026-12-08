@@ -37,7 +37,7 @@ def default_services(pdf_path: Optional[Path] = None) -> Services:
 def parse_document(pdf_path: Path, filename: Optional[str] = None,
                    http: Optional[httpx.Client] = None) -> tuple[PaperDoc, dict]:
     """解析 PDF，并在配置了 GROBID / MinerU 时做后处理增强；返回 (文档, 增强说明)。"""
-    doc = parse_pdf(pdf_path, filename)
+    doc = parse_pdf(pdf_path, filename, ocr=config.OCR_ENABLED, tessdata=config.OCR_TESSDATA)
     notes = enrich_document(doc, pdf_path, http)
     notes["parse_quality"] = assess_parse_quality(doc)
     return doc, notes

@@ -12,12 +12,16 @@ from . import layout, objects, references, regions, sentences
 from .text import TextStream
 
 
-def parse_pdf(path: str | Path, filename: Optional[str] = None) -> PaperDoc:
-    """依次：读出视觉行并分段 → 标注区域 → 检测表格区域 → 切句子、找引用 → 参考文献 → 图表公式对象。"""
+def parse_pdf(path: str | Path, filename: Optional[str] = None, *, ocr: bool = True,
+              tessdata: str = "") -> PaperDoc:
+    """依次：读出视觉行并分段 → 标注区域 → 检测表格区域 → 切句子、找引用 → 参考文献 → 图表公式对象。
+
+    ocr/tessdata 只影响扫描页：原生文字很少且图片覆盖过半时才调用 Tesseract。
+    """
     path = Path(path)
     with pymupdf.open(path) as pdf:
         dense: dict[int, list] = {}            # 矢量图形特别多的页：版面阶段读出的图形，表格检测复用
-        pages = layout.read_document(pdf, dense)
+        pages = layout.read_document(pdf, dense, ocr=ocr, tessdata=tessdata)
         lines = [ln for p in pages for ln in p.lines]
         title = regions.mark_regions(lines, layout.body_font_size(lines), {p.number: p.height for p in pages})
         page_tables = objects.detect_tables(pdf, lines, dense)

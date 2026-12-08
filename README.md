@@ -151,10 +151,16 @@ PA_LLM_BASE_URL=                  # 可选：OpenAI 兼容接口地址
 PA_LLM_API_KEY=
 PA_LLM_MODEL=                     # 配置后启用大模型兜底
 PA_LLM_MAX_CALLS=200
+PA_OCR=1                          # 设为 0 关闭扫描页 OCR
+PA_TESSDATA=                      # Tesseract 语言包目录；默认用 %LOCALAPPDATA%\pa_tessdata
 ```
 
 `config/checks.yaml` 配置核查项阈值和并发数；`config/forensics.yaml` 配置图像识别接口的请求/响应字段映射。
 GROBID/MinerU 在解析完成后做增强，不修改 `paper_audit/parser/` 的解析规则。
+
+扫描页 OCR：只有当页面原生文字少于 200 字符、且图片覆盖超过一半页面时才调用 Tesseract（需要安装
+Tesseract 及 `chi_sim`、`eng` 语言包），普通有文字层的论文不会触发。OCR 页面的 `read_status` 为 `ocr`，
+仍按扫描件处理（确认问题降为疑似）；OCR 失败时保留原有文字并标记为 `partial`。
 
 论文全文只在本机处理；查询外部数据库时只发送参考文献的题名、作者、DOI。
 
