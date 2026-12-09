@@ -171,6 +171,18 @@ Tesseract 及 `chi_sim`、`eng` 语言包），普通有文字层的论文不会
 上传按文件内容 sha256 去重：同一篇论文只保存一份，第二次审查直接复用已解析的 `paperdoc.json`；
 结果页的“重新审查”可以只勾选需要重跑的核查项。
 
+## 大模型复核离线评测（可选）
+
+先在 `.env` 配置 OpenAI 兼容接口（`PA_LLM_BASE_URL`、`PA_LLM_MODEL`，需要时加 `PA_LLM_API_KEY`），然后：
+
+```bash
+python -m paper_audit.llm_review data/reviews --out corpus/llm-review --checks numeric_accuracy,result_consistency
+```
+
+工具只读取已有的 `result.json` + `paperdoc.json`，不修改线上审查结果。大模型逐条判断“这条发现是否可能是规则误报”，
+输出 `llm_review.md` / `llm_review.json`：复核前后确认问题数、建议降级清单、与 `corpus/labels` 人工标注的冲突项。
+结果按“模型 + 提示词版本 + 发现内容”缓存，重复运行不会重复调用；未配置模型时命令直接退出并提示。
+
 论文全文只在本机处理；查询外部数据库时只发送参考文献的题名、作者、DOI。
 
 ## 许可证
