@@ -27,6 +27,7 @@ LOW = 0.5                # 低于这个置信度视为基本不可用
 
 def assess_parse_quality(doc: PaperDoc) -> dict[str, Any]:
     """就地标注每个对象的 parse_status/confidence，并在 doc.parse_quality 中汇总。"""
+    timings = doc.parse_quality.get("timings") if isinstance(doc.parse_quality, dict) else None
     for ref in doc.references:
         _assess_reference(ref)
     for figure in doc.figures:
@@ -41,6 +42,8 @@ def assess_parse_quality(doc: PaperDoc) -> dict[str, Any]:
         "tables": _summary(doc.tables),
         "equations": _summary(doc.equations),
     }
+    if timings:
+        doc.parse_quality["timings"] = timings      # 保留 pipeline 的阶段耗时，便于定位瓶颈
     return doc.parse_quality
 
 

@@ -113,7 +113,8 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
             found_table = None
             for below in directions:            # 先在本页（或全文）多数表格所在的一侧找
                 taken = [raw[k].bbox for k in assigned.values()]
-                found_table = _borderless_table(page, page_lines, cap, drawings, taken, below=below) \
+                found_table = _borderless_table(page, page_lines, cap, drawings, taken, below=below,
+                                                words=words) \
                     or _ruled_table(page, page_lines, cap, words, drawings, taken, below=below)
                 if found_table is not None:
                     break
@@ -173,13 +174,14 @@ def _caption_block_box(page_lines: list[Line], caption: Line, words: Optional[li
 
 
 def _borderless_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, drawings: Optional[list] = None,
-                      taken: Optional[list] = None, below: Optional[bool] = None):
+                      taken: Optional[list] = None, below: Optional[bool] = None,
+                      words: Optional[list] = None):
     """无线表格：表注下方（找不到再看上方）连续的、有明显列间距的行，用 PyMuPDF 的文字对齐策略切单元格。
 
     taken：已经分给其他表注的表格区域，其中的行不再收入（上一张表紧挨着本表注时，往上找会捡到它）。
     纯中文表头（“检测器名称实际虚警率检测概率”）去掉空白后像一句话，但有 3 段以上明显隔开的文字时仍算表格行。
     """
-    words = page.get_text("words")
+    words = words if words is not None else page.get_text("words")
     block = _caption_block_lines(page_lines, caption, words)
     i, j = page_lines.index(block[0]), page_lines.index(block[-1])
     taken = taken or []

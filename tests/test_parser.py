@@ -1,6 +1,20 @@
 """解析器：样例论文的文本行、区域、句子、引用、参考文献。"""
 
 from paper_audit.parser import expand_citation, locate_text
+from paper_audit.quality import assess_parse_quality
+
+
+def test_parse_timings_recorded(sample_doc):
+    timings = sample_doc.parse_quality["timings"]
+    assert set(timings) == {"layout", "regions", "tables", "sentences", "references", "objects", "total"}
+    assert all(value >= 0 for value in timings.values())
+
+
+def test_assess_parse_quality_keeps_timings(sample_doc):
+    doc = sample_doc.model_copy(deep=True)
+    before = dict(doc.parse_quality["timings"])
+    assess_parse_quality(doc)
+    assert doc.parse_quality["timings"] == before
 
 
 def test_basic_structure(sample_doc):
