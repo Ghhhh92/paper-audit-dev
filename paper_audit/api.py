@@ -81,6 +81,22 @@ def paper_dir(paper_id: str) -> Path:
     return path
 
 
+def _review_pdf(folder: Path) -> Path:
+    """审查对应的原始 PDF：旧审查在审查目录里，论文实体模式在 papers/<id>/ 下。"""
+    pdf = folder / "paper.pdf"
+    if pdf.exists():
+        return pdf
+    try:
+        paper_id = storage.read_json(folder / "result.json").get("paper_id") or ""
+    except (OSError, ValueError):
+        paper_id = ""
+    if re.fullmatch(r"[0-9a-f]{16}", paper_id):
+        candidate = config.DATA_DIR / "papers" / paper_id / "paper.pdf"
+        if candidate.exists():
+            return candidate
+    raise HTTPException(404, "论文原文件不存在")
+
+
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -343,7 +359,7 @@ def add_verdict(review_id: str, finding_id: str, body: VerdictRequest) -> dict:
 @app.get("/api/reviews/{review_id}/file")
 def review_file(review_id: str) -> FileResponse:
     """原始 PDF，供前端连续阅读器加载。"""
-    return FileResponse(review_dir(review_id) / "paper.pdf", media_type="application/pdf")
+    return FileResponse(_review_pdf(review_dir(review_id)), media_type="application/pdf")
 
 
 def _figure_rect(pdf_page: pymupdf.Page, figure: dict) -> Optional[pymupdf.Rect]:
@@ -384,7 +400,7 @@ def figure_image(review_id: str, index: int) -> FileResponse:
         page_no = (figures[index].get("location") or {}).get("page")
         if not page_no:
             raise HTTPException(404, "这张图没有页码")
-        with pymupdf.open(folder / "paper.pdf") as pdf:
+        with pymupdf.open(_review_pdf(folder)) as pdf:
             if not 1 <= page_no <= pdf.page_count:
                 raise HTTPException(404, "页码超出范围")
             page = pdf[page_no - 1]
@@ -401,7 +417,7 @@ def page_image(review_id: str, page: int) -> FileResponse:
     folder = review_dir(review_id)
     cached = folder / "pages" / f"{page}.png"
     if not cached.exists():
-        with pymupdf.open(folder / "paper.pdf") as pdf:
+        with pymupdf.open(_review_pdf(folder)) as pdf:
             if not 1 <= page <= pdf.page_count:
                 raise HTTPException(404, "页码超出范围")
             cached.parent.mkdir(exist_ok=True)
