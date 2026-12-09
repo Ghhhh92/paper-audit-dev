@@ -73,6 +73,15 @@ def test_figure_rect_finds_image_above_caption(tmp_path):
         assert _figure_rect(page, {"image_bboxes": [], "bboxes": []}) is None
 
 
+def test_mjs_is_served_as_javascript():
+    """pdfjs 的 worker 是 .mjs，必须以 JavaScript MIME 提供，否则浏览器拒绝加载。"""
+    import mimetypes
+
+    from paper_audit import api  # noqa: F401  （导入时注册 MIME 类型）
+
+    assert mimetypes.guess_type("pdf.worker.min.mjs")[0] == "text/javascript"
+
+
 def test_rejects_bad_input(client):
     assert client.post("/api/reviews", files={"file": ("a.txt", b"hello", "text/plain")}).status_code == 400
     assert client.get("/api/reviews/../../etc").status_code == 404

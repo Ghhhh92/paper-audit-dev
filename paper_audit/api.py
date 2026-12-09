@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import mimetypes
 import re
 import shutil
 import uuid
@@ -47,6 +48,10 @@ from .review import review_pdf
 STATIC_DIR = Path(__file__).parent / "static"
 PAGE_ZOOM = 2          # 页面图片的放大倍数：图片像素 = PDF 坐标 × PAGE_ZOOM
 MAX_UPLOAD_MB = 80
+
+# 部分 Windows 环境的 mimetypes 不认识 .mjs，会按 text/plain 返回；
+# 浏览器拒绝把 text/plain 当 ES module 加载，pdfjs 的 worker 会启动失败。
+mimetypes.add_type("text/javascript", ".mjs")
 
 app = FastAPI(title="学术论文可信性审查（demo）")
 jobs = JobManager()
