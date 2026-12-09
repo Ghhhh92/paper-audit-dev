@@ -52,6 +52,11 @@ def test_same_file_gets_same_paper_and_parse_is_reused(client, tmp_path):
     assert detail["paper_id"] == paper_id
     assert [check["check_id"] for check in detail["checks"]] == ["numbering"]
 
+    # 论文实体模式下审查目录没有 paper.pdf：文件与页面接口要从 papers/<id>/ 取
+    pdf = client.get(f"/api/reviews/{review_id}/file")
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+    assert client.get(f"/api/reviews/{review_id}/pages/1.png").status_code == 200
+
     paperdoc = tmp_path / "papers" / paper_id / "paperdoc.json"
     assert paperdoc.exists()
     mtime = paperdoc.stat().st_mtime_ns
