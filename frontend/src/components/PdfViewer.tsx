@@ -9,7 +9,8 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BBox, Finding } from "../types";
 import { STATUS_META } from "../lib/status";
 
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+// 带版本参数：避免浏览器复用修复 MIME 之前缓存的 text/plain 响应
+pdfjs.GlobalWorkerOptions.workerSrc = `${workerUrl}?v=${pdfjs.version}`;
 
 export interface ScrollTarget {
   page: number;
