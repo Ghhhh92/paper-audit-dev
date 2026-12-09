@@ -5,6 +5,9 @@
     partial  能定位但字段不全，只能参与弱结论
     missing 基本没解析出来，相关核查项不应给出“确认问题”
 
+页面级信号（read_status、scanned）用于混合文档：只有问题所在页的文字层不完整时，
+才把这一页的“确认问题”降为疑似，不影响其他页。
+
 置信度是规则给出的保守估计，不是统计概率；阈值集中在这里，方便按评测结果调整。
 """
 
@@ -41,6 +44,7 @@ def assess_parse_quality(doc: PaperDoc) -> dict[str, Any]:
         "figures": _summary(doc.figures),
         "tables": _summary(doc.tables),
         "equations": _summary(doc.equations),
+        "pages": _page_summary(doc.pages),
     }
     if timings:
         doc.parse_quality["timings"] = timings      # 保留 pipeline 的阶段耗时，便于定位瓶颈
@@ -55,6 +59,7 @@ def downgrade_low_confidence(doc: PaperDoc, findings: list) -> int:
         "equation": sum(1 for e in doc.equations if e.confidence >= CONFIDENT),
     }
     refs = {ref.label: ref for ref in doc.references}
+    pages = {page.number: page for page in doc.pages}
     downgraded = 0
     for finding in findings:
         if finding.status != Status.CONFIRMED:
@@ -67,6 +72,9 @@ def downgrade_low_confidence(doc: PaperDoc, findings: list) -> int:
             ref = refs[finding.ref_label]
             if ref.confidence < LOW:
                 note = f"参考文献 [{ref.label}] 解析置信度低，相关结论已降为疑似"
+        elif finding.location and finding.location.page in pages:
+            # 只有这一页文字层不完整时，只降级落在这一页的问题，而不是整篇降级
+            note = _page_note(pages[finding.location.page])
         if note:
             finding.status = Status.SUSPECTED
             finding.details = {**finding.details, "parse_downgrade": note}
@@ -143,3 +151,21 @@ def _summary(objects: list) -> dict[str, Any]:
 
 def _label(kind: str) -> str:
     return {"figure": "图", "table": "表", "equation": "公式"}.get(kind, kind)
+
+
+def _page_summary(pages: list) -> dict[str, Any]:
+    counts = {"native": 0, "ocr": 0, "partial": 0, "failed": 0}
+    for page in pages:
+        counts[page.read_status] = counts.get(page.read_status, 0) + 1
+    return {"total": len(pages), **counts, "scanned": sum(1 for page in pages if page.scanned)}
+
+
+def _page_note(page) -> str:
+    """这一页的文字来源是否可靠；不可靠时给“确认问题”的降级说明。"""
+    if page.read_status == "failed":
+        return f"第 {page.number} 页无法读出文字，相关结论已降为疑似"
+    if page.read_status == "partial":
+        return f"第 {page.number} 页文字层不完整，相关结论已降为疑似"
+    if page.read_status == "ocr" or page.scanned:
+        return f"第 {page.number} 页为扫描件，文字由 OCR 识别，可能有缺字、错字或漏行，相关结论已降为疑似"
+    return ""

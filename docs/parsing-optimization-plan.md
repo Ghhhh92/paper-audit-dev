@@ -162,8 +162,9 @@
 - B3：`fill_tables` 改为按 bbox/文本重叠匹配，不再按页码顺序 `zip`。
 - B4：`merge_tei_references` 先按 DOI/arXiv/标签精确匹配，再按题名相似度；
   只补空字段，不覆盖规则解析值。
-- B5：`parse_quality` 增加页级信号（栏数、是否有表格线、OCR 页），
-  供 `downgrade_low_confidence` 使用。
+- B5：`parse_quality` 增加页级信号（`read_status` 统计、扫描页标记）；
+  `downgrade_low_confidence` 只在“问题所在页”文字层不完整时降级，
+  混合文档不会因为少数扫描页而整篇降级。
 
 **验收**：
 - 未配置 GROBID/MinerU 时输出与阶段 2 完全一致；
