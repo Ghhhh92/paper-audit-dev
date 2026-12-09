@@ -169,6 +169,13 @@ button { cursor: pointer; }
 .info dd { margin: 0; word-break: break-all; }
 .error-panel { margin-top: 20px; padding: 18px; border-color: #b42318; }
 
+/* 重新审查 */
+.rerun { margin-top: 14px; padding: 16px 18px; }
+.rerun h2 { margin: 0 0 6px; font-size: 17px; }
+.rerun-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 12px 0; }
+.rerun-checks label { display: inline-flex; align-items: center; gap: 6px; }
+.rerun-actions { display: flex; gap: 8px; }
+
 /* 连续 PDF 阅读器 */
 .pdf-panel { margin-top: 14px; }
 .pdf-selection {

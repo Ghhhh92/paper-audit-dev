@@ -2,6 +2,8 @@
 
     GET  /                                   网页（static/index.html）
     GET  /api/checks                         核查项列表
+    POST /api/papers                         上传论文并按 sha256 去重，返回 paper_id
+    POST /api/papers/{id}/reviews            在同一篇论文上发起审查（可只跑指定核查项）
     POST /api/reviews                        上传 PDF 并审查（同步执行，返回结果）
     GET  /api/reviews                        历史审查
     POST /api/reviews/async                  上传 PDF 后立即返回，审查在后台执行
@@ -21,8 +23,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Literal, Optional
@@ -55,12 +59,25 @@ class VerdictRequest(BaseModel):
     expected_revision: int
 
 
+class PaperReviewRequest(BaseModel):
+    checks: list[str] = Field(default_factory=list)   # 为空表示运行全部核查项
+
+
 def review_dir(review_id: str) -> Path:
     if not re.fullmatch(r"[0-9a-f]{12}", review_id):
         raise HTTPException(404, "审查不存在")
     path = config.DATA_DIR / "reviews" / review_id
     if not path.exists():
         raise HTTPException(404, "审查不存在")
+    return path
+
+
+def paper_dir(paper_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{16}", paper_id):
+        raise HTTPException(404, "论文不存在")
+    path = config.DATA_DIR / "papers" / paper_id
+    if not (path / "paper.pdf").exists():
+        raise HTTPException(404, "论文不存在")
     return path
 
 
@@ -74,8 +91,8 @@ def list_checks() -> list[dict]:
     return [{"id": c.id, "name": c.name, "description": c.description} for c in load_checks()]
 
 
-async def _prepare_upload(file: UploadFile) -> tuple[Path, str]:
-    """校验上传文件并转换成 PDF，返回 (PDF 路径, 原始文件名)。"""
+async def _prepare_upload(file: UploadFile) -> tuple[Path, str, str]:
+    """校验上传文件并转换成 PDF，返回 (PDF 路径, 原始文件名, 文件内容 sha256)。"""
     content = await file.read()
     if not content:
         raise HTTPException(400, "文件为空")
@@ -95,21 +112,68 @@ async def _prepare_upload(file: UploadFile) -> tuple[Path, str]:
     token = uuid.uuid4().hex
     upload = tmp / f"{token}{suffix}"     # 每次上传用不同的临时文件名，避免同时上传时互相覆盖
     upload.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
 
     if suffix in {".docx", ".doc"}:
         out_dir = tmp / f"{token}_pdf"
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
-            return await asyncio.to_thread(convert.to_pdf, upload, out_dir), name
+            return await asyncio.to_thread(convert.to_pdf, upload, out_dir), name, digest
         except convert.ConversionError as exc:
             raise HTTPException(400, str(exc)) from exc
-    return upload, name
+    return upload, name, digest
+
+
+def _remove_temp_upload(pdf_path: Path) -> None:
+    """去重命中时删掉本次上传的临时文件（Word 转换会把 PDF 放在单独的临时目录里）。"""
+    if pdf_path.parent.name.endswith("_pdf"):
+        shutil.rmtree(pdf_path.parent, ignore_errors=True)
+    else:
+        pdf_path.unlink(missing_ok=True)
+
+
+@app.post("/api/papers")
+async def create_paper(file: UploadFile = File(...)) -> dict:
+    """上传论文并按文件内容去重；同一文件重复上传返回同一个 paper_id。"""
+    pdf_path, name, digest = await _prepare_upload(file)
+    paper_id = digest[:16]
+    folder = config.DATA_DIR / "papers" / paper_id
+    meta_path = folder / "meta.json"
+    if meta_path.exists():
+        _remove_temp_upload(pdf_path)
+        return storage.read_json(meta_path)
+    folder.mkdir(parents=True, exist_ok=True)
+    pdf_path.replace(folder / "paper.pdf")
+    meta = {"paper_id": paper_id, "filename": name, "sha256": digest, "created_at": now_iso()}
+    storage.write_json(meta_path, meta)
+    return meta
+
+
+@app.post("/api/papers/{paper_id}/reviews")
+def create_paper_review(paper_id: str, body: Optional[PaperReviewRequest] = None) -> dict:
+    """在同一篇论文上重新发起审查；可只运行指定的核查项，复用已解析的文档。"""
+    folder = paper_dir(paper_id)
+    meta_path = folder / "meta.json"
+    if not meta_path.exists():
+        raise HTTPException(404, "论文不存在")
+    meta = storage.read_json(meta_path)
+    requested = list(dict.fromkeys(body.checks)) if body and body.checks else []
+    known = {check.id for check in load_checks()}
+    unknown = [check for check in requested if check not in known]
+    if unknown:
+        raise HTTPException(400, f"未知核查项：{', '.join(unknown)}")
+    review_id = uuid.uuid4().hex[:12]
+    review_folder = config.DATA_DIR / "reviews" / review_id
+    review_folder.mkdir(parents=True)
+    jobs.submit(review_id, folder / "paper.pdf", review_folder, meta.get("filename", "paper.pdf"),
+                requested or None, paper_id=paper_id, paperdoc_path=folder / "paperdoc.json")
+    return {"review_id": review_id, "paper_id": paper_id, "status": "parsing"}
 
 
 @app.post("/api/reviews")
 async def create_review(file: UploadFile = File(...)) -> dict:
     """同步审查：上传后等待全部核查完成再返回（命令行和旧前端使用）。"""
-    pdf_path, name = await _prepare_upload(file)
+    pdf_path, name, _ = await _prepare_upload(file)
 
     # 审查要访问外部数据库，可能持续几十秒；放到线程里执行，避免阻塞其他请求
     result, doc = await asyncio.to_thread(review_pdf, pdf_path, filename=name)
@@ -125,7 +189,7 @@ async def create_review(file: UploadFile = File(...)) -> dict:
 @app.post("/api/reviews/async")
 async def create_review_async(file: UploadFile = File(...)) -> dict:
     """异步审查：立即返回 review_id，进度通过 /events 的 SSE 推送。"""
-    pdf_path, name = await _prepare_upload(file)
+    pdf_path, name, _ = await _prepare_upload(file)
     review_id = uuid.uuid4().hex[:12]
     folder = config.DATA_DIR / "reviews" / review_id
     folder.mkdir(parents=True)

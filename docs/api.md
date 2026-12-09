@@ -4,17 +4,21 @@
 
 ## 审查流程
 
-1. `POST /api/reviews/async` 上传 PDF/Word，立即返回 `review_id`；
-2. `GET /api/reviews/{review_id}/events` 订阅 SSE 进度；
-3. 收到 `done` 后 `GET /api/reviews/{review_id}` 取结果；
-4. 可选：查看参考文献、提交人工复核、导出报告。
+1. `POST /api/papers` 上传 PDF/Word，按文件内容 sha256 去重，返回 `paper_id`；
+2. `POST /api/papers/{paper_id}/reviews` 发起审查（`{"checks": []}` 表示全部核查项），立即返回 `review_id`；
+3. `GET /api/reviews/{review_id}/events` 订阅 SSE 进度；
+4. 收到 `done` 后 `GET /api/reviews/{review_id}` 取结果；
+5. 可选：查看参考文献、提交人工复核、导出报告；对同一 `paper_id` 可再次发起审查，复用已解析文档。
 
-同步接口 `POST /api/reviews` 保留给命令行和旧页面，会等到审查结束再返回。
+旧接口 `POST /api/reviews/async` 仍然可用（直接上传并审查，不建立论文实体）；同步接口
+`POST /api/reviews` 保留给命令行和旧页面，会等到审查结束再返回。
 
 ## 接口列表
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST | `/api/papers` | 上传论文并去重，返回 `paper_id`、`filename`、`sha256` |
+| POST | `/api/papers/{paper_id}/reviews` | 在论文上发起审查；body 可传 `{"checks":["numbering"]}`，空数组表示全部 |
 | GET | `/api/checks` | 核查项列表 |
 | POST | `/api/reviews/async` | 上传文件并开始异步审查 |
 | POST | `/api/reviews` | 上传文件并同步审查 |

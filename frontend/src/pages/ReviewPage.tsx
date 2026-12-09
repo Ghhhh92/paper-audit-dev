@@ -19,6 +19,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pdfTarget, setPdfTarget] = useState<ScrollTarget | null>(null);
   const [pdfMounted, setPdfMounted] = useState(false);
+  const [rerunOpen, setRerunOpen] = useState(false);
+  const [rerunChecks, setRerunChecks] = useState<Set<string>>(new Set());
+  const [rerunBusy, setRerunBusy] = useState(false);
+  const [rerunError, setRerunError] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -37,6 +41,9 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     setDoc(null);
     setSelectedId(null);
     setError("");
+    setRerunOpen(false);
+    setRerunBusy(false);
+    setRerunError("");
     load();
   }, [load]);
 
@@ -100,6 +107,34 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     setTab("pdf");
   };
 
+  const openRerun = () => {
+    setRerunChecks(new Set(review.checks.map((check) => check.check_id)));
+    setRerunError("");
+    setRerunOpen(true);
+  };
+
+  const startRerun = async () => {
+    if (!review.paper_id) return;
+    setRerunBusy(true);
+    setRerunError("");
+    try {
+      const { review_id } = await api.startPaperReview(review.paper_id, [...rerunChecks]);
+      window.location.hash = `#/review/${review_id}`;
+    } catch (err) {
+      setRerunError((err as Error).message);
+      setRerunBusy(false);
+    }
+  };
+
+  const toggleRerunCheck = (checkId: string) => {
+    setRerunChecks((previous) => {
+      const next = new Set(previous);
+      if (next.has(checkId)) next.delete(checkId);
+      else next.add(checkId);
+      return next;
+    });
+  };
+
   const toggleStatus = (status: Status) => {
     setStatusFilter((previous) => {
       const next = new Set(previous);
@@ -123,6 +158,9 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
           <a className="button" href="#/">＋ 新建审查</a>
           {finished && (
             <>
+              {review.paper_id && (
+                <button type="button" className="button" onClick={openRerun}>重新审查</button>
+              )}
               <a className="button" href={api.reportUrl(review.review_id)} target="_blank" rel="noreferrer">HTML 报告</a>
               <a className="button" href={api.reportUrl(review.review_id, "pdf")}>PDF 报告</a>
               <a className="button" href={api.reportUrl(review.review_id, "json")}>导出 JSON</a>
@@ -130,6 +168,37 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
           )}
         </div>
       </header>
+
+      {rerunOpen && review.paper_id && (
+        <section className="panel rerun">
+          <h2>重新审查</h2>
+          <p className="muted">复用已解析的文档，只重新运行勾选的核查项。</p>
+          <div className="rerun-checks">
+            {review.checks.map((check) => (
+              <label key={check.check_id}>
+                <input
+                  type="checkbox"
+                  checked={rerunChecks.has(check.check_id)}
+                  onChange={() => toggleRerunCheck(check.check_id)}
+                />
+                {check.name}
+              </label>
+            ))}
+          </div>
+          {rerunError && <p className="error">{rerunError}</p>}
+          <div className="rerun-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={rerunBusy || rerunChecks.size === 0}
+              onClick={startRerun}
+            >
+              {rerunBusy ? "正在提交……" : "开始重新审查"}
+            </button>
+            <button type="button" className="button" onClick={() => setRerunOpen(false)}>取消</button>
+          </div>
+        </section>
+      )}
 
       {!finished ? (
         <section className="progress">

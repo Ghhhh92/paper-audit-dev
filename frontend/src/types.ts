@@ -51,6 +51,7 @@ export interface Verdict {
 
 export interface ReviewResult {
   review_id: string;
+  paper_id?: string;
   filename: string;
   page_count: number;
   created_at: string;
