@@ -17,6 +17,7 @@ import pymupdf
 from ..models import BBox, Equation, Figure, Line, Location, Table
 from .layout import DENSE_DRAWINGS, horizontal_overlap, union_bboxes
 from .regions import match_caption
+from .table_structure import PageChar, read_page_chars, rebuild_table_grid
 from .text import has_cjk, join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
@@ -430,13 +431,18 @@ def _equations(lines: list[Line]) -> list[Equation]:
 # 表格内容
 # ---------------------------------------------------------------------------
 
-def fill_tables(tables: list[Table], page_tables: PageTables) -> None:
-    """把检测到的表格分给表注（assign_tables），填入 rows / cell_bboxes。"""
+def fill_tables(tables: list[Table], page_tables: PageTables,
+                pdf: Optional[pymupdf.Document] = None) -> None:
+    """把检测到的表格分给表注（assign_tables），填入 rows / cell_bboxes。
+
+    传入 pdf 时，用页面字符重建表格结构（见 table_structure.py）；不传则沿用 extract() 的纯文本矩阵。
+    """
     pages = sorted({t.page for t in tables if t.page})
     per_page = {p: ([union_bboxes(t.location.bboxes) for t in tables if t.page == p], page_tables.get(p, []))
                 for p in pages}
     votes = [caption_side_votes(boxes, raw) for boxes, raw in per_page.values()]
     document_votes = (sum(v[0] for v in votes), sum(v[1] for v in votes))
+    chars_cache: dict[int, list[PageChar]] = {}
     for page_no in pages:
         page_objs = [t for t in tables if t.page == page_no]
         boxes, raw_tables = per_page[page_no]
@@ -446,8 +452,14 @@ def fill_tables(tables: list[Table], page_tables: PageTables) -> None:
                         for key in [_caption_key(page_no, t.location.bboxes[0])] if key in recorded}
         else:                                     # 直接传入普通字典（测试）时现场配对
             assigned = assign_tables(boxes, raw_tables, document_votes)
+        page = pdf[page_no - 1] if pdf is not None else None
         for ci, ti in assigned.items():
-            _fill_table_rows(page_objs[ci], raw_tables[ti])
+            chars = None
+            if page is not None:
+                if page_no not in chars_cache:
+                    chars_cache[page_no] = read_page_chars(page)
+                chars = chars_cache[page_no]
+            _fill_table_rows(page_objs[ci], raw_tables[ti], page, chars)
 
 
 class _StackedTable:
@@ -582,6 +594,7 @@ def fill_empty_tables_with_layout(pdf: pymupdf.Document, tables: list[Table]) ->
     这里只补空表，不修改已经解析出的表格，也不把模型结果用于其他判断。
     """
     cache: dict[tuple[int, int, int], list] = {}
+    chars_cache: dict[int, list[PageChar]] = {}
     used: dict[int, list[BBox]] = {}
     for table in tables:
         if table.rows:
@@ -627,21 +640,34 @@ def fill_empty_tables_with_layout(pdf: pymupdf.Document, tables: list[Table]) ->
         if not candidates:
             continue
         raw = min(candidates, key=lambda item: item[:2])[2]
-        _fill_table_rows(table, raw)
+        if page_no not in chars_cache:
+            chars_cache[page_no] = read_page_chars(page)
+        _fill_table_rows(table, raw, page, chars_cache[page_no])
         if table.rows:
             used.setdefault(page_no, []).append(raw.bbox)
 
 
-def _fill_table_rows(table: Table, raw) -> None:
-    """把 PyMuPDF 的表格结果转成 rows；三线表常把多行数据合并进一个单元格，需要按换行拆开。"""
-    rows = raw.extract()
+def _fill_table_rows(table: Table, raw, page: Optional[pymupdf.Page] = None,
+                     chars: Optional[list[PageChar]] = None) -> None:
+    """把 PyMuPDF 的表格结果转成 rows；三线表常把多行数据合并进一个单元格，需要按换行拆开。
+
+    传入 page 时先尝试重建表格结构（table_structure.rebuild_table_grid）；
+    重建条件不满足（普通表格）时仍用 extract() 的原结果。
+    """
+    grid = rebuild_table_grid(raw, page, chars) if page is not None else None
+    if grid is not None:
+        rows, all_boxes = grid.rows, grid.cell_bboxes
+    else:
+        rows = raw.extract()
+        all_boxes = [list(getattr(row, "cells", [])) for row in getattr(raw, "rows", [])]
+        all_boxes += [[] for _ in range(len(rows) - len(all_boxes))]
     out_rows: list[list[str]] = []
     out_boxes: list[list[Optional[BBox]]] = []
     for i, row in enumerate(rows):
         cells = [str(cell) if cell is not None else "" for cell in row]
         if not any(cell.strip() for cell in cells):
             continue
-        cell_boxes = list(getattr(raw.rows[i], "cells", [])) if i < len(raw.rows) else []
+        cell_boxes = list(all_boxes[i]) if i < len(all_boxes) else []
         cell_boxes += [None] * (len(cells) - len(cell_boxes))
         counts = {len(cell.split("\n")) for cell in cells if cell.strip()}
         n = counts.pop() if len(counts) == 1 else 1
