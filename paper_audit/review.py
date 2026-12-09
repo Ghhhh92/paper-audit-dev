@@ -14,6 +14,7 @@ from .checks import CheckContext, Services, evidence, load_checks
 from .enrich import enrich_document
 from .forensics import build_forensics_client
 from .llm import LlmClient
+from .llm_review import ReviewCache, apply_llm_review
 from .models import CheckRun, Finding, PaperDoc, ReviewResult, Status
 from .parser import parse_pdf
 from .quality import assess_parse_quality, downgrade_low_confidence
@@ -76,6 +77,17 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
             if f.status == Status.CONFIRMED:
                 f.status = Status.SUSPECTED
                 f.message = f"{f.message}{evidence.SCANNED_NOTE}" if f.message else evidence.SCANNED_NOTE
+    if config.LLM_REVIEW_ENABLED and services.llm is not None:
+        # 可选复核：只把“确认问题 + 可能误报”降为疑似，疑似问题只加备注，失败时保持规则结论
+        try:
+            cache = ReviewCache(config.DATA_DIR / "llm_review_cache.json")
+            changed = apply_llm_review(doc, findings, services.llm, cache,
+                                       max_findings=config.LLM_REVIEW_MAX,
+                                       batch_size=config.LLM_REVIEW_BATCH)
+            if changed:
+                log.info("大模型复核将 %d 条确认问题降为疑似", changed)
+        except Exception:
+            log.exception("大模型复核失败，保留规则结论")
     findings.sort(key=lambda f: (STATUS_ORDER.index(f.status.value), f.location.page if f.location else 999))
     return runs, findings
 

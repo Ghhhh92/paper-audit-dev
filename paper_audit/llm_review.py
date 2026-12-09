@@ -1,8 +1,9 @@
-"""大模型复核离线评测：对已有审查结果中的确认/疑似问题做一次复核，不改线上流程。
+"""大模型复核：离线评测已有审查结果，也提供在线可选复核。
 
-输入是 data/reviews 下的 result.json + paperdoc.json；输出 llm_review.json 和 llm_review.md。
-大模型只回答“这条发现是否可能是规则误报”，不会修改原审查结果，也不会新增发现项。
-没有配置大模型时命令直接退出，提示在 .env 中设置 PA_LLM_BASE_URL / PA_LLM_MODEL。
+离线评测读取 data/reviews 下的 result.json + paperdoc.json，输出 llm_review.json 和 llm_review.md，
+不修改原审查结果；在线复核由 PA_LLM_REVIEW=1 开启，只把“确认问题 + 可能误报”降为疑似，
+疑似问题只加备注，永不删除或升级结论。
+大模型只回答“这条发现是否可能是规则误报”，没有配置模型时保持规则结论不变。
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import httpx
 
 from . import config, storage
 from .llm import LlmClient
-from .models import Finding, PaperDoc, now_iso
+from .models import Finding, PaperDoc, Status, now_iso
 from .parser.text import canonical_label
 
 PROMPT_VERSION = "1"
@@ -145,9 +146,10 @@ def review_items(llm: Any, items: list[dict[str, Any]], cache: ReviewCache,
         payload = json.dumps({"findings": [item for _, item in batch]}, ensure_ascii=False)
         data = llm.complete_json(REVIEW_SYSTEM, payload)
         if data is None:
-            # 调用失败不写缓存，下次运行还可以重试
+            # 调用失败不写缓存，下次运行还可以重试；failed 标记避免在线复核给每条发现都加备注
             for _, item in batch:
-                results[item["id"]] = {"verdict": "uncertain", "reason": "大模型调用失败或未返回结果"}
+                results[item["id"]] = {"verdict": "uncertain", "reason": "大模型调用失败或未返回结果",
+                                       "failed": True}
             continue
         by_id: dict[str, dict[str, Any]] = {}
         reviews = data.get("reviews") if isinstance(data, dict) else None
@@ -164,6 +166,39 @@ def review_items(llm: Any, items: list[dict[str, Any]], cache: ReviewCache,
             results[item["id"]] = result
             cache.set(key, result)
     return results
+
+
+def apply_llm_review(doc: PaperDoc, findings: list[Finding], llm: Any, cache: ReviewCache,
+                     max_findings: int = 40, batch_size: int = 5) -> int:
+    """在线复核：只降级“确认问题 + invalid”，疑似问题只加备注，返回降级条数。
+
+    永不删除发现项、永不升级结论；调用失败时保持规则结果不变。
+    """
+    candidates = [finding for finding in findings
+                  if finding.status in (Status.CONFIRMED, Status.SUSPECTED)]
+    # 确认问题优先；超过预算的部分保持原样
+    candidates.sort(key=lambda finding: 0 if finding.status == Status.CONFIRMED else 1)
+    candidates = candidates[:max_findings]
+    if not candidates:
+        return 0
+
+    items = [build_review_item(finding, doc) for finding in candidates]
+    verdicts = review_items(llm, items, cache, batch_size=batch_size)
+    changed = 0
+    for finding in candidates:
+        result = verdicts.get(finding.id)
+        if not result or result.get("failed") or result["verdict"] == "valid":
+            continue
+        verdict = result["verdict"]
+        label = "可能误报" if verdict == "invalid" else "上下文不足"
+        note = f"大模型复核（{getattr(llm, 'model', '')}）：{label}。{result.get('reason', '')}".strip()
+        finding.details = {**finding.details, "llm_review": {
+            "verdict": verdict, "reason": result.get("reason", ""), "model": getattr(llm, "model", "")}}
+        if finding.status == Status.CONFIRMED and verdict == "invalid":
+            finding.status = Status.SUSPECTED
+            changed += 1
+        finding.message = f"{finding.message} {note}".strip() if finding.message else note
+    return changed
 
 
 def _action(finding: Finding, verdict: str) -> str:

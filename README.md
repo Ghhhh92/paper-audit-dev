@@ -151,6 +151,9 @@ PA_LLM_BASE_URL=                  # 可选：OpenAI 兼容接口地址
 PA_LLM_API_KEY=
 PA_LLM_MODEL=                     # 配置后启用大模型兜底
 PA_LLM_MAX_CALLS=200
+PA_LLM_REVIEW=0                   # 设为 1 开启在线复核（只降级确认问题，默认关闭）
+PA_LLM_REVIEW_MAX=40              # 单篇最多复核多少条确认/疑似问题
+PA_LLM_REVIEW_BATCH=5             # 每次请求包含多少条发现项
 PA_OCR=1                          # 设为 0 关闭扫描页 OCR
 PA_TESSDATA=                      # Tesseract 语言包目录；默认用 %LOCALAPPDATA%\pa_tessdata
 PA_SOURCE_CACHE=1                 # 设为 0 关闭外部文献接口的持久缓存
@@ -182,6 +185,10 @@ python -m paper_audit.llm_review data/reviews --out corpus/llm-review --checks n
 工具只读取已有的 `result.json` + `paperdoc.json`，不修改线上审查结果。大模型逐条判断“这条发现是否可能是规则误报”，
 输出 `llm_review.md` / `llm_review.json`：复核前后确认问题数、建议降级清单、与 `corpus/labels` 人工标注的冲突项。
 结果按“模型 + 提示词版本 + 发现内容”缓存，重复运行不会重复调用；未配置模型时命令直接退出并提示。
+
+在线复核默认关闭，配置模型后设 `PA_LLM_REVIEW=1` 开启。审查结束前会对确认/疑似问题做一次复核：
+确认问题被判“可能误报”时降为疑似并注明理由；疑似问题只加备注，不改变结论；模型不可用时保持规则结果。
+不删除任何发现项、不升级结论，单篇最多复核 `PA_LLM_REVIEW_MAX` 条。
 
 论文全文只在本机处理；查询外部数据库时只发送参考文献的题名、作者、DOI。
 
