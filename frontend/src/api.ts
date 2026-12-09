@@ -43,6 +43,21 @@ export const api = {
     form.append("file", file);
     return request("/api/reviews/async", { method: "POST", body: form });
   },
+  async createPaper(file: File): Promise<{ paper_id: string; filename: string }> {
+    const form = new FormData();
+    form.append("file", file);
+    return request("/api/papers", { method: "POST", body: form });
+  },
+  startPaperReview(paperId: string, checks: string[] = []) {
+    return request<{ review_id: string; paper_id: string; status: string }>(
+      `/api/papers/${paperId}/reviews`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ checks }),
+      },
+    );
+  },
   addVerdict(
     reviewId: string,
     findingId: string,

@@ -229,6 +229,7 @@ class ReviewResult(BaseModel):
     review_id: str
     filename: str
     page_count: int
+    paper_id: str = ""                    # 论文实体编号（按文件 sha256 去重）；旧结果没有该字段
     created_at: str = Field(default_factory=now_iso)
     checks: list[CheckRun] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)

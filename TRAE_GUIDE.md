@@ -1099,6 +1099,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 扫描页条件触发 OCR（可选 A，PARSER_VERSION 16） | ✅ | 2026-12-08 | 原生文字 <200 且图片覆盖 >50% 才调用 Tesseract；OCR 页仍按扫描件降级；测试见 tests/test_ocr.py |
 | 核验增强：撤稿提示、外部接口 SQLite 缓存、指标词表与取值越界 | ✅ | 2026-12-08 | 新增 config/metrics.yaml、checks/_vocab.py、sources Cache；测试见 tests/test_retraction.py、tests/test_metrics_vocab.py |
 | 工作台：连续 PDF 阅读器、图片墙、报告 PDF 导出 | ✅ | 2026-12-08 | 引入 pdfjs-dist；新增 /file、/figures/{i}.png；PDF 报告为可选 weasyprint |
+| 论文去重、复用解析与按核查项重跑 | ✅ | 2026-12-09 | 新增 /api/papers；paperdoc 按解析器版本缓存；结果页可勾选核查项重跑；测试见 tests/test_papers.py |
 | 第五轮真实论文评测（18 篇）与核查规则误报修复 | ✅ | 2026-12-06 | 测试见 tests/test_round5_rules.py；解析器待修问题见 docs/bug-round5-corpus.md |
 | 第五轮解析器改进（A1–A5、原文证据复核、审稿版行号等，PARSER_VERSION 5） | ✅ | 2026-12-06 | 分支 round5-parser；说明与评测结果见 docs/parser-round5-report.md；测试见 tests/test_round5_parser.py |
 | 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 15） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 12 篇复评；测试 254 条 |

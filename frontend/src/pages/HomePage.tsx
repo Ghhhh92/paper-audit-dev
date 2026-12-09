@@ -33,6 +33,12 @@ export default function HomePage() {
     );
   }
 
+  // 先建立论文实体（同一文件会去重），再发起审查；重复上传同一篇时复用已解析结果。
+  async function submitFile(file: File): Promise<{ review_id: string }> {
+    const paper = await api.createPaper(file);
+    return api.startPaperReview(paper.paper_id);
+  }
+
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (files.length === 0) return;
@@ -40,7 +46,7 @@ export default function HomePage() {
     setMessage("");
     if (files.length === 1) {
       try {
-        const { review_id } = await api.startReview(files[0]);
+        const { review_id } = await submitFile(files[0]);
         window.location.hash = `#/review/${review_id}`;
       } catch (error) {
         setMessage(`提交失败：${(error as Error).message}`);
@@ -55,7 +61,7 @@ export default function HomePage() {
     for (let index = 0; index < files.length; index += 1) {
       updateBatch(index, { status: "上传中" });
       try {
-        const { review_id } = await api.startReview(files[index]);
+        const { review_id } = await submitFile(files[index]);
         updateBatch(index, { status: "已提交", reviewId: review_id });
         succeeded += 1;
       } catch (error) {
