@@ -430,6 +430,9 @@ class NumericAccuracyCheck(Check):
 
         取值范围来自 config/metrics.yaml；只检查纯数字单元格，带 ± 或不等号的格跳过。
         表格解析置信度低时结论降为疑似，避免把列错位当成论文问题。
+
+        表注里的指标只在“方法 + 一个数值列”的简单表格中作为列指标兜底；
+        多列表格必须由列头命中指标，否则会把 BLEU 表注套到训练开销（10^19）列上。
         """
         vocab = load_vocabulary(config.CONFIG_DIR)
         findings: list[Finding] = []
@@ -439,12 +442,18 @@ class NumericAccuracyCheck(Check):
             header = table.rows[0]
             caption_metric = vocab.metric_in(table.caption or "")
             for col in range(1, len(header)):
-                metric = vocab.metric_in(header[col]) or caption_metric
+                metric = vocab.metric_in(header[col])
+                if metric is None and caption_metric and len(header) == 2:
+                    metric = caption_metric
                 if not metric or not metric.bounds:
                     continue
                 cells = []      # (行号, 原文, 数值, 是否带百分号)
                 for row in range(1, len(table.rows)):
                     if col >= len(table.rows[row]):
+                        continue
+                    previous = table.rows[row][col - 1].strip() if col > 0 else ""
+                    if previous in {"·", "×"} or previous.endswith(("·", "×")):
+                        # 科学计数法被表格切分：'2.3', '·', '1019'；'1019' 是 10^19 的指数部分
                         continue
                     text = table.rows[row][col].strip()
                     m = CELL_NUMBER_RE.match(text)

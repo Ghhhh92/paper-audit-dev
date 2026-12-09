@@ -36,6 +36,38 @@ def test_fraction_values_within_bounds_are_not_reported():
     assert not by_reason(run(doc, "numeric_accuracy"), "value_out_of_bounds")
 
 
+def _with_caption(table_rows, caption):
+    doc = text_doc("结果见表 1。", tables=[table_rows])
+    doc.tables[0].caption = caption
+    return doc
+
+
+def test_caption_metric_is_not_applied_to_every_column():
+    """表注提到 BLEU，但表格还有训练开销列（10^19）：不能把 BLEU 范围套到所有列。"""
+    doc = _with_caption([
+        ["Model", "", "EN-DE", "EN-FR", "EN-DE", "EN-FR"],
+        ["GNMT + RL", "", "24.6", "39.92", "2.3", "1019"],
+        ["ConvS2S", "", "25.16", "40.46", "9.6", "1018"],
+    ], "Table 2: The Transformer achieves better BLEU scores at a fraction of the training cost.")
+    assert not by_reason(run(doc, "numeric_accuracy"), "value_out_of_bounds")
+
+
+def test_scientific_notation_tail_is_skipped():
+    """科学计数法被切成 '2.3'、'·'、'1019' 时，'1019' 不是独立的指标值。"""
+    doc = _with_caption([
+        ["Model", "BLEU", "Note", "BLEU"],
+        ["GNMT + RL", "24.6", "·", "1019"],
+    ], "表 1 BLEU 结果")
+    assert not by_reason(run(doc, "numeric_accuracy"), "value_out_of_bounds")
+
+
+def test_caption_metric_still_works_for_single_value_column():
+    """只有“方法 + 一个数值列”的简单表格仍可用表注中的指标名。"""
+    doc = _with_caption([["方法", "数值"], ["本文方法", "120"]], "表 1 各方法准确率")
+    findings = by_reason(run(doc, "numeric_accuracy"), "value_out_of_bounds")
+    assert len(findings) == 1
+
+
 def test_lower_is_better_metric_comes_from_vocabulary():
     """“误报率”不在旧的内置正则里，靠 metrics.yaml 判断“越小越好”。"""
     doc = text_doc("本文方法在误报率上最优。",
