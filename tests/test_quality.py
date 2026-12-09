@@ -5,7 +5,8 @@ from __future__ import annotations
 import httpx
 
 from paper_audit.checks import Services
-from paper_audit.models import (Equation, Figure, Finding, Location, PaperDoc, Reference, Table, Severity, Status)
+from paper_audit.models import (Equation, Figure, Finding, Location, Page, PaperDoc, Reference, Table, Severity,
+                                Status)
 from paper_audit.quality import assess_parse_quality, downgrade_low_confidence
 from paper_audit.review import run_checks
 
@@ -63,6 +64,44 @@ def test_downgrade_absence_when_object_type_has_no_confident_parse():
     assert finding.status == Status.SUSPECTED
     assert finding.details["parse_downgrade"]
     assert figure_finding.status == Status.CONFIRMED      # 图有高置信对象，不因表格解析差而连带降级
+
+
+def test_downgrade_only_findings_on_incomplete_pages():
+    doc = PaperDoc(
+        filename="mixed.pdf", page_count=2,
+        pages=[Page(number=1, width=100, height=100),
+               Page(number=2, width=100, height=100, read_status="partial")],
+    )
+    native = Finding(id="numeric_accuracy-1", check_id="numeric_accuracy", status=Status.CONFIRMED,
+                     severity=Severity.MAJOR, reason_code="value_out_of_bounds",
+                     title="第 1 页的数值越界", location=Location(page=1, bboxes=[(0, 0, 10, 10)]))
+    partial = Finding(id="numeric_accuracy-2", check_id="numeric_accuracy", status=Status.CONFIRMED,
+                      severity=Severity.MAJOR, reason_code="value_out_of_bounds",
+                      title="第 2 页的数值越界", location=Location(page=2, bboxes=[(0, 0, 10, 10)]))
+
+    quality = assess_parse_quality(doc)
+    assert quality["pages"] == {"total": 2, "native": 1, "ocr": 0, "partial": 1,
+                                "failed": 0, "scanned": 0}
+    assert downgrade_low_confidence(doc, [native, partial]) == 1
+    assert native.status == Status.CONFIRMED              # 第 1 页是原生文字，不受第 2 页影响
+    assert partial.status == Status.SUSPECTED
+    assert "第 2 页" in partial.details["parse_downgrade"]
+
+
+def test_scanned_page_downgrade_note():
+    doc = PaperDoc(
+        filename="scan.pdf", page_count=2,
+        pages=[Page(number=1, width=100, height=100),
+               Page(number=2, width=100, height=100, scanned=True, read_status="ocr")],
+    )
+    finding = Finding(id="numeric_accuracy-1", check_id="numeric_accuracy", status=Status.CONFIRMED,
+                      severity=Severity.MAJOR, reason_code="value_out_of_bounds",
+                      title="扫描页上的数值越界", location=Location(page=2, bboxes=[(0, 0, 10, 10)]))
+
+    assess_parse_quality(doc)
+    assert downgrade_low_confidence(doc, [finding]) == 1
+    assert finding.status == Status.SUSPECTED
+    assert "OCR" in finding.details["parse_downgrade"]
 
 
 def test_reference_existence_skips_unparsed_reference():
