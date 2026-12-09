@@ -1,0 +1,11 @@
+{
+  "file": "en-attention.pdf",
+  "tables": [
+    {
+      "label": "2",
+      "caption_contains": "BLEU",
+      "headers": ["BLEU", "EN-DE", "EN-FR", "Training Cost"],
+      "values": ["24.6", "39.92", "2.3e19"]
+    }
+  ]
+}
