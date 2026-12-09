@@ -13,6 +13,11 @@ from pathlib import Path
 # 测试默认关闭外部接口的 SQLite 持久缓存：模拟接口的数据不能写进真实缓存目录，
 # 否则不同测试、不同次运行之间会互相污染。需要测缓存的用例自己建临时 Cache。
 os.environ.setdefault("PA_SOURCE_CACHE", "0")
+# 测试不读取本机 .env 里的大模型配置，避免单元测试意外调用真实接口。
+os.environ.setdefault("PA_LLM_BASE_URL", "")
+os.environ.setdefault("PA_LLM_MODEL", "")
+os.environ.setdefault("PA_LLM_API_KEY", "")
+os.environ.setdefault("PA_LLM_REVIEW", "0")
 
 import pytest
 

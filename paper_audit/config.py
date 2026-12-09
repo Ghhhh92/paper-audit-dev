@@ -14,6 +14,9 @@
     PA_LLM_BASE_URL     OpenAI 兼容接口地址（可选）
     PA_LLM_API_KEY      大模型 API key
     PA_LLM_MODEL        模型名，配置后启用大模型兜底
+    PA_LLM_REVIEW       设为 1 开启在线复核：确认问题可能误报时降为疑似，疑似问题只加备注
+    PA_LLM_REVIEW_MAX   单篇论文最多复核多少条确认/疑似问题，默认 40
+    PA_LLM_REVIEW_BATCH 每次请求包含多少条发现项，默认 5
     PA_CONFIG_DIR       YAML 配置目录，默认 ./config
     PA_OCR              设为 0 关闭扫描页 OCR；默认开启
     PA_TESSDATA         Tesseract 语言包目录（需包含 chi_sim.traineddata/eng.traineddata）
@@ -59,6 +62,9 @@ LLM_BASE_URL = os.environ.get("PA_LLM_BASE_URL", "")
 LLM_API_KEY = os.environ.get("PA_LLM_API_KEY", "")
 LLM_MODEL = os.environ.get("PA_LLM_MODEL", "")
 LLM_MAX_CALLS = int(os.environ.get("PA_LLM_MAX_CALLS", "200"))
+LLM_REVIEW_ENABLED = os.environ.get("PA_LLM_REVIEW", "0") == "1"
+LLM_REVIEW_MAX = int(os.environ.get("PA_LLM_REVIEW_MAX", "40"))
+LLM_REVIEW_BATCH = int(os.environ.get("PA_LLM_REVIEW_BATCH", "5"))
 OCR_ENABLED = os.environ.get("PA_OCR", "1") == "1"
 
 

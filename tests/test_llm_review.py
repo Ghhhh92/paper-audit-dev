@@ -7,8 +7,12 @@ import sys
 from pathlib import Path
 
 from paper_audit import config, llm_review, storage
+from paper_audit.checks import Services
 from paper_audit.models import (Finding, Location, PaperDoc, ReviewResult, Sentence, Severity, Status,
                                 Table, now_iso)
+from paper_audit.review import run_checks
+
+from .conftest import text_doc
 
 TABLE = Table(
     label="2",
@@ -133,6 +137,66 @@ def test_review_cache_skips_second_llm_call(tmp_path):
     report = llm_review.run_reviews(reviews, tmp_path / "out", second)
     assert second.calls == 0
     assert report["summary"]["invalid"] == 1
+
+
+def test_apply_only_downgrades_confirmed_and_keeps_suspected():
+    """确认+invalid 才降级；疑似+invalid、确认+uncertain 都只加备注，不删除、不升级。"""
+    doc = PaperDoc(filename="p.pdf", page_count=1)
+    findings = [
+        _finding("a", Status.CONFIRMED, "numeric_accuracy", "确认 A：1019", "1019"),
+        _finding("b", Status.CONFIRMED, "numeric_accuracy", "确认 B：24.6", "24.6"),
+        _finding("c", Status.SUSPECTED, "result_consistency", "疑似 C", "24.6"),
+        _finding("d", Status.CONFIRMED, "numeric_accuracy", "确认 D", "39.2"),
+    ]
+    llm = FakeLlm({"a": "invalid", "b": "valid", "c": "invalid", "d": "uncertain"})
+    changed = llm_review.apply_llm_review(doc, findings, llm, llm_review.ReviewCache(None),
+                                          max_findings=10)
+    assert changed == 1
+    a, b, c, d = findings
+    assert a.status == Status.SUSPECTED and "可能误报" in a.message
+    assert a.details["llm_review"]["verdict"] == "invalid"
+    assert b.status == Status.CONFIRMED and "大模型" not in b.message
+    assert c.status == Status.SUSPECTED and "可能误报" in c.message
+    assert d.status == Status.CONFIRMED and "上下文不足" in d.message
+    assert len(findings) == 4                     # 没有任何发现项被删除
+
+
+def test_apply_keeps_findings_when_llm_fails():
+    doc = PaperDoc(filename="p.pdf", page_count=1)
+    findings = [_finding("a", Status.CONFIRMED, "numeric_accuracy", "确认 A", "1019")]
+    llm = FakeLlm({})
+    llm.complete_json = lambda system, user: None      # 模拟接口不可用
+    changed = llm_review.apply_llm_review(doc, findings, llm, llm_review.ReviewCache(None))
+    assert changed == 0
+    assert findings[0].status == Status.CONFIRMED
+    assert "大模型" not in findings[0].message
+
+
+def test_run_checks_applies_llm_review_when_enabled(tmp_path, monkeypatch):
+    from paper_audit import review as review_module
+
+    called = {}
+
+    def fake_apply(doc, findings, llm, cache, **kwargs):
+        called["yes"] = True
+        return 0
+
+    monkeypatch.setattr(config, "LLM_REVIEW_ENABLED", True)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(review_module, "apply_llm_review", fake_apply)
+    run_checks(text_doc("Result is shown in Table 1."), Services(llm=FakeLlm({})), ["numbering"])
+    assert called.get("yes")
+
+
+def test_run_checks_skips_llm_review_by_default(monkeypatch):
+    class RaisingLlm:
+        model = "fake-model"
+
+        def complete_json(self, system, user):
+            raise AssertionError("默认不应调用大模型复核")
+
+    monkeypatch.setattr(config, "LLM_REVIEW_ENABLED", False)
+    run_checks(text_doc("Result is shown in Table 1."), Services(llm=RaisingLlm()), ["numbering"])
 
 
 def test_cli_without_llm_exits_with_hint(tmp_path, monkeypatch, capsys):
