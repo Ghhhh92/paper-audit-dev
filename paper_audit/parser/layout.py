@@ -80,12 +80,13 @@ def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list
     tessdata：Tesseract 语言包目录；为空时使用系统默认目录。
     """
     pages = [Page(number=i + 1, width=pg.rect.width, height=pg.rect.height) for i, pg in enumerate(pdf)]
-    page_dicts, read_statuses = zip(*[_page_dict(pg, ocr, tessdata) for pg in pdf]) if pdf.page_count else ([], [])
+    page_dicts, read_statuses, scanned_flags = (zip(*[_page_dict(pg, ocr, tessdata) for pg in pdf])
+                                                 if pdf.page_count else ([], [], []))
     gutters = _line_number_spans(list(page_dicts))
     all_rows = [_merge_rows(_fragments(pg, d, drop), pg.rect.width) for pg, d, drop in zip(pdf, page_dicts, gutters)]
     _drop_running_lines(all_rows, [p.height for p in pages])
     next_block = 0
-    for page, pg, rows, read_status in zip(pages, pdf, all_rows, read_statuses):
+    for page, pg, rows, read_status, page_scanned in zip(pages, pdf, all_rows, read_statuses, scanned_flags):
         try:
             drawings = pg.get_drawings()
         except Exception:
@@ -93,25 +94,27 @@ def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list
         if dense_drawings is not None and len(drawings) > DENSE_DRAWINGS:
             dense_drawings[page.number] = drawings
         page.read_status = read_status
-        page.scanned = read_status != "native" or _is_scanned(pg)
+        page.scanned = read_status != "native" or page_scanned
         figure_rows = _rows_in_figures(rows, _figure_regions(pg, drawings))
         ordered, columns = _reading_order(rows, page.width)
         page.lines, next_block = _paragraphs(ordered, columns, page.number, next_block, figure_rows)
     return pages
 
 
-def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str) -> tuple[dict, str]:
-    """返回这一页的文字 dict 和读取状态；扫描页才尝试 OCR。"""
+def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str) -> tuple[dict, str, bool]:
+    """返回这一页的文字 dict、读取状态和扫描标记；扫描页才尝试 OCR。"""
     data = pg.get_text("dict")
+    image_infos = _image_infos(pg)
     text_chars = sum(len(span.get("text", "")) for block in data.get("blocks", [])
                      if block.get("type") == 0 for line in block.get("lines", []) for span in line.get("spans", []))
-    image_ratio = _image_area_ratio(pg)
+    image_ratio = _image_area_ratio(pg, image_infos)
+    page_scanned = _is_scanned(pg, image_infos)
     if text_chars == 0 and image_ratio == 0:
-        return data, "failed"
+        return data, "failed", page_scanned
     if text_chars >= SCAN_MIN_CHARS or image_ratio <= SCAN_IMAGE_AREA_RATIO:
-        return data, "native"
+        return data, "native", page_scanned
     if not ocr:
-        return data, "partial"
+        return data, "partial", page_scanned
     try:
         kwargs = {"language": "chi_sim+eng", "dpi": 200, "full": True}
         if tessdata:
@@ -121,21 +124,25 @@ def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str) -> tuple[dict, str]:
         ocr_chars = sum(len(span.get("text", "")) for block in ocr_data.get("blocks", [])
                         if block.get("type") == 0 for line in block.get("lines", []) for span in line.get("spans", []))
         if ocr_chars:
-            return ocr_data, "ocr"
+            return ocr_data, "ocr", page_scanned
     except Exception:
         # Tesseract/语言包不可用：保持原有文字，页级状态标记为部分读取
         pass
-    return data, "partial"
+    return data, "partial", page_scanned
 
 
-def _image_area_ratio(pg: pymupdf.Page) -> float:
+def _image_infos(pg: pymupdf.Page) -> list:
+    try:
+        return pg.get_image_info()
+    except Exception:
+        return []
+
+
+def _image_area_ratio(pg: pymupdf.Page, infos: Optional[list] = None) -> float:
     area = pg.rect.width * pg.rect.height
     if not area:
         return 0.0
-    try:
-        infos = pg.get_image_info()
-    except Exception:
-        return 0.0
+    infos = _image_infos(pg) if infos is None else infos
     covered = 0.0
     for info in infos:
         x0, y0, x1, y1 = info["bbox"]
@@ -143,13 +150,10 @@ def _image_area_ratio(pg: pymupdf.Page) -> float:
     return min(1.0, covered / area)
 
 
-def _is_scanned(pg: pymupdf.Page) -> bool:
+def _is_scanned(pg: pymupdf.Page, infos: Optional[list] = None) -> bool:
     """整页被一张图片覆盖（面积 80% 以上）：扫描件，文字是 OCR 叠加上去的。"""
     area = pg.rect.width * pg.rect.height
-    try:
-        infos = pg.get_image_info()
-    except Exception:
-        return False
+    infos = _image_infos(pg) if infos is None else infos
     for info in infos:
         x0, y0, x1, y1 = info["bbox"]
         if area and (x1 - x0) * (y1 - y0) >= 0.8 * area:

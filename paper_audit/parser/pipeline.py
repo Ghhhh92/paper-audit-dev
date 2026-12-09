@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -19,21 +20,42 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None, *, ocr: bool = T
     ocr/tessdata 只影响扫描页：原生文字很少且图片覆盖过半时才调用 Tesseract。
     """
     path = Path(path)
+    timings: dict[str, float] = {}
+    total_start = time.perf_counter()
     with pymupdf.open(path) as pdf:
         dense: dict[int, list] = {}            # 矢量图形特别多的页：版面阶段读出的图形，表格检测复用
+        mark = time.perf_counter()
         pages = layout.read_document(pdf, dense, ocr=ocr, tessdata=tessdata)
+        timings["layout"] = _elapsed(mark)
         lines = [ln for p in pages for ln in p.lines]
+        mark = time.perf_counter()
         title = regions.mark_regions(lines, layout.body_font_size(lines), {p.number: p.height for p in pages})
+        timings["regions"] = _elapsed(mark)
+        mark = time.perf_counter()
         page_tables = objects.detect_tables(pdf, lines, dense)
+        timings["tables"] = _elapsed(mark)
+        mark = time.perf_counter()
         sents, citations = sentences.build_sentences(lines)
+        timings["sentences"] = _elapsed(mark)
+        mark = time.perf_counter()
         refs = references.parse_references(lines)
         citations = sentences.drop_numeric_intervals(citations, refs)
+        timings["references"] = _elapsed(mark)
+        mark = time.perf_counter()
         figures, tables, equations = objects.build_objects(lines)
         objects.fill_tables(tables, page_tables)
         objects.fill_empty_tables_with_layout(pdf, tables)
-    return PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
-                    sentences=sents, references=refs, citations=citations,
-                    figures=figures, tables=tables, equations=equations)
+        timings["objects"] = _elapsed(mark)
+    timings["total"] = _elapsed(total_start)
+    doc = PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
+                   sentences=sents, references=refs, citations=citations,
+                   figures=figures, tables=tables, equations=equations)
+    doc.parse_quality["timings"] = timings
+    return doc
+
+
+def _elapsed(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000, 1)
 
 
 def locate_text(doc: PaperDoc, text: str, page: Optional[int] = None) -> Optional[Location]:
