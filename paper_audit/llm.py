@@ -67,6 +67,10 @@ class LlmClient:
             return index
         return None
 
+    def complete_json(self, system: str, user: str) -> Optional[dict[str, Any]]:
+        """通用 JSON 调用入口，供离线复核等场景复用（在线核查项仍只走专用方法）。"""
+        return self._complete_json(system, user)
+
     def _complete_json(self, system: str, user: str) -> Optional[dict[str, Any]]:
         with self._lock:
             if self.calls >= self.max_calls:
