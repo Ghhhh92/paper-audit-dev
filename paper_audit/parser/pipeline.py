@@ -43,7 +43,7 @@ def parse_pdf(path: str | Path, filename: Optional[str] = None, *, ocr: bool = T
         timings["references"] = _elapsed(mark)
         mark = time.perf_counter()
         figures, tables, equations = objects.build_objects(lines)
-        objects.fill_tables(tables, page_tables)
+        objects.fill_tables(tables, page_tables, pdf)
         objects.fill_empty_tables_with_layout(pdf, tables)
         timings["objects"] = _elapsed(mark)
     timings["total"] = _elapsed(total_start)

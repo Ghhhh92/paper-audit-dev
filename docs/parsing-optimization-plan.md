@@ -102,15 +102,16 @@
    - 同时保留 `raw_text`，检查项优先用归一化数值。
 3. **表头层级**
    - 表头行：字号更大、粗体、水平居中、位于表格顶部；
-   - 跨列标题按 x 覆盖范围传播到子列，形成
-     `["BLEU", "EN-DE"]`、`["Training Cost (FLOPs)", "EN-DE"]` 这样的列路径；
+   - 跨列标题按 x 覆盖范围传播到子列：第一行重复父标题
+     （`BLEU` 覆盖 EN-DE/EN-FR 两列），第二行保留子列名；
    - 合并被拆开的 token：`EN` + `-` + `DE` → `EN-DE`。
 4. **列聚类**
    - 按 cell 中心 x 聚类列边界，而不是按单元格出现顺序；
    - 行宽不一致时降低 `Table.confidence`，并记录 `parse_status`。
 5. **检查项接入**
-   - `numeric_accuracy._check_table_bounds` 优先用 `column_path` 匹配指标；
-   - 表注指标只在单值列兜底；多列表格由列路径决定，不再整表跳过；
+   - 父标题传播后，`numeric_accuracy._check_table_bounds` 继续用 `rows[0]` 作列名即可，
+     不需要新增 `column_path` 字段；
+   - 表注指标只在单值列兜底；多列表格由列名决定，不再整表跳过；
    - 这样既消除 `1019` 误报，又恢复对 `24.6/39.92` 的 BLEU 检查。
 
 **验收**：
