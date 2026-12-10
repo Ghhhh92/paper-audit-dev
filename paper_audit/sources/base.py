@@ -191,4 +191,5 @@ DEFAULT_RATES = {
     "api.semanticscholar.org": 1.0,
     "export.arxiv.org": 0.34,     # arXiv 要求约 3 秒一次
     "dblp.org": 1.0,
+    "serpapi.com": 1.0,
 }

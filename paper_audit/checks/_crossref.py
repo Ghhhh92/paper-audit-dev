@@ -267,6 +267,11 @@ def _container_title(record: dict[str, Any]) -> str:
 
 def _score(ref, record: dict[str, Any]) -> float:
     title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+    if record.get("_metadata_available") is False:
+        # 网页/Google Scholar 结果只用来证明“存在”，作者等字段经常缺失：
+        # 题名高度一致即可，不因为解析不到作者而漏掉真实文献
+        year = 1.0 if ref.year and _year(record) and ref.year == _year(record) else 0.0
+        return round(0.9 * title + 0.1 * year, 3)
     author = 0.0
     if ref.authors:
         author = 1.0 if _same_surname(ref.authors[0], _record_authors(record)) else 0.0

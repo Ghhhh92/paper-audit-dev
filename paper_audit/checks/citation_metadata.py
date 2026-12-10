@@ -100,6 +100,8 @@ class CitationMetadataCheck(Check):
         record 是采用的记录（dict）；result 是完整的 Resolution（可选），只在需要 doi_record
         判断 DOI 差异时传入。保留 record 单独传参的签名是为了兼容既有测试与调用方。
         """
+        if record.get("_metadata_available") is False:
+            return []          # 网页检索只证明文献存在，元数据不完整，不逐字段比对
         diffs: list[tuple[str, str, str, str]] = []
 
         rec_title = _title(record)

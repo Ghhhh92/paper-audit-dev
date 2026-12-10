@@ -153,6 +153,51 @@ class SemanticScholar:
 
 
 # ---------------------------------------------------------------------------
+# SerpAPI · Google Scholar（可选，用于中文文献）
+# ---------------------------------------------------------------------------
+
+class SerpApiScholar:
+    """通过 SerpAPI 的 Google Scholar 引擎做题名检索。
+
+    CNKI / Google Scholar 本身没有可稳定调用的公开接口（会跳验证码或超时），
+    配置 PA_SERPAPI_KEY 后由 SerpAPI 代为检索；不配置时只给人工核验链接。
+    """
+
+    name = "google_scholar"
+    base = "https://serpapi.com/search.json"
+
+    def __init__(self, http: HttpClient, api_key: str = ""):
+        self.http = http
+        self.api_key = api_key
+        self.enabled = bool(api_key)
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
+        if not self.enabled or not title:
+            return []
+        data = self.http.get(self.base,
+                             params={"engine": "google_scholar", "q": title, "num": 5,
+                                     "api_key": self.api_key},
+                             cache_key=f"serpapi:scholar:{title}")
+        return [self._record(item) for item in (data or {}).get("organic_results", []) or []
+                if item.get("title")]
+
+    def _record(self, item: dict) -> BibRecord:
+        summary = ((item.get("publication_info") or {}).get("summary") or "").strip()
+        year = re.search(r"\b(?:19|20)\d{2}\b", summary)
+        authors = []
+        head = summary.split(" - ", 1)[0]
+        for part in re.split(r",\s*", head):
+            part = part.strip()
+            if part and not re.fullmatch(r"\d{4}", part):
+                authors.append(part)
+        venue = summary.split(" - ", 1)[1].split(",", 1)[0].strip() if " - " in summary else None
+        return BibRecord(source=self.name, record_id=item.get("result_id") or item.get("link"),
+                         url=item.get("link"), title=item.get("title"), authors=authors,
+                         year=year.group(0) if year else None, venue=venue, type="web",
+                         metadata_available=False)
+
+
+# ---------------------------------------------------------------------------
 # arXiv
 # ---------------------------------------------------------------------------
 

@@ -81,6 +81,35 @@ def test_extra_source_search_when_crossref_has_no_match(monkeypatch):
     assert "api.openalex.org" in hosts
 
 
+def test_serpapi_google_scholar_finds_chinese_reference(monkeypatch):
+    """配置 SerpAPI 时，用 Google Scholar 证明中文文献存在；作者缺失也不影响“存在”判断。"""
+    monkeypatch.setattr(config, "EXTRA_SOURCES", set())
+    monkeypatch.setattr(config, "SERPAPI_KEY", "test-key")
+    title = "地名变迁与地方治理——以长江流域撤县设市为例"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.crossref.org":
+            return httpx.Response(200, json={"message": {"items": []}})
+        if request.url.host == "serpapi.com":
+            return httpx.Response(200, json={"organic_results": [{
+                "title": title,
+                "link": "https://kns.cnki.net/kcms2/article/abstract?v=test",
+                "publication_info": {"summary": "张三 - 地理学报, 2024"},
+            }]})
+        raise AssertionError(f"不应请求 {request.url}")
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    ref = _reference(title=title)
+    ref.doi, ref.authors, ref.year, ref.venue = "", ["张三"], "2024", "地理学报"
+    result = _crossref.resolve(http, ref)
+
+    assert result.status == "verified"
+    assert result.record and result.record["_source"] == "google_scholar"
+    assert result.record["_metadata_available"] is False
+    from paper_audit.checks.citation_metadata import CitationMetadataCheck
+    assert CitationMetadataCheck()._compare(ref, result.record) == []
+
+
 def test_arxiv_id_is_checked_before_title_search():
     """有 arXiv 编号时按编号核验，不再用题名检索，避免匹配到年份不对的版本。"""
     atom = """<feed xmlns="http://www.w3.org/2005/Atom">

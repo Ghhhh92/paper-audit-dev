@@ -185,6 +185,10 @@ def test_zh_reference_existence(zh_doc):
     assert set(by_label) == {"5", "6"}                    # [1]–[4] 英文文献按 GB/T 格式也能核实
     assert (by_label["5"].status, by_label["5"].reason_code) == (Status.TO_VERIFY, "doi_not_found")
     assert (by_label["6"].status, by_label["6"].reason_code) == (Status.NOT_ASSESSABLE, "cjk_not_supported")
+    # 自动数据库覆盖不到时，必须给人工核验入口，而不是只说“查不到”
+    labels = {item.label for item in by_label["6"].evidence}
+    assert {"中国知网", "万方", "Google Scholar", "百度学术"} <= labels
+    assert "Google Scholar" in {item.label for item in by_label["5"].evidence}
 
 
 def test_zh_reference_metadata_uses_surname(zh_doc):

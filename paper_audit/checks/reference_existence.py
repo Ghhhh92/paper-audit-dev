@@ -2,7 +2,8 @@
 
 有 DOI 时先查 Crossref，Crossref 没有时再查 DataCite；DOI 查不到或题名不相符时，再按题名检索并打分。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
-（默认关闭）。查不到可靠记录的标为“待核实”，不判定为编造。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
+（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。查不到可靠记录的标为“待核实”，
+不判定为编造，并附知网/万方/Google Scholar/百度学术的人工核验链接。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
 
 Crossref 覆盖不到的文献不标“待核实”，而是“无法判断”，并说明原因：
 - 中文文献（多数中文期刊、学位论文、图书不在 Crossref 登记）；
@@ -127,9 +128,7 @@ class ReferenceExistenceCheck(Check):
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, _uncovered_reason(ref)[0], f"参考文献 [{ref.label}] 无法自动核验",
                     severity=Severity.INFO, location=ref.location, message=_uncovered_reason(ref)[1],
-                    evidence=[Evidence(label="在百度学术中检索", text=ref.title or ref.raw[:80],
-                                       url="https://xueshu.baidu.com/s?wd=" + quote(ref.title or ref.raw[:80]))],
-                    ref_label=ref.label))
+                    evidence=_search_links(ref), ref_label=ref.label))
                 continue
             if result.status == "error":
                 errors += 1
@@ -158,10 +157,11 @@ class ReferenceExistenceCheck(Check):
                     text=_record_title(best),
                     url=best.get("URL") or (f"https://doi.org/{best.get('DOI')}" if best.get("DOI") else ""),
                 ))
+            evidence.extend(_search_links(ref))
             findings.append(self.finding(
                 Status.TO_VERIFY, reason, f"参考文献 [{ref.label}] 待核实",
-                severity=severity, message=message, location=ref.location, evidence=evidence,
-                ref_label=ref.label,
+                severity=severity, message=message + " 可点击下方链接到知网、万方或 Google Scholar 人工确认。",
+                location=ref.location, evidence=evidence, ref_label=ref.label,
             ))
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
@@ -296,6 +296,21 @@ def _uncovered_reason(ref) -> tuple[str, str] | None:
 def _record_title(record: dict) -> str:
     titles = record.get("title") or [""]
     return str(titles[0]) if titles else ""
+
+
+def _search_links(ref) -> list[Evidence]:
+    """自动数据库覆盖不到时，给出知网/万方/Google Scholar/百度学术的人工核验入口。"""
+    raw = (getattr(ref, "title", "") or getattr(ref, "raw", "") or "").strip()
+    if not raw:
+        return []
+    query = quote(raw[:120])
+    return [
+        Evidence(label="中国知网", text="在知网检索", url=f"https://kns.cnki.net/kns8s/defaultresult/index?kw={query}"),
+        Evidence(label="万方", text="在万方检索", url=f"https://s.wanfangdata.com.cn/paper?q={query}"),
+        Evidence(label="Google Scholar", text="在 Google Scholar 检索",
+                 url=f"https://scholar.google.com/scholar?q={query}"),
+        Evidence(label="百度学术", text="在百度学术检索", url=f"https://xueshu.baidu.com/s?wd={query}"),
+    ]
 
 
 def _record_url(record: dict) -> str:
