@@ -190,6 +190,54 @@ def test_missing_table_with_caption_line_is_not_confirmed():
     assert missing and missing[0].status == Status.NOT_ASSESSABLE
 
 
+def test_figure_content_discussed_without_number_is_not_reported():
+    """正文没写“图1”，但同一页在讨论图的内容（关键词重合）时，不再报“未提及”。"""
+    from paper_audit.models import Figure, PaperDoc, Sentence
+
+    fig = Figure(label="1", caption="GEPF三层模型：底层G/P、中层E、上层F",
+                 location=Location(page=1, bboxes=[(0, 300, 10, 310)]))
+    s = Sentence(id="s-1", text="GEPF三层模型由底层、中层和上层构成，分别对应不同的时间尺度。",
+                 kind="body", section="", location=LOC)
+    doc = PaperDoc(filename="x.pdf", page_count=1, figures=[fig], sentences=[s])
+    assert not [f for f in run(doc, "numbering") if f.reason_code == "figure_not_mentioned"]
+
+
+def test_figure_without_content_discussion_is_still_reported():
+    from paper_audit.models import Figure, PaperDoc, Sentence
+
+    fig = Figure(label="1", caption="GEPF三层模型：底层G/P、中层E、上层F",
+                 location=Location(page=1, bboxes=[(0, 300, 10, 310)]))
+    s = Sentence(id="s-1", text="本文研究无关内容。", kind="body", section="", location=LOC)
+    doc = PaperDoc(filename="x.pdf", page_count=1, figures=[fig], sentences=[s])
+    titles = [f.title for f in run(doc, "numbering") if f.reason_code == "figure_not_mentioned"]
+    assert titles == ["图 1 在正文中没有被提及"]
+
+
+def test_many_unmentioned_figures_are_aggregated():
+    from paper_audit.models import Figure, PaperDoc
+
+    figs = [Figure(label=str(i), caption=f"Figure {i}: pipeline", location=Location(page=i, bboxes=[(0, 300, 10, 310)]))
+            for i in (1, 2, 3)]
+    doc = PaperDoc(filename="x.pdf", page_count=3, figures=figs)
+
+    findings = [f for f in run(doc, "numbering") if f.reason_code == "figure_not_mentioned"]
+    assert len(findings) == 1
+    assert "共 3 个" in findings[0].title and len(findings[0].evidence) == 3
+
+
+def test_many_unmentioned_tables_are_aggregated():
+    from paper_audit.models import PaperDoc, Table
+
+    tables = [Table(label=str(i), caption=f"Table {i}", location=Location(page=i, bboxes=[(0, 300, 10, 310)]),
+                    rows=[["Method", "Score"], ["Ours", "1.0"]])
+              for i in (1, 2)]
+    doc = PaperDoc(filename="x.pdf", page_count=2, tables=tables)
+
+    findings = [f for f in run(doc, "numbering") if f.reason_code == "table_not_mentioned"]
+    assert len(findings) == 1
+    assert "共 2 个" in findings[0].title and len(findings[0].evidence) == 2
+
+
 def test_appendix_objects_not_reported_as_unmentioned():
     from paper_audit.models import Figure, PaperDoc, Reference, Sentence
     ref = Reference(label="1", raw="[1] A. B. 2020.", location=Location(page=5, bboxes=[(0, 100, 10, 110)]))
