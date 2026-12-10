@@ -250,13 +250,28 @@ class NumberingCheck(Check):
             else:
                 mentioned |= _numbered_children(m.label, figures)
         appendix = _appendix_start(doc)
-        for label, fig in figures.items():
-            if label not in mentioned and not _in_appendix(fig.location, appendix) \
-                    and not _in_appendix_section(doc, fig.location) \
-                    and evidence.mention_line(doc, "figure", label, fig.location) is None:
-                findings.append(self.finding(
-                    Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
-                    severity=Severity.MINOR, location=fig.location))
+        unmentioned = [fig for label, fig in figures.items()
+                       if label not in mentioned and not _in_appendix(fig.location, appendix)
+                       and not _in_appendix_section(doc, fig.location)
+                       and evidence.mention_line(doc, "figure", label, fig.location) is None
+                       and not _discussed_in_text(doc, fig)]
+        if len(unmentioned) == 1:
+            fig = unmentioned[0]
+            findings.append(self.finding(
+                Status.ADVISORY, "figure_not_mentioned", f"图 {fig.label} 在正文中没有被提及",
+                severity=Severity.MINOR, location=fig.location))
+        elif len(unmentioned) > 1:
+            # 一篇论文有大量图都没有按编号引用时，逐条报会把发现项列表刷屏：
+            # 合成一条“格式提示”，列出编号即可。它不是可信性问题，正文可能已经在描述图的内容。
+            labels = "、".join(f"图 {fig.label}" for fig in unmentioned)
+            findings.append(self.finding(
+                Status.ADVISORY, "figure_not_mentioned",
+                f"正文没有按编号引用图（共 {len(unmentioned)} 个）",
+                severity=Severity.MINOR, location=unmentioned[0].location,
+                message=f"包括{labels}。这些图的内容可能在正文中被讨论，但没有出现“图N”这样的编号引用；"
+                        "如果期刊不要求编号引用，可忽略这条格式提示。",
+                evidence=[Evidence(label=f"图 {fig.label}", text=(fig.caption or "")[:100], location=fig.location)
+                          for fig in unmentioned[:12]]))
         return findings
 
     def _check_tables(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
@@ -286,13 +301,27 @@ class NumberingCheck(Check):
             else:
                 mentioned |= _numbered_children(m.label, tables)
         appendix = _appendix_start(doc)
-        for label, table in tables.items():
-            if label not in mentioned and not _in_appendix(table.location, appendix) \
-                    and not _in_appendix_section(doc, table.location) \
-                    and evidence.mention_line(doc, "table", label, table.location) is None:
-                findings.append(self.finding(
-                    Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
-                    severity=Severity.MINOR, location=table.location))
+        unmentioned = [table for label, table in tables.items()
+                       if label not in mentioned and not _in_appendix(table.location, appendix)
+                       and not _in_appendix_section(doc, table.location)
+                       and evidence.mention_line(doc, "table", label, table.location) is None
+                       and not _discussed_in_text(doc, table)]
+        if len(unmentioned) == 1:
+            table = unmentioned[0]
+            findings.append(self.finding(
+                Status.ADVISORY, "table_not_mentioned", f"表 {table.label} 在正文中没有被提及",
+                severity=Severity.MINOR, location=table.location))
+        elif len(unmentioned) > 1:
+            labels = "、".join(f"表 {table.label}" for table in unmentioned)
+            findings.append(self.finding(
+                Status.ADVISORY, "table_not_mentioned",
+                f"正文没有按编号引用表（共 {len(unmentioned)} 个）",
+                severity=Severity.MINOR, location=unmentioned[0].location,
+                message=f"包括{labels}。这些表的内容可能在正文中被讨论，但没有出现“表N”这样的编号引用；"
+                        "如果期刊不要求编号引用，可忽略这条格式提示。",
+                evidence=[Evidence(label=f"表 {table.label}", text=(table.caption or "")[:100],
+                                   location=table.location)
+                          for table in unmentioned[:12]]))
         return findings
 
     def _check_equations(self, doc: PaperDoc, mentions: list[_Mention]) -> list[Finding]:
@@ -317,6 +346,42 @@ class NumberingCheck(Check):
     @staticmethod
     def _locate(doc: PaperDoc, mention: _Mention):
         return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
+
+
+_CONTENT_STOP = set("图表的是在与和及为了中上下所示如见一二三四五六七八九十本文我们其这那有无不对从到由按个种条项".split())
+_EN_CONTENT_STOP = {"table", "figure", "fig", "number", "per", "the", "and", "of", "in", "on", "for", "with",
+                    "from", "to", "by", "at", "as", "is", "are", "was", "were", "this", "that", "these",
+                    "those", "all", "two", "three", "one", "a", "an"}
+
+
+def _caption_terms(caption: str) -> set[str]:
+    """图注/表注里的内容词：中文 2–3 字片段和英文单词。"""
+    caption = re.sub(r"^(?:图|表)\s*[0-9A-Za-z.\-]+\s*", "", caption or "")
+    terms: set[str] = set()
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", caption):
+        for size in (2, 3):
+            for start in range(len(run) - size + 1):
+                term = run[start:start + size]
+                if term not in _CONTENT_STOP and any(ch not in _CONTENT_STOP for ch in term):
+                    terms.add(term)
+    terms.update(word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", caption)
+                 if word.lower() not in _EN_CONTENT_STOP)
+    return terms
+
+
+def _discussed_in_text(doc: PaperDoc, obj) -> bool:
+    """正文没有写“图N/表N”，但同一页附近在讨论它的内容时，不报“未提及”。
+
+    规则只用于提示级发现项：图注/表注的内容词（2–3 字片段、英文词）在前后两页的
+    正文句子中出现至少 3 个，就认为作者已经在描述这个图/表，只是没有按编号引用。
+    """
+    terms = _caption_terms(getattr(obj, "caption", "") or "")
+    if len(terms) < 4:
+        return False
+    page = getattr(getattr(obj, "location", None), "page", 0) or 0
+    nearby = " ".join(s.text for s in doc.sentences
+                      if s.kind in ("body", "abstract") and abs((s.location.page or 0) - page) <= 2).lower()
+    return bool(nearby) and sum(term in nearby for term in terms) >= 3
 
 
 def _fold(text: str) -> str:
