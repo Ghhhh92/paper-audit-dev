@@ -32,7 +32,7 @@ from difflib import SequenceMatcher
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
-from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _title,
+from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _same_work, _title,
                         _title_similarity, _titles, _year, resolve, resolve_all, retraction_note)
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
@@ -207,6 +207,11 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     similarity = max((_title_similarity(ref.title, t) for t in record_titles), default=0.0)
     if similarity >= DOI_TITLE_MISMATCH:
         return None                                  # 题名相符
+
+    # 第 2 层保护：DOI 记录题名以文中题名开头（后面是副标题或英文译名）、第一作者和年份一致。
+    # 这是同一篇文献的另一种题名写法，不是张冠李戴。
+    if _same_work(ref, record):
+        return None
 
     # 第 1 层保护：会议版 / 期刊版同题名不同 DOI 时，题名检索会找到另一个版本，
     # 这不是引用错误。沿用 citation_metadata._ambiguous_version 的判断思路。

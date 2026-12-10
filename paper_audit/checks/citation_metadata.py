@@ -20,8 +20,8 @@ import re
 from difflib import SequenceMatcher
 
 from ..models import Evidence, Severity, Status
-from ._crossref import (_has_cjk, _normalize, _record_authors, _surname, _title, _title_similarity, _titles, _year,
-                        resolve, resolve_all)
+from ._crossref import (_has_cjk, _normalize, _record_authors, _same_work, _surname, _title, _title_similarity,
+                        _titles, _year, resolve, resolve_all)
 from .base import Check, CheckContext, CheckOutcome, register
 
 PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—]+\s*(\d+)", re.I)
@@ -105,7 +105,9 @@ class CitationMetadataCheck(Check):
         rec_title = _title(record)
         cross_language = _has_cjk(ref.title) and not any(_has_cjk(t) for t in _titles(record))
         best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
-        if ref.title and rec_title and not cross_language and best_title < 0.85:
+        if ref.title and rec_title and not cross_language and best_title < 0.85 \
+                and not _same_work(ref, record):
+            # 同一篇文献的副标题/英文译名会让整串相似度变低，不能据此报题名不一致
             diffs.append(("题名", ref.title, rec_title, "major"))
 
         diffs += self._compare_authors(ref, record)

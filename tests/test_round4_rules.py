@@ -107,6 +107,13 @@ def test_reference_year(raw, first_year, year):
     assert parse_reference(raw, "1", LOC, first_year=first_year).year == year
 
 
+def test_book_with_only_year_has_no_venue():
+    # 专著只有 “2026. DOI: …” 时，不能把年份当成出版者，否则引用信息核查会误报“发表来源不一致”
+    ref = parse_reference("[22]李毅芃. 错位的时间: 为什么我们总是来不及[M]. 2026. "
+                          "DOI: 10.5281/zenodo.23217100.", "22", LOC)
+    assert ref.year == "2026" and ref.venue == ""
+
+
 @pytest.mark.parametrize("name, surname", [
     ("Peebles P Z Jr", "Peebles"), ("Smith, J., Jr.", "Smith"), ("Kaiming He", "He"), ("HE K", "HE"),
 ])
@@ -156,6 +163,31 @@ def test_footnote_mark_after_figure_label():
 def test_body_line_starting_with_table_label_is_not_caption():
     assert match_caption("Table 5.3, surpassing the best unsupervised result") is None
     assert match_caption("Table 5. Results on the test set") == ("table", "5")
+
+
+def test_chinese_caption_adverb_requires_verb():
+    # “地名”“各地”“城市地图”是名词，不是“状语 + 动词”，不能因此把整条表注当成正文
+    assert match_caption("表8六县驿铺地名保留率（截面）") == ("table", "8")
+    assert match_caption("表1各地数据") == ("table", "1")
+    assert match_caption("图6城市地图") == ("figure", "6")
+    assert match_caption("图8直观地展示了结果") is None
+    assert match_caption("表3清楚地表明了差异") is None
+    assert match_caption("表4相应地调整了参数") is None
+
+
+def test_missing_table_with_caption_line_is_not_confirmed():
+    """解析器漏掉表注时，编号核查找到原文表注行就不能再给“确认问题”。"""
+    from paper_audit.models import Line, Page, PaperDoc, Sentence, Table
+
+    loc = Location(page=1, bboxes=[(0, 0, 100, 10)])
+    caption = Line(text="表8六县驿铺地名保留率（截面）", page=1, bbox=(0, 100, 200, 110), block=1)
+    mention = Sentence(id="s-1", text="结果见表8。", kind="body", section="", location=loc)
+    table1 = Table(label="1", caption="表 1", location=loc, rows=[["A", "B"], ["1", "2"]], page=1)
+    doc = PaperDoc(filename="synthetic.pdf", page_count=1, sentences=[mention], tables=[table1],
+                   pages=[Page(number=1, width=595, height=842, lines=[caption])])
+
+    missing = [f for f in run(doc, "numbering") if f.reason_code == "table_number_missing"]
+    assert missing and missing[0].status == Status.NOT_ASSESSABLE
 
 
 def test_appendix_objects_not_reported_as_unmentioned():

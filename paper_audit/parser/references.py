@@ -258,6 +258,16 @@ def _year(body: str, years: list[str], first_year: bool, cleaned: str = "") -> s
 # GB/T 7714
 # ---------------------------------------------------------------------------
 
+VENUE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}[a-z]?$", re.I)
+VENUE_URL_RE = re.compile(r"^(?:doi\s*[:：]|https?://)", re.I)
+
+
+def _clean_venue(text: str) -> str:
+    """出处字段不是年份或 DOI/网址。专著只有 “2026. DOI: …” 时，旧逻辑会把年份当成出版者。"""
+    value = (text or "").strip(" .．")
+    return "" if VENUE_YEAR_RE.match(value) or VENUE_URL_RE.match(value) else value
+
+
 def _parse_gbt(text: str) -> dict:
     m = GBT_TYPE_RE.search(text)
     before, after = text[:m.start()].strip(), text[m.end():].strip()
@@ -285,7 +295,7 @@ def _parse_gbt(text: str) -> dict:
     return {
         "authors": split_authors(authors_text),
         "title": title,
-        "venue": venue.strip(" .．"),
+        "venue": _clean_venue(venue),
         "volume": vip.group("vol") if vip and m.group("type") == "J" else "",
         "issue": (vip.group("issue") or "") if vip and m.group("type") == "J" else "",
         "pages": re.sub(r"\s+", "", pages),
@@ -315,7 +325,7 @@ def _parse_other(text: str) -> dict:
     return {
         "authors": split_authors(authors_text),
         "title": title.strip(),
-        "venue": venue,
+        "venue": _clean_venue(venue),
         "volume": vip.group("vol") if vip else "",
         "issue": (vip.group("issue") or "") if vip else "",
         "pages": re.sub(r"\s+", "", pages_m.group("pages")).replace("–", "-") if pages_m else "",
