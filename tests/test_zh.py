@@ -3,8 +3,10 @@
 
 import pytest
 
+from urllib.parse import unquote
+
 from paper_audit.checks import Services
-from paper_audit.models import Figure, Location, Status
+from paper_audit.models import Figure, Location, Reference, Status
 from paper_audit.parser import author_surname, canonical_label, expand_citation, parse_reference
 from paper_audit.parser.references import split_authors
 from paper_audit.parser.text import normalize_text, tighten_cjk_spaces
@@ -185,6 +187,23 @@ def test_zh_reference_existence(zh_doc):
     assert set(by_label) == {"5", "6"}                    # [1]–[4] 英文文献按 GB/T 格式也能核实
     assert (by_label["5"].status, by_label["5"].reason_code) == (Status.TO_VERIFY, "doi_not_found")
     assert (by_label["6"].status, by_label["6"].reason_code) == (Status.NOT_ASSESSABLE, "cjk_not_supported")
+    # 自动数据库覆盖不到时，必须给人工核验入口，而不是只说“查不到”
+    labels = {item.label for item in by_label["6"].evidence}
+    assert {"中国知网", "万方", "Google Scholar", "百度学术"} <= labels
+    assert "Google Scholar" in {item.label for item in by_label["5"].evidence}
+
+
+def test_ancient_reference_manual_links_use_book_title():
+    """古籍题名解析成“作者, 年份”时，人工检索词应取《》里的书名。"""
+    from paper_audit.checks.reference_existence import _manual_query, _search_links
+
+    ref = Reference(label="1", title="吕肃高修, 张雄图纂, 1747",
+                    raw="[1]乾隆《长沙府志》卷22《驿传》. 吕肃高修, 张雄图纂, 1747.",
+                    location=LOC)
+    assert _manual_query(ref) == "长沙府志"
+    links = _search_links(ref)
+    assert {"中国知网", "万方", "Google Scholar", "百度学术"} <= {item.label for item in links}
+    assert all("长沙府志" in unquote(item.url or "") for item in links)
 
 
 def test_zh_reference_metadata_uses_surname(zh_doc):

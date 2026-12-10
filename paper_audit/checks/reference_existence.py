@@ -2,7 +2,8 @@
 
 有 DOI 时先查 Crossref，Crossref 没有时再查 DataCite；DOI 查不到或题名不相符时，再按题名检索并打分。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
-（默认关闭）。查不到可靠记录的标为“待核实”，不判定为编造。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
+（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。查不到可靠记录的标为“待核实”，
+不判定为编造，并附知网/万方/Google Scholar/百度学术的人工核验链接。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
 
 Crossref 覆盖不到的文献不标“待核实”，而是“无法判断”，并说明原因：
 - 中文文献（多数中文期刊、学位论文、图书不在 Crossref 登记）；
@@ -28,11 +29,12 @@ DOI 异常判断独立于 Resolution.status：只要 doi_record 存在且与文�
 
 from __future__ import annotations
 
+import re
 from difflib import SequenceMatcher
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
-from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _title,
+from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _same_work, _title,
                         _title_similarity, _titles, _year, resolve, resolve_all, retraction_note)
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
@@ -65,14 +67,16 @@ class ReferenceExistenceCheck(Check):
         findings = []
         verified = to_verify = errors = uncovered = mismatched = retracted = 0
         for ref in refs:
-            if not _can_resolve(ref):
+            if not _can_resolve(ref) or not _title_usable(ref):
                 uncovered += 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "reference_parse_incomplete",
                     f"参考文献 [{ref.label}] 解析不完整，无法自动核验",
                     severity=Severity.INFO, location=ref.location,
-                    message="这条文献的题名、作者等字段没有解析出来，系统无法检索；请对照原文人工核对。",
-                    evidence=[Evidence(label="原文", text=ref.raw[:200])], ref_label=ref.label))
+                    message="这条文献的题名、作者等字段没有解析出来，系统无法检索；"
+                            "请对照原文人工核对，或用下方链接按原文检索。",
+                    evidence=[Evidence(label="原文", text=ref.raw[:200])] + _search_links(ref),
+                    ref_label=ref.label))
                 continue
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
 
@@ -127,9 +131,7 @@ class ReferenceExistenceCheck(Check):
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, _uncovered_reason(ref)[0], f"参考文献 [{ref.label}] 无法自动核验",
                     severity=Severity.INFO, location=ref.location, message=_uncovered_reason(ref)[1],
-                    evidence=[Evidence(label="在百度学术中检索", text=ref.title or ref.raw[:80],
-                                       url="https://xueshu.baidu.com/s?wd=" + quote(ref.title or ref.raw[:80]))],
-                    ref_label=ref.label))
+                    evidence=_search_links(ref), ref_label=ref.label))
                 continue
             if result.status == "error":
                 errors += 1
@@ -158,10 +160,11 @@ class ReferenceExistenceCheck(Check):
                     text=_record_title(best),
                     url=best.get("URL") or (f"https://doi.org/{best.get('DOI')}" if best.get("DOI") else ""),
                 ))
+            evidence.extend(_search_links(ref))
             findings.append(self.finding(
                 Status.TO_VERIFY, reason, f"参考文献 [{ref.label}] 待核实",
-                severity=severity, message=message, location=ref.location, evidence=evidence,
-                ref_label=ref.label,
+                severity=severity, message=message + " 可点击下方链接到知网、万方或 Google Scholar 人工确认。",
+                location=ref.location, evidence=evidence, ref_label=ref.label,
             ))
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
@@ -207,6 +210,11 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     similarity = max((_title_similarity(ref.title, t) for t in record_titles), default=0.0)
     if similarity >= DOI_TITLE_MISMATCH:
         return None                                  # 题名相符
+
+    # 第 2 层保护：DOI 记录题名以文中题名开头（后面是副标题或英文译名）、第一作者和年份一致。
+    # 这是同一篇文献的另一种题名写法，不是张冠李戴。
+    if _same_work(ref, record):
+        return None
 
     # 第 1 层保护：会议版 / 期刊版同题名不同 DOI 时，题名检索会找到另一个版本，
     # 这不是引用错误。沿用 citation_metadata._ambiguous_version 的判断思路。
@@ -291,6 +299,39 @@ def _uncovered_reason(ref) -> tuple[str, str] | None:
 def _record_title(record: dict) -> str:
     titles = record.get("title") or [""]
     return str(titles[0]) if titles else ""
+
+
+def _title_usable(ref) -> bool:
+    """题名太短或只是年份（古籍/地方志常见解析错误）时不拿去检索。"""
+    title = (getattr(ref, "title", "") or "").strip()
+    if len(title) < 4 or re.fullmatch(r"\d{4}", title):
+        return False
+    return bool(re.search(r"[\u4e00-\u9fffA-Za-z]", title))
+
+
+def _manual_query(ref) -> str:
+    """人工核验用的检索词：优先用《》里的书名/篇名，否则用题名，题名不可用时退回原文。"""
+    raw = (getattr(ref, "raw", "") or "").strip()
+    book = re.search(r"《([^》]{2,60})》", raw)
+    if book:
+        return book.group(1)
+    title = (getattr(ref, "title", "") or "").strip()
+    return title if _title_usable(ref) else re.sub(r"^\[\d+\]\s*", "", raw)[:160]
+
+
+def _search_links(ref) -> list[Evidence]:
+    """自动数据库覆盖不到时，给出知网/万方/Google Scholar/百度学术的人工核验入口。"""
+    raw = _manual_query(ref)
+    if not raw:
+        return []
+    query = quote(raw[:120])
+    return [
+        Evidence(label="中国知网", text="在知网检索", url=f"https://kns.cnki.net/kns8s/defaultresult/index?kw={query}"),
+        Evidence(label="万方", text="在万方检索", url=f"https://s.wanfangdata.com.cn/paper?q={query}"),
+        Evidence(label="Google Scholar", text="在 Google Scholar 检索",
+                 url=f"https://scholar.google.com/scholar?q={query}"),
+        Evidence(label="百度学术", text="在百度学术检索", url=f"https://xueshu.baidu.com/s?wd={query}"),
+    ]
 
 
 def _record_url(record: dict) -> str:

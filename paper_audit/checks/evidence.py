@@ -24,6 +24,7 @@ import re
 from typing import Optional
 
 from ..models import Line, Location, PaperDoc
+from ..parser.regions import match_caption
 from ..parser.text import canonical_label
 
 FIGURE_PREFIX = r"(?:Fig(?:ure)?s?\.?|FIG(?:URE)?S?\.?|图)"
@@ -63,6 +64,11 @@ def is_caption_text(text: str, kind: str, label: str) -> bool:
     text = text.strip()
     number = label_pattern(label, roman=kind == "table")
     if text.startswith(("图", "表")):
+        # 与解析器共用同一套图注判定；否则“表8六县驿铺地名…”会被解析器漏掉、
+        # 这里也找不到反证，最后错报成确认问题。罗马数字等 match_caption 不支持的写法再走旧规则。
+        hit = match_caption(text)
+        if hit and hit[0] == kind and canonical_label(hit[1]) == canonical_label(label):
+            return True
         head = "图" if kind == "figure" else "表"
         return bool(re.match(rf"^{head}\s*{number}\s*(?:[:：.]|\s+(?![{CN_BODY_AFTER}])\S|$)", text)) \
             and not re.match(rf"^{head}\s*{number}\s*[{CN_BODY_AFTER}]", text)

@@ -151,6 +151,41 @@ def test_g1_cross_language_title_not_reported():
     assert mismatch is None                               # 保护生效，不误报
 
 
+def test_g1_doi_subtitle_and_translation_same_work_not_reported():
+    """DOI 记录 = 文中题名 + 副标题 + 英文译名，第一作者、年份一致 → 不报张冠李戴。"""
+    doi = "10.5281/zenodo.23217100"
+    record = _rec(
+        doi,
+        "错位的时间:为什么我们总是来不及:社会系统的时间错配与可控性边界 / "
+        "Desynchronized Times: Why We Are Always Too Late",
+        [("李", "毅芃")], 2026, "Zenodo")
+    ref = _ref(doi=doi, title="错位的时间: 为什么我们总是来不及", authors=["李毅芃"],
+               year="2026", venue="", pages="")
+    services = _services({doi: record}, [record])
+    result, mismatch = _run_existence(ref, services)
+
+    assert result.status == "verified" and result.record["DOI"] == doi
+    assert mismatch is None
+    diffs = CitationMetadataCheck()._compare(ref, result.record)
+    assert "题名" not in [field for field, _, _, _ in diffs]
+
+
+def test_g1_same_title_prefix_but_different_author_still_reported():
+    """题名开头相同但第一作者不同：不能当作同一篇，仍然报 DOI 错配。"""
+    doi = "10.5281/zenodo.23217100"
+    record = _rec(
+        doi,
+        "错位的时间:为什么我们总是来不及:社会系统的时间错配与可控性边界 / "
+        "Desynchronized Times: Why We Are Always Too Late — Temporal Mismatch and the Boundary",
+        [("王", "五")], 2026, "Zenodo")
+    ref = _ref(doi=doi, title="错位的时间: 为什么我们总是来不及", authors=["李毅芃"],
+               year="2026", venue="", pages="")
+    services = _services({doi: record}, [record])
+    _, mismatch = _run_existence(ref, services)
+
+    assert mismatch is not None and mismatch.status == Status.SUSPECTED
+
+
 def test_g1_doi_normalization_not_reported():
     """DOI 大小写、前缀差异归一化后一致 → 不报。"""
     from paper_audit.checks.citation_metadata import _normalize_doi

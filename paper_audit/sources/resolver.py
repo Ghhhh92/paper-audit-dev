@@ -4,7 +4,7 @@
 - 外部请求都通过调用方的 httpx.Client（ctx.services.http），不新建客户端；
 - Crossref 查不到 DOI 时先问 DataCite（arXiv 等等），仍查不到再由 checks/_crossref.py 问 doi.org；
 - 额外的题名检索来源默认关闭，由 PA_EXTRA_SOURCES 控制，避免每次审查都请求多个限速接口；
-- 中文文献不查这些来源：它们对中文期刊的覆盖很差，查了也只会增加等待时间。
+- 中文文献在配置 PA_SERPAPI_KEY 时用 Google Scholar 补查；未配置时只给知网/万方等人工核验链接。
 """
 
 from __future__ import annotations
@@ -16,9 +16,8 @@ from typing import Any, Callable, Optional
 
 from .. import config
 from ..parser.references import author_surname
-from ..parser.text import has_cjk
 from .base import DEFAULT_RATES, BibRecord, Cache, HttpClient, SourceError
-from .providers import Arxiv, DataCite, Dblp, OpenAlex, SemanticScholar
+from .providers import Arxiv, DataCite, Dblp, OpenAlex, SemanticScholar, SerpApiScholar
 
 SOURCE_ALIASES = {
     "openalex": "openalex",
@@ -91,7 +90,10 @@ def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85
                  ) -> list[tuple[float, dict[str, Any]]]:
     """在额外来源中按题名检索，返回 [(分数, Crossref 风格记录)]；找到可靠匹配就停止。"""
     names = enabled_source_names()
-    if not names or not ref.title or has_cjk(ref.title):
+    # 配置 SerpAPI 时，用 Google Scholar 补中文文献；中文不在 Crossref/OpenAlex 的可靠覆盖内
+    if getattr(config, "SERPAPI_KEY", "") and "google_scholar" not in names:
+        names.append("google_scholar")
+    if not names or not ref.title:
         return []
     adapter = _http(client)
     author = author_surname(ref.authors[0]) if ref.authors else None
@@ -124,6 +126,8 @@ def _provider(name: str, http: HttpClient):
         return Arxiv(http)
     if name == "dblp":
         return Dblp(http)
+    if name == "google_scholar":
+        return SerpApiScholar(http, getattr(config, "SERPAPI_KEY", ""))
     return None
 
 
@@ -149,6 +153,7 @@ def bib_to_crossref(record: BibRecord) -> dict[str, Any]:
         "URL": url,
         "type": record.type or "",
         "_source": record.source,
+        "_metadata_available": record.metadata_available,
         "retracted": record.retracted,
         "retraction_note": record.retraction_note or "",
     }

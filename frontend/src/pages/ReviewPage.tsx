@@ -11,6 +11,12 @@ import VerdictForm from "../components/VerdictForm";
 // pdfjs 体积较大：只在打开“原文 PDF”标签时加载，首屏不再下载阅读器代码
 const PdfViewer = lazy(() => import("../components/PdfViewer"));
 
+// 大模型复核只做“可能误报”标记，不改变结论；疑似问题仍然保留，避免模型误判把真问题藏起来
+function isLlmInvalid(finding: Finding): boolean {
+  const review = finding.details?.llm_review as { verdict?: string } | null | undefined;
+  return review?.verdict === "invalid";
+}
+
 export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const [review, setReview] = useState<ReviewResult | null>(null);
   const [doc, setDoc] = useState<ReviewDoc | null>(null);
@@ -19,6 +25,7 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const [tab, setTab] = useState<"findings" | "pdf" | "figures" | "references" | "info">("findings");
   const [statusFilter, setStatusFilter] = useState<Set<Status>>(new Set(STATUS_ORDER));
   const [checkFilter, setCheckFilter] = useState<string | null>(null);
+  const [llmOnly, setLlmOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pdfTarget, setPdfTarget] = useState<ScrollTarget | null>(null);
   const [pdfMounted, setPdfMounted] = useState(false);
@@ -81,8 +88,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     return STATUS_ORDER.flatMap((status) => review.findings.filter((finding) => finding.status === status));
   }, [review]);
   const visible = useMemo(() => ordered.filter((finding) =>
-    statusFilter.has(finding.status) && (!checkFilter || finding.check_id === checkFilter)),
-    [ordered, statusFilter, checkFilter]);
+    statusFilter.has(finding.status) && (!checkFilter || finding.check_id === checkFilter)
+    && (!llmOnly || isLlmInvalid(finding))),
+    [ordered, statusFilter, checkFilter, llmOnly]);
+  const llmInvalidCount = useMemo(() => ordered.filter(isLlmInvalid).length, [ordered]);
 
   useEffect(() => {
     // 切换筛选后，原来选中的问题可能已经被隐藏：自动选中当前列表第一条
@@ -268,6 +277,14 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
           {tab === "findings" && (
             <div className="workbench">
               <nav className="rail" aria-label="按核查项筛选">
+                {llmInvalidCount > 0 && (
+                  <label className="rail-filter">
+                    <input type="checkbox" checked={llmOnly}
+                      onChange={(event) => setLlmOnly(event.target.checked)} />
+                    <span>只看复核可能误报</span>
+                    <span className="rail-count">{llmInvalidCount}</span>
+                  </label>
+                )}
                 <RailItem
                   label="全部核查项"
                   count={ordered.filter((finding) => statusFilter.has(finding.status)).length}
@@ -298,7 +315,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
                   >
                     <span className="finding-index">{index + 1}</span>
                     <span>
-                      <strong>{finding.title}</strong>
+                      <span className="finding-title-line">
+                        <strong>{finding.title}</strong>
+                        {isLlmInvalid(finding) && <span className="llm-badge">复核：可能误报</span>}
+                      </span>
                       <small>
                         {STATUS_META[finding.status].label}
                         {finding.location ? ` · 第 ${finding.location.page} 页` : ""}
@@ -418,6 +438,7 @@ function FindingDetail({ review, finding, onSaved, onLocate }: {
       <div className="detail-head">
         <span className="tag" style={{ background: meta.color }}>{meta.label}</span>
         <span className="tag light">{SEVERITY_LABEL[finding.severity] ?? finding.severity}</span>
+        {isLlmInvalid(finding) && <span className="llm-badge">复核：可能误报</span>}
         {finding.location && <span className="tag light">第 {finding.location.page} 页</span>}
         {finding.location && (
           <button

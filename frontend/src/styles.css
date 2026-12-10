@@ -124,6 +124,17 @@ button { cursor: pointer; }
 .finding-row.selected { background: #edf2f7; }
 .finding-row strong { display: block; font-size: 13px; line-height: 1.45; }
 .finding-row small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.finding-title-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.llm-badge {
+  display: inline-block; padding: 1px 6px; border-radius: 8px; background: #fff4e5;
+  border: 1px solid #f4c790; color: #b54708; font-size: 11px; line-height: 1.5; white-space: nowrap;
+}
+.rail-filter {
+  display: flex; align-items: center; gap: 8px; padding: 9px 10px;
+  border-bottom: 1px solid #eef1f4; font-size: 13px; color: var(--muted); cursor: pointer;
+}
+.rail-filter input { margin: 0; }
+.rail-filter .rail-count { margin-left: auto; }
 .finding-index {
   flex: 0 0 24px; height: 24px; border-radius: 50%; background: var(--row-color); color: #fff;
   display: grid; place-items: center; font-size: 12px; margin-top: 2px;

@@ -18,6 +18,8 @@ os.environ.setdefault("PA_LLM_BASE_URL", "")
 os.environ.setdefault("PA_LLM_MODEL", "")
 os.environ.setdefault("PA_LLM_API_KEY", "")
 os.environ.setdefault("PA_LLM_REVIEW", "0")
+os.environ.setdefault("PA_EXTRA_SOURCES", "")
+os.environ.setdefault("PA_SERPAPI_KEY", "")
 
 import pytest
 

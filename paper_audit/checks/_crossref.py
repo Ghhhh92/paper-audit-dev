@@ -138,7 +138,8 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
         doi_record = _lookup_doi(http, ref.doi) or datacite_lookup(http, ref.doi)
         if doi_record:
             if (_title_similarity(ref.title, _title(doi_record)) >= DOI_TITLE_MATCH
-                    or _cross_language_match(ref, doi_record)):
+                    or _cross_language_match(ref, doi_record)
+                    or _same_work(ref, doi_record)):
                 return Resolution("verified", record=doi_record, score=1.0, doi_record=doi_record)
         elif _doi_registered(http, ref.doi):
             doi_elsewhere = True
@@ -266,6 +267,11 @@ def _container_title(record: dict[str, Any]) -> str:
 
 def _score(ref, record: dict[str, Any]) -> float:
     title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+    if record.get("_metadata_available") is False:
+        # 网页/Google Scholar 结果只用来证明“存在”，作者等字段经常缺失：
+        # 题名高度一致即可，不因为解析不到作者而漏掉真实文献
+        year = 1.0 if ref.year and _year(record) and ref.year == _year(record) else 0.0
+        return round(0.9 * title + 0.1 * year, 3)
     author = 0.0
     if ref.authors:
         author = 1.0 if _same_surname(ref.authors[0], _record_authors(record)) else 0.0
@@ -280,6 +286,42 @@ def _title_similarity(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
     return SequenceMatcher(None, a, b).ratio()
+
+
+SAME_WORK_MIN_TITLE = 8
+
+
+def _same_work(ref, record: dict[str, Any]) -> bool:
+    """DOI 记录是否只是同一篇文献的另一种题名写法：副标题、英文译名、主标题截断。
+
+    DOI 记录的题名常把中文副标题和英文译名放在同一个字段里，整串相似度被稀释到 0.2 左右；
+    如果“较短题名是较长题名的开头 + 第一作者相同 + 年份相差不超过 1 年”，视为同一篇，
+    不再报 DOI 张冠李戴。作者信息缺失时不启用保护（宁可漏报，不放过真正的串号）。
+    """
+    cited = _normalize(getattr(ref, "title", "") or "")
+    titles = [_normalize(title) for title in _titles(record)]
+    if len(cited) < SAME_WORK_MIN_TITLE or not titles:
+        return False
+    ref_authors = [author for author in (getattr(ref, "authors", None) or []) if author]
+    record_authors = _record_authors(record)
+    if not ref_authors or not record_authors:
+        return False
+    if not _same_surname(ref_authors[0], record_authors):
+        return False
+    ref_year, record_year = getattr(ref, "year", "") or "", _year(record)
+    if ref_year and record_year:
+        try:
+            if abs(int(ref_year) - int(record_year)) > 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+    for title in titles:
+        if len(title) < SAME_WORK_MIN_TITLE:
+            continue
+        shorter, longer = sorted((cited, title), key=len)
+        if longer.startswith(shorter):
+            return True
+    return False
 
 
 def _normalize(text: str) -> str:

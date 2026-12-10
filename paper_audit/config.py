@@ -7,6 +7,7 @@
     PA_EXTRA_SOURCES    Crossref 之外的文献来源，逗号分隔（openalex、semantic_scholar、arxiv、dblp），默认不启用
     PA_OPENALEX_API_KEY        OpenAlex 的 API key（2026 年 2 月起必需）
     PA_SEMANTIC_SCHOLAR_API_KEY Semantic Scholar 的 API key（可选，提高限速）
+    PA_SERPAPI_KEY      SerpAPI key（可选）：用 Google Scholar 检索中文文献；不配置时只给人工核验链接
     PA_FORENSICS_URL    AI 图像识别接口地址
     PA_FORENSICS_TOKEN  AI 图像识别接口令牌
     PA_GROBID_URL       GROBID 服务地址（可选，用于增强参考文献字段）
@@ -54,6 +55,7 @@ CROSSREF_MAILTO = os.environ.get("PA_CROSSREF_MAILTO", "")
 EXTRA_SOURCES = {name.strip().lower() for name in os.environ.get("PA_EXTRA_SOURCES", "").split(",") if name.strip()}
 OPENALEX_API_KEY = os.environ.get("PA_OPENALEX_API_KEY", "")
 SEMANTIC_SCHOLAR_API_KEY = os.environ.get("PA_SEMANTIC_SCHOLAR_API_KEY", "")
+SERPAPI_KEY = os.environ.get("PA_SERPAPI_KEY", "")
 FORENSICS_URL = os.environ.get("PA_FORENSICS_URL", "")
 FORENSICS_TOKEN = os.environ.get("PA_FORENSICS_TOKEN", "")
 GROBID_URL = os.environ.get("PA_GROBID_URL", "")
