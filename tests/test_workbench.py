@@ -80,6 +80,35 @@ def test_async_job_writes_result_and_events(tmp_path):
     data = storage.read_json(folder / "result.json")
     assert data["status"] == "done" and data["page_count"] > 0
     assert (folder / "paperdoc.json").exists()
+    summary = storage.read_json(folder / "summary.json")
+    assert summary["review_id"] == "a" * 12 and summary["status"] == "done"
+    assert sum(summary["counts"].values()) == len(data["findings"])
+
+
+def test_review_list_reads_summary_instead_of_full_result(tmp_path, monkeypatch):
+    """首页历史列表：summary.json 比 result.json 新时直接读摘要，不再解析全文。"""
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    review_id = "c" * 12
+    folder = tmp_path / "reviews" / review_id
+    folder.mkdir(parents=True)
+    data = {"review_id": review_id, "filename": "demo.pdf", "created_at": "2026-01-01T00:00:00+00:00",
+            "status": "done", "findings": [{"status": "confirmed"}, {"status": "suspected"}]}
+    storage.write_json(folder / "result.json", data)
+    storage.write_json(folder / "summary.json", storage.review_summary(data))
+
+    from paper_audit import api
+    original = storage.read_json
+
+    def fail_on_full_result(path: Path):
+        if Path(path).name == "result.json":
+            raise AssertionError("不应读取 result.json 全文")
+        return original(path)
+
+    monkeypatch.setattr(storage, "read_json", fail_on_full_result)
+    items = api.list_reviews()
+    assert items == [{"review_id": review_id, "filename": "demo.pdf",
+                      "created_at": "2026-01-01T00:00:00+00:00", "status": "done",
+                      "counts": {"confirmed": 1, "suspected": 1}}]
 
 
 def _fake_review(tmp_path, monkeypatch) -> tuple[str, Finding]:

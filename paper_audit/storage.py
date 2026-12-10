@@ -40,6 +40,17 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
     write_text(path, json.dumps(data, ensure_ascii=False))
 
 
+def review_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """历史列表用的轻量摘要：首页只读这个文件，不再把几十个 result.json 全文读一遍。"""
+    counts: dict[str, int] = {}
+    for finding in data.get("findings", []):
+        status = finding.get("status", "")
+        counts[status] = counts.get(status, 0) + 1
+    return {"review_id": data.get("review_id", ""), "filename": data.get("filename", ""),
+            "created_at": data.get("created_at", ""), "status": data.get("status", "done"),
+            "counts": counts}
+
+
 def write_text(path: Path, text: str) -> None:
     # mkstemp 返回绝对路径；Windows 下 os.replace 的源和目标必须同为绝对或同为相对路径
     path = Path(path).resolve()

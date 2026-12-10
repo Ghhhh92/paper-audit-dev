@@ -49,7 +49,9 @@ class JobManager:
                paperdoc_path: Optional[Path] = None) -> ReviewResult:
         result = ReviewResult(review_id=review_id, filename=filename, page_count=0, status="parsing",
                               paper_id=paper_id)
-        storage.write_json(folder / "result.json", result.model_dump(mode="json"))
+        data = result.model_dump(mode="json")
+        storage.write_json(folder / "result.json", data)
+        storage.write_json(folder / "summary.json", storage.review_summary(data))
         with self._cond:
             self._events[review_id] = []
         self.pool.submit(self._run, result, pdf_path, folder, check_ids, paperdoc_path)
@@ -89,7 +91,9 @@ class JobManager:
 
         def save() -> None:
             with lock:
-                storage.write_json(folder / "result.json", result.model_dump(mode="json"))
+                data = result.model_dump(mode="json")
+                storage.write_json(folder / "result.json", data)
+                storage.write_json(folder / "summary.json", storage.review_summary(data))
 
         try:
             self.emit(review_id, "status", {"status": "parsing", "message": "正在解析文档"})
