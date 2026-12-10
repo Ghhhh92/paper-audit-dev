@@ -70,7 +70,31 @@ def test_figure_rect_finds_image_above_caption(tmp_path):
         rect = _figure_rect(page, {"image_bboxes": [], "bboxes": caption})
         assert rect is not None
         assert round(rect.width) == 250 and round(rect.height) == 150
+        # PaperDoc 里的图注在 location.bboxes 下；图片墙接口读的是这种结构
+        nested = _figure_rect(page, {"image_bboxes": [], "location": {"bboxes": caption}})
+        assert nested is not None and round(nested.width) == 250
         assert _figure_rect(page, {"image_bboxes": [], "bboxes": []}) is None
+
+
+def test_figure_rect_falls_back_to_vector_drawing(tmp_path):
+    """没有嵌入图片的结构图：用矢量图形聚类生成预览。"""
+    import pymupdf
+
+    from paper_audit.api import _figure_rect
+
+    path = tmp_path / "vector.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        page.draw_rect(pymupdf.Rect(80, 80, 500, 280), color=(0, 0, 0), width=1)
+        page.insert_text((200, 310), "Figure 1: vector diagram")
+        pdf.save(path)
+
+    with pymupdf.open(path) as pdf:
+        page = pdf[0]
+        caption = [tuple(box) for box in page.search_for("Figure 1: vector diagram")]
+        rect = _figure_rect(page, {"image_bboxes": [], "location": {"bboxes": caption}})
+        assert rect is not None
+        assert rect.width >= 420 and rect.height >= 200
 
 
 def test_mjs_is_served_as_javascript():

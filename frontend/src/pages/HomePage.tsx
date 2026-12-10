@@ -6,9 +6,12 @@ import { REVIEW_STATUS_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../l
 type BatchStatus = "等待上传" | "上传中" | "已提交" | "失败";
 type BatchItem = { file: File; status: BatchStatus; reviewId?: string; error?: string };
 
+const HISTORY_LIMIT = 3;
+
 export default function HomePage() {
   const [checks, setChecks] = useState<CheckInfo[]>([]);
   const [reviews, setReviews] = useState<ReviewSummary[] | null>(null);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [batch, setBatch] = useState<BatchItem[] | null>(null);
   const [message, setMessage] = useState("");
@@ -146,14 +149,21 @@ export default function HomePage() {
         ))}
       </section>
 
-      <h2>审查记录</h2>
+      <div className="section-head">
+        <h2>审查记录</h2>
+        {reviews !== null && reviews.length > HISTORY_LIMIT && (
+          <button type="button" className="link" onClick={() => setHistoryExpanded((value) => !value)}>
+            {historyExpanded ? "收起" : `展开全部（${reviews.length}）`}
+          </button>
+        )}
+      </div>
       {reviews === null ? (
         <p className="muted">正在读取……</p>
       ) : reviews.length === 0 ? (
         <p className="muted">还没有审查记录，上传第一篇论文开始。</p>
       ) : (
         <div className="history">
-          {reviews.map((review) => (
+          {(historyExpanded ? reviews : reviews.slice(0, HISTORY_LIMIT)).map((review) => (
             <a className="history-row" href={`#/review/${review.review_id}`} key={review.review_id}>
               <span className="history-name">{review.filename}</span>
               <span className="muted">{formatDate(review.created_at)}</span>

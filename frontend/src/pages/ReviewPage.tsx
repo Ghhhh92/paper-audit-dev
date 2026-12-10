@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { api, subscribeEvents } from "../api";
 import type { BBox, CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
 import { SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
 import FigureWall from "../components/FigureWall";
 import PageViewer from "../components/PageViewer";
-import PdfViewer, { type ScrollTarget } from "../components/PdfViewer";
+import type { ScrollTarget } from "../components/PdfViewer";
 import ReferencesTable from "../components/ReferencesTable";
 import VerdictForm from "../components/VerdictForm";
+
+// pdfjs 体积较大：只在打开“原文 PDF”标签时加载，首屏不再下载阅读器代码
+const PdfViewer = lazy(() => import("../components/PdfViewer"));
 
 export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const [review, setReview] = useState<ReviewResult | null>(null);
@@ -77,11 +80,20 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     if (!review) return [];
     return STATUS_ORDER.flatMap((status) => review.findings.filter((finding) => finding.status === status));
   }, [review]);
+  const visible = useMemo(() => ordered.filter((finding) =>
+    statusFilter.has(finding.status) && (!checkFilter || finding.check_id === checkFilter)),
+    [ordered, statusFilter, checkFilter]);
 
   useEffect(() => {
-    if (selectedId || ordered.length === 0) return;
-    setSelectedId(ordered[0].id);
-  }, [ordered, selectedId]);
+    // 切换筛选后，原来选中的问题可能已经被隐藏：自动选中当前列表第一条
+    if (visible.length === 0) {
+      setSelectedId(null);
+      return;
+    }
+    if (!selectedId || !visible.some((finding) => finding.id === selectedId)) {
+      setSelectedId(visible[0].id);
+    }
+  }, [visible, selectedId]);
 
   if (error) {
     return (
@@ -98,8 +110,6 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
 
   const finished = review.status === "done" || review.status === "failed";
   const selected = review.findings.find((finding) => finding.id === selectedId) ?? null;
-  const visible = ordered.filter((finding) =>
-    statusFilter.has(finding.status) && (!checkFilter || finding.check_id === checkFilter));
 
   const locateInPdf = (page: number, bbox?: BBox) => {
     setPdfTarget({ page, bbox, nonce: Date.now() });
@@ -136,11 +146,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   };
 
   const toggleStatus = (status: Status) => {
+    // 点击某种结论 = 只看这种结论；再点一次恢复全部（之前是“点一下取消该状态”，容易被理解成反向操作）
     setStatusFilter((previous) => {
-      const next = new Set(previous);
-      if (next.has(status)) next.delete(status);
-      else next.add(status);
-      return next;
+      if (previous.size === 1 && previous.has(status)) return new Set(STATUS_ORDER);
+      return new Set([status]);
     });
   };
 
@@ -326,17 +335,19 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
 
           {pdfMounted && (
             <div className="pdf-tab" style={{ display: tab === "pdf" ? "block" : "none" }}>
-              <PdfViewer
-                reviewId={review.review_id}
-                findings={visible}
-                activeFindingId={selectedId}
-                onSelect={(id) => setSelectedId(id)}
-                onOpenDetail={(id) => {
-                  setSelectedId(id);
-                  setTab("findings");
-                }}
-                scrollTo={pdfTarget}
-              />
+              <Suspense fallback={<p className="muted pad">正在加载 PDF 阅读器……</p>}>
+                <PdfViewer
+                  reviewId={review.review_id}
+                  findings={visible}
+                  activeFindingId={selectedId}
+                  onSelect={(id) => setSelectedId(id)}
+                  onOpenDetail={(id) => {
+                    setSelectedId(id);
+                    setTab("findings");
+                  }}
+                  scrollTo={pdfTarget}
+                />
+              </Suspense>
             </div>
           )}
 

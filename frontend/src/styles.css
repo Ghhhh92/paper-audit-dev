@@ -60,6 +60,8 @@ button { cursor: pointer; }
 .check-card strong { display: block; margin-bottom: 3px; }
 .check-card span { color: var(--muted); font-size: 13px; }
 .home h2 { font-size: 17px; margin: 32px 0 10px; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 32px 0 10px; }
+.section-head h2 { margin: 0; }
 .history { background: #fff; border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; }
 .history-row {
   display: grid; grid-template-columns: minmax(160px, 1fr) 175px 76px minmax(200px, 1.2fr);

@@ -107,9 +107,16 @@ def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+_CHECKS_CACHE: Optional[list[dict]] = None
+
+
 @app.get("/api/checks")
 def list_checks() -> list[dict]:
-    return [{"id": c.id, "name": c.name, "description": c.description} for c in load_checks()]
+    global _CHECKS_CACHE
+    if _CHECKS_CACHE is None:
+        # 核查项是静态注册表：首次导入后缓存，避免首页每次请求都重新扫描 checks/ 目录
+        _CHECKS_CACHE = [{"id": c.id, "name": c.name, "description": c.description} for c in load_checks()]
+    return _CHECKS_CACHE
 
 
 async def _prepare_upload(file: UploadFile) -> tuple[Path, str, str]:
@@ -202,9 +209,11 @@ async def create_review(file: UploadFile = File(...)) -> dict:
     folder.mkdir(parents=True)
     pdf_path.replace(folder / "paper.pdf")
     result.status = "done"
-    storage.write_json(folder / "result.json", result.model_dump(mode="json"))
+    data = result.model_dump(mode="json")
+    storage.write_json(folder / "result.json", data)
+    storage.write_json(folder / "summary.json", storage.review_summary(data))
     storage.write_json(folder / "paperdoc.json", doc.model_dump(mode="json"))
-    return _with_counts(result.model_dump(mode="json"))
+    return _with_counts(data)
 
 
 @app.post("/api/reviews/async")
@@ -231,14 +240,24 @@ def list_reviews() -> list[dict]:
         except OSError:
             continue
     items = []
-    for _, path in sorted(files, key=lambda pair: pair[0], reverse=True)[:50]:
+    for mtime, path in sorted(files, key=lambda pair: pair[0], reverse=True)[:50]:
+        summary_path = path.parent / "summary.json"
+        try:
+            if summary_path.exists() and summary_path.stat().st_mtime >= mtime:
+                items.append(storage.read_json(summary_path))
+                continue
+        except OSError:
+            pass          # 摘要不可用：退回读 result.json
         try:
             data = storage.read_json(path)
         except (OSError, ValueError):
             continue      # 结果正在写入或被清理：跳过这一条，不影响其他记录
-        items.append({"review_id": data["review_id"], "filename": data["filename"],
-                      "created_at": data["created_at"], "status": data.get("status", "done"),
-                      "counts": _with_counts(data)["counts"]})
+        item = storage.review_summary(data)
+        try:
+            storage.write_json(summary_path, item)   # 旧结果首次列出时补写摘要，后续加载更快
+        except OSError:
+            pass
+        items.append(item)
     return items
 
 
@@ -367,27 +386,90 @@ def review_file(review_id: str) -> FileResponse:
     return FileResponse(_review_pdf(review_dir(review_id)), media_type="application/pdf")
 
 
-def _figure_rect(pdf_page: pymupdf.Page, figure: dict) -> Optional[pymupdf.Rect]:
-    """图的显示区域：优先用解析出的图片区域，没有时在页面上找图注上方的图片。"""
+def _figure_caption(figure: dict) -> Optional[pymupdf.Rect]:
+    """图注区域。兼容 PaperDoc 的嵌套 location.bboxes 和 /doc 接口的扁平 bboxes。"""
+    boxes = figure.get("bboxes") or (figure.get("location") or {}).get("bboxes") or []
+    rect: Optional[pymupdf.Rect] = None
+    for box in boxes:
+        rect = pymupdf.Rect(box) if rect is None else rect | pymupdf.Rect(box)
+    return rect
+
+
+def _figure_rect(pdf_page: pymupdf.Page, figure: dict,
+                 boundary_bottom: float = 0.0) -> Optional[pymupdf.Rect]:
+    """图的显示区域：优先用解析出的图片区域，其次图注上方的嵌入图片，最后矢量图形聚类。
+
+    boundary_bottom：同一页上一张图注的底边。矢量图聚类只取这条线以下的图形，
+    避免把上一张图（或正文里的分隔线）裁进来。
+    """
     rect: Optional[pymupdf.Rect] = None
     for box in figure.get("image_bboxes") or []:
         rect = pymupdf.Rect(box) if rect is None else rect | pymupdf.Rect(box)
     if rect is not None:
         return rect & pdf_page.rect
-    caption_boxes = figure.get("bboxes") or []
-    if not caption_boxes:
+    caption = _figure_caption(figure)
+    if caption is None:
         return None
-    caption = pymupdf.Rect(caption_boxes[0])
-    for box in caption_boxes[1:]:
-        caption |= pymupdf.Rect(box)
-    best: Optional[pymupdf.Rect] = None
+
+    images = []
     for info in pdf_page.get_image_info():
         box = pymupdf.Rect(info["bbox"])
         if box.y1 > caption.y0 + 2 or box.x0 > caption.x1 or box.x1 < caption.x0:
             continue          # 只找图注上方、横向有重叠的图片
-        if best is None or box.y1 > best.y1:
-            best = box
-    return best & pdf_page.rect if best is not None else None
+        if box.y0 < boundary_bottom - 1:
+            continue          # 上一张图（或正文）里的图片
+        images.append(box)
+    if images:
+        return _chain_regions(images) & pdf_page.rect
+
+    # 矢量图（结构图、曲线图）没有嵌入图片：把相邻的线条/填充/文字聚成区域再裁剪
+    try:
+        clusters = pdf_page.cluster_drawings()
+    except Exception:
+        clusters = []
+    regions = []
+    for box in clusters:
+        region = pymupdf.Rect(box) & pdf_page.rect
+        if region.is_empty or region.y1 > caption.y0 + 2 or region.y0 < boundary_bottom - 1:
+            continue
+        if min(region.x1, caption.x1) - max(region.x0, caption.x0) <= 2:
+            continue          # 横向不与图注重叠：不是这张图的组成部分
+        if region.width < 12 or region.height < 12:
+            continue          # 分隔线、页眉装饰
+        regions.append(region)
+    if not regions:
+        return None
+    box = _chain_regions(regions)
+    # 坐标轴刻度、轴标题是文字，不在矢量聚类里：左右各留一点，底部延伸到图注上方
+    bottom = min(caption.y0 - 2, box.y1 + 100)
+    box = pymupdf.Rect(box.x0 - 30, box.y0 - 4, box.x1 + 30, bottom)
+    return box & pdf_page.rect
+
+
+def _chain_regions(regions: list[pymupdf.Rect], max_gap: float = 80.0) -> pymupdf.Rect:
+    """从离图注最近的区域开始向上合并；间隔超过 max_gap 就停，避免把页眉图片或上一张图裁进来。"""
+    ordered = sorted(regions, key=lambda r: r.y1, reverse=True)
+    box = ordered[0]
+    for region in ordered[1:]:
+        if region.y1 < box.y0 - max_gap:
+            break
+        box |= region
+    return box
+
+
+def _figure_boundary(figures: list[dict], index: int, page_no: int) -> float:
+    """同一页上一张图注的底边；用于把矢量图裁剪限制在当前图的区域内。"""
+    current = _figure_caption(figures[index])
+    if current is None:
+        return 0.0
+    bottom = 0.0
+    for i, other in enumerate(figures):
+        if i == index or (other.get("location") or {}).get("page") != page_no:
+            continue
+        caption = _figure_caption(other)
+        if caption is not None and caption.y1 <= current.y0 + 1:
+            bottom = max(bottom, caption.y1)
+    return bottom
 
 
 @app.get("/api/reviews/{review_id}/figures/{index}.png")
@@ -409,7 +491,8 @@ def figure_image(review_id: str, index: int) -> FileResponse:
             if not 1 <= page_no <= pdf.page_count:
                 raise HTTPException(404, "页码超出范围")
             page = pdf[page_no - 1]
-            rect = _figure_rect(page, figures[index])
+            rect = _figure_rect(page, figures[index],
+                                _figure_boundary(figures, index, page_no))
             if rect is None or rect.is_empty:
                 raise HTTPException(404, "没有找到这张图的图片区域")
             cached.parent.mkdir(exist_ok=True)
