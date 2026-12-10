@@ -29,6 +29,7 @@ DOI 异常判断独立于 Resolution.status：只要 doi_record 存在且与文�
 
 from __future__ import annotations
 
+import re
 from difflib import SequenceMatcher
 from urllib.parse import quote
 
@@ -66,14 +67,16 @@ class ReferenceExistenceCheck(Check):
         findings = []
         verified = to_verify = errors = uncovered = mismatched = retracted = 0
         for ref in refs:
-            if not _can_resolve(ref):
+            if not _can_resolve(ref) or not _title_usable(ref):
                 uncovered += 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "reference_parse_incomplete",
                     f"参考文献 [{ref.label}] 解析不完整，无法自动核验",
                     severity=Severity.INFO, location=ref.location,
-                    message="这条文献的题名、作者等字段没有解析出来，系统无法检索；请对照原文人工核对。",
-                    evidence=[Evidence(label="原文", text=ref.raw[:200])], ref_label=ref.label))
+                    message="这条文献的题名、作者等字段没有解析出来，系统无法检索；"
+                            "请对照原文人工核对，或用下方链接按原文检索。",
+                    evidence=[Evidence(label="原文", text=ref.raw[:200])] + _search_links(ref),
+                    ref_label=ref.label))
                 continue
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
 
@@ -298,9 +301,27 @@ def _record_title(record: dict) -> str:
     return str(titles[0]) if titles else ""
 
 
+def _title_usable(ref) -> bool:
+    """题名太短或只是年份（古籍/地方志常见解析错误）时不拿去检索。"""
+    title = (getattr(ref, "title", "") or "").strip()
+    if len(title) < 4 or re.fullmatch(r"\d{4}", title):
+        return False
+    return bool(re.search(r"[\u4e00-\u9fffA-Za-z]", title))
+
+
+def _manual_query(ref) -> str:
+    """人工核验用的检索词：优先用《》里的书名/篇名，否则用题名，题名不可用时退回原文。"""
+    raw = (getattr(ref, "raw", "") or "").strip()
+    book = re.search(r"《([^》]{2,60})》", raw)
+    if book:
+        return book.group(1)
+    title = (getattr(ref, "title", "") or "").strip()
+    return title if _title_usable(ref) else re.sub(r"^\[\d+\]\s*", "", raw)[:160]
+
+
 def _search_links(ref) -> list[Evidence]:
     """自动数据库覆盖不到时，给出知网/万方/Google Scholar/百度学术的人工核验入口。"""
-    raw = (getattr(ref, "title", "") or getattr(ref, "raw", "") or "").strip()
+    raw = _manual_query(ref)
     if not raw:
         return []
     query = quote(raw[:120])
