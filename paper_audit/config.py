@@ -4,7 +4,7 @@
     PA_DATA_DIR         上传文件和审查结果的存放目录，默认 ./data
     PA_OFFLINE          设为 1 时不访问外部文献数据库
     PA_CROSSREF_MAILTO  联系邮箱，填写后 Crossref 限流更宽松
-    PA_EXTRA_SOURCES    Crossref 之外的文献来源，逗号分隔（openalex、semantic_scholar、arxiv、dblp），默认不启用
+    PA_EXTRA_SOURCES    Crossref 之外的文献来源，逗号分隔（openalex、semantic_scholar、arxiv、dblp、douban），默认不启用
     PA_OPENALEX_API_KEY        OpenAlex 的 API key（2026 年 2 月起必需）
     PA_SEMANTIC_SCHOLAR_API_KEY Semantic Scholar 的 API key（可选，提高限速）
     PA_SERPAPI_KEY      SerpAPI key（可选）：用 Google Scholar 检索中文文献；不配置时只给人工核验链接

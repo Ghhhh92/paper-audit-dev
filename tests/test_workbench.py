@@ -156,3 +156,37 @@ def test_verdict_report_and_references(tmp_path, monkeypatch):
     assert refs["references"][0]["reference"]["label"] == "1"
     assert refs["references"][0]["status"] == "to_verify"
     assert refs["references"][0]["findings"][0]["id"] == finding.id
+
+
+def test_reference_manual_existence_verdict(tmp_path, monkeypatch):
+    """“人工核实存在”单独保存并影响文献总览/报告，不篡改自动状态与计数。"""
+    review_id, finding = _fake_review(tmp_path, monkeypatch)
+    client = TestClient(app)
+
+    saved = client.post(f"/api/reviews/{review_id}/findings/{finding.id}/verdicts", json={
+        "decision": "exists", "reason": "已在出版社官网和国家图书馆查到同一本书",
+        "reviewer": "审核员", "expected_revision": 0,
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["verdicts"][0]["decision"] == "exists"
+
+    review = client.get(f"/api/reviews/{review_id}").json()
+    assert review["findings"][0]["status"] == "to_verify"
+    assert review["counts"] == {"to_verify": 1}
+
+    refs = client.get(f"/api/reviews/{review_id}/references").json()["references"][0]
+    assert refs["status"] == "manual_exists"
+    assert refs["latest_verdict"]["reason"].startswith("已在出版社官网")
+
+    report = client.get(f"/api/reviews/{review_id}/report").text
+    assert "人工核实存在" in report and "人工已处理 1 项" in report
+
+    # 后续可改判“检索未找到”，历史仍保留，总览取最新结论
+    changed = client.post(f"/api/reviews/{review_id}/findings/{finding.id}/verdicts", json={
+        "decision": "missing", "reason": "再次检索仍无可靠记录，需作者提供出处",
+        "reviewer": "审核员", "expected_revision": 1,
+    })
+    assert changed.status_code == 200
+    refs = client.get(f"/api/reviews/{review_id}/references").json()["references"][0]
+    assert refs["status"] == "manual_missing"
+    assert len(changed.json()["verdicts"]) == 2

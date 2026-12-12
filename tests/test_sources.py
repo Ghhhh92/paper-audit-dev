@@ -8,8 +8,9 @@ import httpx
 import pytest
 
 from paper_audit import config
-from paper_audit.checks import _crossref
-from paper_audit.models import Location, Reference
+from paper_audit.checks import Services, _crossref
+from paper_audit.checks.base import CheckContext
+from paper_audit.models import Location, PaperDoc, Reference
 from paper_audit.sources.base import Cache, HttpClient
 
 
@@ -108,6 +109,153 @@ def test_serpapi_google_scholar_finds_chinese_reference(monkeypatch):
     assert result.record["_metadata_available"] is False
     from paper_audit.checks.citation_metadata import CitationMetadataCheck
     assert CitationMetadataCheck()._compare(ref, result.record) == []
+
+
+def _book_reference(title: str = "中国地方行政制度史", author: str = "周振鹤", year: str = "2005",
+                    raw: str = "", doc_type: str = "M") -> Reference:
+    return Reference(label="8", raw=raw or f"[8]{author}. {title}[M]. 上海: 上海人民出版社, {year}.",
+                     title=title, authors=[author], year=year, doc_type=doc_type,
+                     location=Location(page=1, bboxes=[(0, 0, 10, 10)]))
+
+
+def _douban_html(items: list[dict]) -> str:
+    import json
+    return "<html><script>window.__DATA__ = " + json.dumps({"items": items}, ensure_ascii=False) + ";</script></html>"
+
+
+def test_douban_finds_chinese_book_with_matching_year(monkeypatch):
+    """中文专著可用豆瓣确认书目存在，但只作存在性证据，不进入版本字段比对。"""
+    monkeypatch.setattr(config, "EXTRA_SOURCES", {"douban"})
+    title = "中国地方行政制度史"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "book.douban.com":
+            assert request.url.params["search_text"].startswith(title)
+            return httpx.Response(200, text=_douban_html([{
+                "id": 26434753, "title": title,
+                "abstract": "周振鹤 / 上海人民出版社 / 2005-08-01 / 58.00",
+                "url": "https://book.douban.com/subject/26434753/",
+            }]))
+        raise AssertionError(f"图书已命中后不应请求 {request.url}")
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    ref = _book_reference()
+    result = _crossref.resolve(http, ref)
+
+    assert result.status == "verified"
+    assert result.record and result.record["_source"] == "douban_books"
+    assert result.record["_metadata_available"] is False
+    from paper_audit.checks.citation_metadata import CitationMetadataCheck
+    assert CitationMetadataCheck()._compare(ref, result.record) == []
+
+
+def test_reference_check_reports_douban_book_record(monkeypatch):
+    """端到端：豆瓣命中后不再把中文专著标成“无法自动核验”，并明确版本限制。"""
+    from paper_audit.checks.reference_existence import ReferenceExistenceCheck
+
+    monkeypatch.setattr(config, "EXTRA_SOURCES", {"douban"})
+    title = "中国地方行政制度史"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "book.douban.com":
+            return httpx.Response(200, text=_douban_html([{
+                "id": 26434753, "title": title, "abstract": "周振鹤 / 上海人民出版社 / 2005-08-01",
+                "url": "https://book.douban.com/subject/26434753/",
+            }]))
+        raise AssertionError(f"不应请求 {request.url}")
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    ref = _book_reference()
+    doc = PaperDoc(filename="demo.pdf", page_count=1, references=[ref])
+    outcome = ReferenceExistenceCheck().run(CheckContext(doc=doc, services=Services(http=http)))
+
+    assert len(outcome.findings) == 1
+    finding = outcome.findings[0]
+    assert finding.reason_code == "book_record_found"
+    assert finding.status.value == "advisory" and finding.location is not None
+    assert "具体版本" in finding.message
+    assert finding.evidence[0].url == "https://book.douban.com/subject/26434753/"
+
+
+def test_douban_same_title_without_author_or_year_is_not_verified(monkeypatch):
+    """同名但作者、年份都对不上可能是另一本书，不能仅凭书名自动确认。"""
+    monkeypatch.setattr(config, "EXTRA_SOURCES", {"douban"})
+    title = "明清驿传制度研究"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "book.douban.com":
+            return httpx.Response(200, text=_douban_html([{
+                "id": 1, "title": title, "abstract": "另一位作者 / 另一出版社 / 2020-1",
+                "url": "https://book.douban.com/subject/1/",
+            }]))
+        if request.url.host == "api.crossref.org":
+            return httpx.Response(200, json={"message": {"items": []}})
+        raise AssertionError(f"不应请求 {request.url}")
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    result = _crossref.resolve(http, _book_reference(title=title, author="张旭", year="2019"))
+
+    assert result.status != "verified"
+
+
+def test_douban_unparseable_page_degrades_to_crossref_without_error(monkeypatch):
+    """验证码或改版页面不是“没有这本书”：降级到原流程，不让整篇审查失败。"""
+    monkeypatch.setattr(config, "EXTRA_SOURCES", {"douban"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "book.douban.com":
+            return httpx.Response(200, text="<html>captcha</html>")
+        if request.url.host == "api.crossref.org":
+            return httpx.Response(200, json={"message": {"items": []}})
+        raise AssertionError(f"不应请求 {request.url}")
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    result = _crossref.resolve(http, _book_reference())
+
+    assert result.status == "not_found"
+
+
+def test_ancient_book_uses_title_from_book_marks(monkeypatch):
+    """古籍字段错位时按《》中的书名检索；卷篇名不作为整本书名。"""
+    monkeypatch.setattr(config, "EXTRA_SOURCES", {"douban"})
+    raw = "[21]《浏阳市志·交通运输》. 浏阳市地方志编纂委员会, 2010."
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "book.douban.com":
+            seen.append(request.url.params["search_text"])
+            return httpx.Response(200, text=_douban_html([{
+                "id": 2, "title": "浏阳市志", "abstract": "方志出版社 / 2010",
+                "url": "https://book.douban.com/subject/2/",
+            }]))
+        raise AssertionError(f"不应请求 {request.url}")
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    ref = _book_reference(title="浏阳市地方志编纂委员会, 2010", author="《浏阳市志·交通运输》",
+                          year="2010", raw=raw, doc_type="")
+    result = _crossref.resolve(http, ref)
+
+    assert seen and seen[0].startswith("浏阳市志") and "交通运输" not in seen[0]
+    assert result.status == "verified"
+
+
+def test_ancient_book_requires_exact_main_title(monkeypatch):
+    """《长沙府志》不能因高度相似而匹配到《长沙县志》。"""
+    from paper_audit.checks._crossref import _score_book
+
+    raw = "[1]乾隆《长沙府志》卷22《驿传》. 吕肃高修, 张雄图纂, 1747."
+    ref = _book_reference(title="长沙府志", author="", year="", raw=raw, doc_type="")
+    wrong = {"title": ["长沙县志"], "_metadata_available": False}
+    right = {"title": ["长沙府志"], "_metadata_available": False}
+
+    assert _score_book(ref, wrong) < 0.85
+    assert _score_book(ref, right) >= 0.85
+
+
+def test_journal_and_thesis_do_not_query_douban(monkeypatch):
+    monkeypatch.setattr(config, "EXTRA_SOURCES", {"douban"})
+    assert not _crossref._is_chinese_book(_book_reference(doc_type="J"))
+    assert not _crossref._is_chinese_book(_book_reference(doc_type="D"))
 
 
 def test_arxiv_id_is_checked_before_title_search():

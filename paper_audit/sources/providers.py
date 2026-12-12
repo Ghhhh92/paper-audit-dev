@@ -6,14 +6,18 @@ Crossref 本身仍由 checks/_crossref.py 负责；这里只补 Crossref 覆盖�
     Semantic Scholar https://api.semanticscholar.org/graph/v1
     arXiv           https://export.arxiv.org/api/query
     DBLP            https://dblp.org/search/publ/api
+    豆瓣读书         https://book.douban.com/subject_search（中文图书/方志，可选）
 
 各来源默认全部关闭，由环境变量 PA_EXTRA_SOURCES 控制（见 config.py）。
+豆瓣网页可能限流或改版；失败只降级为人工核验，不能把空结果当成“图书不存在”。
 """
 
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
+from html import unescape
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -195,6 +199,67 @@ class SerpApiScholar:
                          url=item.get("link"), title=item.get("title"), authors=authors,
                          year=year.group(0) if year else None, venue=venue, type="web",
                          metadata_available=False)
+
+
+# ---------------------------------------------------------------------------
+# 豆瓣读书（可选，用于中文专著、方志等图书）
+# ---------------------------------------------------------------------------
+
+DOUBAN_DATA_RE = re.compile(r"window\.__DATA__\s*=\s*")
+DOUBAN_YEAR_RE = re.compile(r"(?<!\d)((?:1[0-9]|20)\d{2})(?!\d)")
+
+
+class DoubanBooks:
+    """豆瓣读书网页搜索的只读适配。
+
+    搜索页把结果内嵌在 window.__DATA__ JSON 中，没有稳定的公开 API。
+    这里只提取书名、作者/出版社/年份摘要和详情页链接，并标记为“仅证明书目存在”，
+    不参与卷期页码等字段比对。页面结构变化或触发反爬时抛出 SourceError，由调度层降级。
+    """
+
+    name = "douban_books"
+    base = "https://book.douban.com/subject_search"
+
+    def __init__(self, http: HttpClient):
+        self.http = http
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
+        if not title:
+            return []
+        query = " ".join(part for part in (title, author) if part)
+        text = self.http.get(self.base, params={"search_text": query},
+                             headers={"User-Agent": "Mozilla/5.0 (compatible; PaperAudit/1.0)"},
+                             cache_key=f"douban:books:{query}", as_json=False)
+        if not text:
+            return []
+        match = DOUBAN_DATA_RE.search(text)
+        if not match:
+            # 验证码页、地区限制页或页面改版：不能把“没有 JSON”误当成“没有这本书”
+            raise SourceError("豆瓣读书页面没有返回可解析的搜索结果")
+        try:
+            data, _ = json.JSONDecoder().raw_decode(text[match.end():])
+        except ValueError as exc:
+            raise SourceError(f"豆瓣读书搜索结果无法解析：{exc}") from exc
+        if isinstance(data, dict) and data.get("error_info"):
+            # “搜索访问太频繁”时 items 也是空数组，绝不能据此判为“没有这本书”
+            raise SourceError(f"豆瓣读书搜索暂不可用：{data['error_info']}")
+        items = data.get("items", []) if isinstance(data, dict) else []
+        records = []
+        for item in items[:5]:
+            if not isinstance(item, dict) or not item.get("title"):
+                continue
+            abstract = unescape(str(item.get("abstract") or "")).strip()
+            segments = [part.strip() for part in abstract.split("/") if part.strip()]
+            authors = [segments[0]] if segments else []
+            years = DOUBAN_YEAR_RE.findall(abstract)
+            records.append(BibRecord(
+                source=self.name, record_id=str(item.get("id") or item.get("url") or ""),
+                url=item.get("url") or None, title=unescape(str(item["title"]).strip()),
+                authors=authors, year=years[-1] if years else None,
+                venue=segments[1] if len(segments) > 1 else None,
+                type="book", metadata_available=False,
+            ))
+        return records
 
 
 # ---------------------------------------------------------------------------

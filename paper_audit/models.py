@@ -173,10 +173,12 @@ class Severity(str, Enum):
 
 
 class VerdictDecision(str, Enum):
-    """人工复核结论。"""
+    """人工复核结论。exists/missing 用于“系统无法自动核验”的文献条目。"""
     CONFIRMED = "confirmed"               # 人工确认问题成立
     REJECTED = "rejected"                 # 人工判断为误报
     UNCERTAIN = "uncertain"               # 人工暂时无法判断
+    EXISTS = "exists"                     # 人工已查到可靠书目记录，确认文献存在
+    MISSING = "missing"                   # 人工检索后仍未找到；不等于证明文献不存在
 
 
 class Verdict(BaseModel):

@@ -2,7 +2,7 @@ export type BBox = [number, number, number, number];
 
 export type Status = "confirmed" | "suspected" | "to_verify" | "advisory" | "not_assessable";
 export type Severity = "major" | "minor" | "info";
-export type Decision = "confirmed" | "rejected" | "uncertain";
+export type Decision = "confirmed" | "rejected" | "uncertain" | "exists" | "missing";
 
 export interface Location {
   page: number;
@@ -96,6 +96,7 @@ export interface ReferenceRow {
   reference: Reference;
   status: string;
   findings: Finding[];
+  latest_verdict?: Verdict | null;
 }
 
 export interface FigureSummary {

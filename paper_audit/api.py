@@ -58,7 +58,7 @@ jobs = JobManager()
 
 
 class VerdictRequest(BaseModel):
-    decision: Literal["confirmed", "rejected", "uncertain"]
+    decision: Literal["confirmed", "rejected", "uncertain", "exists", "missing"]
     reason: str = Field(min_length=1, max_length=1000)
     reviewer: str = Field(min_length=1, max_length=64)
     expected_revision: int
@@ -332,6 +332,9 @@ def review_references(review_id: str) -> dict:
             related.setdefault(label, []).append(finding)
 
     existence = next((c for c in data.get("checks", []) if c.get("check_id") == "reference_existence"), None)
+    verdicts_by_finding: dict[str, list[dict]] = {}
+    for verdict in data.get("verdicts", []):
+        verdicts_by_finding.setdefault(verdict.get("finding_id", ""), []).append(verdict)
     rows = []
     for ref in refs:
         findings = related.get(str(ref.get("label", "")), [])
@@ -341,8 +344,20 @@ def review_references(review_id: str) -> dict:
             status = "verified"
         else:
             status = "unknown"
-        rows.append({"reference": ref, "status": status, "findings": findings})
+        latest = _latest_reference_verdict(findings, verdicts_by_finding)
+        if latest.get("decision") in ("exists", "missing"):
+            # 只有文献存在性结论覆盖总览；原有“确认/误报”仅显示在详情与报告中
+            status = "manual_exists" if latest["decision"] == "exists" else "manual_missing"
+        rows.append({"reference": ref, "status": status, "findings": findings,
+                     "latest_verdict": latest})
     return {"references": rows, "note": "" if doc_path.exists() else "这篇论文还没有保存解析结果，请重新审查。"}
+
+
+def _latest_reference_verdict(findings: list[dict], verdicts_by_finding: dict[str, list[dict]]) -> dict:
+    """同一文献可能有多条发现：返回版本号最大的人工结论，供参考文献总览展示。"""
+    verdicts = [verdict for finding in findings
+                for verdict in verdicts_by_finding.get(finding.get("id", ""), [])]
+    return max(verdicts, key=lambda item: item.get("revision", 0), default={})
 
 
 @app.get("/api/reviews/{review_id}/report")

@@ -28,13 +28,18 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from ..parser import author_surname
-from ..sources.resolver import arxiv_lookup, datacite_lookup, search_extra
+from ..sources.resolver import arxiv_lookup, datacite_lookup, search_books, search_extra
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
 DOI_HANDLES = "https://doi.org/api/handles"
 DOI_TITLE_MATCH = 0.9
 ACCEPT_SCORE = 0.85
 REJECT_SCORE = 0.6
+
+BOOK_DOC_TYPES = {"M", "G", "Z"}
+NON_BOOK_DOC_TYPES = {"J", "C", "D", "N", "P", "EB", "DB", "CP", "R", "S"}
+ANCIENT_BOOK_RE = re.compile(r"卷\s*\d+|乾隆|光绪|嘉靖|同治|万历|康熙|雍正|顺治|民国|刊本|刻本|抄本|钞本")
+BOOK_TITLE_RE = re.compile(r"《([^》]{2,80})》")
 
 
 def retraction_note(record: Optional[dict[str, Any]]) -> str:
@@ -156,6 +161,23 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
             if score >= REJECT_SCORE:
                 return Resolution("verified", record=arxiv_record, score=score)
 
+    # 中文图书在 Crossref 的覆盖率低，且 Crossref 限流不应阻止豆瓣补查。
+    # 先查图书源；未达到严格阈值时仍走原 Crossref 流程，不改变其他类型文献的行为。
+    book_candidates: list[tuple[float, dict[str, Any]]] = []
+    if _is_chinese_book(ref):
+        book_ref = _book_query_ref(ref)
+        book_candidates = search_books(http, book_ref, lambda cited, record: _score_book(book_ref, record),
+                                        ACCEPT_SCORE)
+        if book_candidates and book_candidates[0][0] >= ACCEPT_SCORE:
+            return Resolution("verified", record=book_candidates[0][1], score=book_candidates[0][0],
+                              doi_not_found=doi_not_found, doi_record=doi_record,
+                              candidates=book_candidates)
+        if book_ref is not ref:
+            # 解析题名是“作者, 年份”或纯年份时，不再拿它检索 Crossref，也不允许弱匹配裁决升级。
+            # 保留 doi_record，供外层继续独立判断 DOI 张冠李戴。
+            return Resolution("not_found", doi_not_found=doi_not_found, doi_record=doi_record,
+                              doi_points_elsewhere=bool(doi_record), candidates=book_candidates)
+
     candidates = _search(http, ref)
     if not candidates or candidates[0][0] < ACCEPT_SCORE:
         extra = search_extra(http, ref, _score, ACCEPT_SCORE)
@@ -186,6 +208,78 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
 
     return Resolution("not_found", doi_not_found=doi_not_found, doi_record=doi_record,
                       doi_points_elsewhere=bool(doi_record), candidates=candidates)
+
+
+def _is_chinese_book(ref) -> bool:
+    """只把中文图书/方志交给豆瓣，避免给期刊、学位论文和英文书增加无效请求。
+
+    无 GB/T 类型但原文含“卷N/刊本/刻本”等字样的按古籍处理；
+    学位论文 [D]、报告 [R]、标准 [S] 等不是图书搜索的可靠对象。
+    """
+    raw = getattr(ref, "raw", "") or ""
+    title = getattr(ref, "title", "") or ""
+    if not _has_cjk(raw + title):
+        return False
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type in NON_BOOK_DOC_TYPES:
+        return False
+    if doc_type in BOOK_DOC_TYPES:
+        return True
+    # 无类型但《》出现在作者字段，通常是方志/古籍被解析错位；仍可按书名补查
+    misplaced_book = any("《" in author for author in getattr(ref, "authors", []) or [])
+    return not doc_type and bool(BOOK_TITLE_RE.search(raw)) and (
+        bool(ANCIENT_BOOK_RE.search(raw)) or misplaced_book)
+
+
+def _book_base_title(raw: str) -> str:
+    """《浏阳市志·交通运输》检索整部《浏阳市志》；单书名直接使用。"""
+    match = BOOK_TITLE_RE.search(raw or "")
+    if not match:
+        return ""
+    return re.split(r"[·•・]", match.group(1), maxsplit=1)[0].strip()
+
+
+def _book_query_ref(ref):
+    """构造只用于图书检索的题名视图，不修改解析器返回的 Reference。
+
+    部分古籍的书名在《》中，而解析器把编者/年份放进了 title。
+    """
+    base_title = _book_base_title(getattr(ref, "raw", "") or "")
+    parsed_title = getattr(ref, "title", "") or ""
+    if not base_title or base_title in parsed_title:
+        # 题名正常（即使带《》）：保留完整题名和作者，避免把“《X》研究”截成“X”
+        return ref
+    return ref.model_copy(update={"title": base_title, "authors": []})
+
+
+def _is_ancient_book(ref) -> bool:
+    """无 GB/T 类型且带卷次/刊本标记的古籍、方志。
+
+    现代 [M] 专著的书名也可能含“民国”等词，不能据此跳过作者/年份保护。
+    """
+    if (getattr(ref, "doc_type", "") or "").upper():
+        return False
+    return bool(ANCIENT_BOOK_RE.search(getattr(ref, "raw", "") or ""))
+
+
+def _score_book(ref, record: dict[str, Any]) -> float:
+    """图书只确认“同一部书”，不确认具体版本：题名必须高度一致。
+
+    现代图书还要求作者或年份至少一项吻合，防止同名书误确认；
+    古籍的作者/年份常被解析错位，仅凭准确书名确认，但调用方必须提示核对版本与卷次。
+    """
+    title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+    if title < 0.9:
+        return round(0.6 * title, 3)
+    if _is_ancient_book(ref):
+        # 古籍/方志常只有书名可比较；“长沙府志”和“长沙县志”不能靠 0.9 相似度放过
+        return 1.0 if title >= 0.999 else round(0.6 * title, 3)
+    author_match = bool(ref.authors) and _same_surname(ref.authors[0], _record_authors(record))
+    year_match = bool(ref.year and _year(record) and ref.year == _year(record))
+    if author_match or year_match:
+        return round(0.9 + 0.1 * title, 3)
+    # 题名完全相同但作者、年份都对不上：可能是同名不同书，最多作为弱候选
+    return round(0.75 * title, 3)
 
 
 def _lookup_doi(http, doi: str) -> Optional[dict[str, Any]]:

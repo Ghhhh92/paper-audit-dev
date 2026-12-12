@@ -16,6 +16,16 @@ export const DECISION_LABEL: Record<string, string> = {
   confirmed: "确认问题成立",
   rejected: "误报",
   uncertain: "暂无法判断",
+  exists: "人工核实存在",
+  missing: "人工检索未找到",
+};
+
+export const MANUAL_STATUS_LABEL: Record<string, string> = {
+  manual_exists: "人工核实存在",
+  manual_missing: "人工检索未找到",
+  manual_rejected: "人工判定误报",
+  manual_confirmed: "人工确认问题",
+  manual_uncertain: "人工暂无法判断",
 };
 
 export const REVIEW_STATUS_LABEL: Record<string, string> = {

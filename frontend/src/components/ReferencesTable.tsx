@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { Finding, Reference } from "../types";
-import { STATUS_META, STATUS_ORDER } from "../lib/status";
+import { MANUAL_STATUS_LABEL, STATUS_META, STATUS_ORDER } from "../lib/status";
 
-type Row = { reference: Reference; status: string; findings: Finding[] };
+type Row = { reference: Reference; status: string; findings: Finding[]; latest_verdict?: import("../types").Verdict | null };
 
 export default function ReferencesTable({ reviewId, onSelectFinding }: {
   reviewId: string;
@@ -42,8 +42,13 @@ export default function ReferencesTable({ reviewId, onSelectFinding }: {
         </thead>
         <tbody>
           {rows.map((row) => {
-            const status = row.status === "verified" ? "已核实" : row.status === "unknown" ? "—" : row.status;
+            const status = row.status === "verified" ? "已核实"
+              : row.status === "unknown" ? "—"
+                : MANUAL_STATUS_LABEL[row.status] ?? row.status;
             const finding = row.findings[0];
+            const manualLabel = row.latest_verdict && ["exists", "missing"].includes(row.latest_verdict.decision)
+              ? MANUAL_STATUS_LABEL[`manual_${row.latest_verdict.decision}`]
+              : "";
             return (
               <tr key={row.reference.label}>
                 <td>[{row.reference.label}]</td>
@@ -63,7 +68,7 @@ export default function ReferencesTable({ reviewId, onSelectFinding }: {
                   {finding ? (
                     <button className="link" type="button" onClick={() => onSelectFinding(finding.id)}
                       style={{ color: STATUS_META[finding.status].color }}>
-                      {STATUS_META[finding.status]?.label ?? status}
+                      {manualLabel || STATUS_META[finding.status]?.label || status}
                     </button>
                   ) : (
                     <span className={row.status === "verified" ? "ok" : "muted"}>{status}</span>

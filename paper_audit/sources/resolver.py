@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 from .. import config
 from ..parser.references import author_surname
 from .base import DEFAULT_RATES, BibRecord, Cache, HttpClient, SourceError
-from .providers import Arxiv, DataCite, Dblp, OpenAlex, SemanticScholar, SerpApiScholar
+from .providers import Arxiv, DataCite, Dblp, DoubanBooks, OpenAlex, SemanticScholar, SerpApiScholar
 
 SOURCE_ALIASES = {
     "openalex": "openalex",
@@ -26,6 +26,8 @@ SOURCE_ALIASES = {
     "s2": "semantic_scholar",
     "arxiv": "arxiv",
     "dblp": "dblp",
+    "douban": "douban_books",
+    "douban_books": "douban_books",
 }
 
 # 每个 httpx.Client 一份适配器，复用限速器和持久缓存
@@ -58,11 +60,16 @@ def _http(client: Any) -> HttpClient:
         return adapter
 
 
-def enabled_source_names() -> list[str]:
-    """PA_EXTRA_SOURCES 中配置且支持的来源，保持去重后的顺序。"""
+def enabled_source_names(*, include_books: bool = False) -> list[str]:
+    """PA_EXTRA_SOURCES 中配置且支持的来源，保持去重后的顺序。
+
+    豆瓣有独立的图书匹配阈值，默认不进入通用题名检索，避免绕过同名保护。
+    """
     out: list[str] = []
     for raw in sorted(getattr(config, "EXTRA_SOURCES", set())):
         name = SOURCE_ALIASES.get(str(raw).strip().lower())
+        if name == "douban_books" and not include_books:
+            continue
         if name and name not in out:
             out.append(name)
     return out
@@ -86,12 +93,17 @@ def arxiv_lookup(client: Any, arxiv_id: str) -> Optional[dict[str, Any]]:
     return bib_to_crossref(record) if record else None
 
 
-def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85
-                 ) -> list[tuple[float, dict[str, Any]]]:
-    """在额外来源中按题名检索，返回 [(分数, Crossref 风格记录)]；找到可靠匹配就停止。"""
-    names = enabled_source_names()
-    # 配置 SerpAPI 时，用 Google Scholar 补中文文献；中文不在 Crossref/OpenAlex 的可靠覆盖内
-    if getattr(config, "SERPAPI_KEY", "") and "google_scholar" not in names:
+def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85,
+                 names: Optional[list[str]] = None) -> list[tuple[float, dict[str, Any]]]:
+    """在额外来源中按题名检索，返回 [(分数, Crossref 风格记录)]；找到可靠匹配就停止。
+
+    names 用于只查适合该文献的来源（例如中文图书只查豆瓣）；默认读取 PA_EXTRA_SOURCES。
+    """
+    use_defaults = names is None
+    names = list(enabled_source_names() if use_defaults else names)
+    # 配置 SerpAPI 时，用 Google Scholar 补中文文献；中文不在 Crossref/OpenAlex 的可靠覆盖内。
+    # 显式指定 names（如图书只查豆瓣）时不追加，避免扩大外部请求范围。
+    if use_defaults and getattr(config, "SERPAPI_KEY", "") and "google_scholar" not in names:
         names.append("google_scholar")
     if not names or not ref.title:
         return []
@@ -117,6 +129,14 @@ def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85
     return _dedupe(found)
 
 
+def search_books(client: Any, ref, scorer: Scorer, accept_score: float = 0.85
+                 ) -> list[tuple[float, dict[str, Any]]]:
+    """中文图书/方志的豆瓣补查；仅在 PA_EXTRA_SOURCES 包含 douban 时启用。"""
+    if "douban_books" not in enabled_source_names(include_books=True):
+        return []
+    return search_extra(client, ref, scorer, accept_score, names=["douban_books"])
+
+
 def _provider(name: str, http: HttpClient):
     if name == "openalex":
         return OpenAlex(http, getattr(config, "OPENALEX_API_KEY", ""))
@@ -128,6 +148,8 @@ def _provider(name: str, http: HttpClient):
         return Dblp(http)
     if name == "google_scholar":
         return SerpApiScholar(http, getattr(config, "SERPAPI_KEY", ""))
+    if name == "douban_books":
+        return DoubanBooks(http)
     return None
 
 

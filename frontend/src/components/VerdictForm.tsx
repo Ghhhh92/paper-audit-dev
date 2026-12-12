@@ -17,6 +17,14 @@ export default function VerdictForm({ reviewId, finding, revision, verdicts, onS
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const mine = verdicts.filter((verdict) => verdict.finding_id === finding.id);
+  const existenceQuestion = Boolean(finding.ref_label)
+    && (finding.status === "not_assessable" || finding.status === "to_verify");
+  const decisions: Decision[] = existenceQuestion
+    ? ["exists", "missing", "uncertain"]
+    : ["confirmed", "rejected", "uncertain"];
+  const decisionHint = existenceQuestion
+    ? "“核实存在”表示您已打开可靠书目或原文记录；“检索未找到”不等于证明文献不存在。"
+    : "";
 
   async function save(decision: Decision) {
     if (!reason.trim() || !reviewer.trim()) {
@@ -46,6 +54,7 @@ export default function VerdictForm({ reviewId, finding, revision, verdicts, onS
   return (
     <section className="verdict">
       <h3>人工复核</h3>
+      {decisionHint && <p className="muted verdict-hint">{decisionHint}</p>}
       {mine.map((verdict) => (
         <p className="verdict-item" key={verdict.revision}>
           <strong>{DECISION_LABEL[verdict.decision] ?? verdict.decision}</strong>
@@ -57,7 +66,7 @@ export default function VerdictForm({ reviewId, finding, revision, verdicts, onS
       <div className="verdict-form">
         <input value={reason} onChange={(event) => setReason(event.target.value)} placeholder="复核理由（必填）" maxLength={1000} />
         <input value={reviewer} onChange={(event) => setReviewer(event.target.value)} placeholder="复核人" maxLength={64} />
-        {(["confirmed", "rejected", "uncertain"] as Decision[]).map((decision) => (
+        {decisions.map((decision) => (
           <button key={decision} type="button" disabled={busy} onClick={() => save(decision)}>
             {DECISION_LABEL[decision]}
           </button>
