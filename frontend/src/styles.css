@@ -155,6 +155,8 @@ button { cursor: pointer; }
 .verdict-item strong { color: var(--ink); margin-right: 6px; }
 .verdict-item span { margin-left: 4px; }
 .verdict-form { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 8px; }
+.verdict-hint { margin: 4px 0 8px; font-size: 12px; }
+.manual-badge { background: #e8f5ee; border-color: #a9d8bd; color: #176b3a; }
 .verdict-form input { padding: 6px 9px; border: 1px solid var(--rule); border-radius: 5px; }
 .verdict-form input:first-child { flex: 1 1 220px; }
 .verdict-form input:nth-child(2) { width: 110px; }

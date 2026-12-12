@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { api, subscribeEvents } from "../api";
 import type { BBox, CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
-import { SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
+import { DECISION_LABEL, SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
 import FigureWall from "../components/FigureWall";
 import PageViewer from "../components/PageViewer";
 import type { ScrollTarget } from "../components/PdfViewer";
@@ -92,6 +92,14 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     && (!llmOnly || isLlmInvalid(finding))),
     [ordered, statusFilter, checkFilter, llmOnly]);
   const llmInvalidCount = useMemo(() => ordered.filter(isLlmInvalid).length, [ordered]);
+  const latestVerdicts = useMemo(() => {
+    const latest = new Map<string, Verdict>();
+    for (const verdict of review?.verdicts ?? []) {
+      const previous = latest.get(verdict.finding_id);
+      if (!previous || verdict.revision > previous.revision) latest.set(verdict.finding_id, verdict);
+    }
+    return latest;
+  }, [review?.verdicts]);
 
   useEffect(() => {
     // 切换筛选后，原来选中的问题可能已经被隐藏：自动选中当前列表第一条
@@ -318,6 +326,11 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
                       <span className="finding-title-line">
                         <strong>{finding.title}</strong>
                         {isLlmInvalid(finding) && <span className="llm-badge">复核：可能误报</span>}
+                        {latestVerdicts.has(finding.id) && (
+                          <span className="llm-badge manual-badge">
+                            {DECISION_LABEL[latestVerdicts.get(finding.id)!.decision] ?? "已人工复核"}
+                          </span>
+                        )}
                       </span>
                       <small>
                         {STATUS_META[finding.status].label}

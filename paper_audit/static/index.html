@@ -149,7 +149,9 @@
 const STATUS = {
   confirmed: "确认问题", suspected: "疑似问题", to_verify: "待核实", advisory: "提示", not_assessable: "无法评估",
 };
-const DECISION = { confirmed: "确认问题成立", rejected: "误报", uncertain: "暂无法判断" };
+const DECISION = { confirmed: "确认问题成立", rejected: "误报", uncertain: "暂无法判断",
+  exists: "人工核实存在", missing: "检索未找到" };
+const REFERENCE_DECISIONS = { exists: "人工核实存在", missing: "检索未找到", uncertain: "暂无法判断" };
 const $ = (id) => document.getElementById(id);
 let current = null;   // 当前显示的审查结果
 let source = null;    // 当前的 SSE 连接
@@ -330,7 +332,9 @@ function verdictBox(f) {
     value: localStorage.getItem("pa-reviewer") || "" });
   const message = el("span", { class: "verdict-msg" });
   const form = el("div", { class: "verdict-form" }, reason, reviewer, message);
-  for (const [decision, label] of Object.entries(DECISION)) {
+  const choices = (f.ref_label && ["not_assessable", "to_verify"].includes(f.status))
+    ? REFERENCE_DECISIONS : DECISION;
+  for (const [decision, label] of Object.entries(choices)) {
     form.append(el("button", { type: "button", onclick: () => submitVerdict(f, decision, reason, reviewer, message) }, label));
   }
   box.append(form);
@@ -382,8 +386,10 @@ async function loadReferences() {
   const head = el("tr", {}, ...["编号", "题名", "作者", "年份", "来源", "状态"].map((h) => el("th", {}, h)));
   const rows = data.references.map((row) => {
     const ref = row.reference;
+    const manual = { manual_exists: "人工核实存在", manual_missing: "人工检索未找到",
+      manual_rejected: "人工判定误报", manual_confirmed: "人工确认问题", manual_uncertain: "人工暂无法判断" };
     const status = row.status === "verified" ? "已核实"
-      : row.status === "unknown" ? "—" : (STATUS[row.status] || row.status);
+      : row.status === "unknown" ? "—" : (manual[row.status] || STATUS[row.status] || row.status);
     const title = ref.doi
       ? el("a", { href: `https://doi.org/${ref.doi}`, target: "_blank", rel: "noreferrer" }, ref.title || ref.raw)
       : (ref.title || ref.raw);

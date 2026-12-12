@@ -2,8 +2,11 @@
 
 有 DOI 时先查 Crossref，Crossref 没有时再查 DataCite；DOI 查不到或题名不相符时，再按题名检索并打分。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
-（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。查不到可靠记录的标为“待核实”，
-不判定为编造，并附知网/万方/Google Scholar/百度学术的人工核验链接。核验逻辑与缓存放在 _crossref.py，供 T6 复用。
+（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
+额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。
+查不到可靠记录的标为“待核实”，不判定为编造，并附知网/万方/Google Scholar/百度学术/豆瓣读书的人工核验链接。
+“无法自动核验”和“查询失败”不等于文献不存在，可在工作台追加“人工核实存在 / 检索未找到”结论。
+核验逻辑与缓存放在 _crossref.py，供 T6 复用。
 
 Crossref 覆盖不到的文献不标“待核实”，而是“无法判断”，并说明原因：
 - 中文文献（多数中文期刊、学位论文、图书不在 Crossref 登记）；
@@ -16,7 +19,8 @@ DOI 在 doi.org 也查不到时，无论中英文都标“待核实”：这是�
     doi_mismatch                确认/疑似   重要      DOI 指向了另一篇文献（题名、作者都对不上）
     doi_not_found               待核实      重要      DOI 在 Crossref 和 doi.org 都查不到，但文献本身已核实存在
     not_found / weak_match      待核实      重要/一般  题名检索没有可靠匹配
-    reference_parse_incomplete  无法评估    信息      文献字段解析不完整
+    book_record_found           提示        信息      豆瓣找到书目，仅确认可能存在，版本仍需人工核对
+    reference_parse_incomplete  无法评估    信息      文献字段解析不完整（《》有书名时仍尝试图书补查）
     cjk_not_supported           无法评估    信息      中文文献，Crossref 覆盖不到
     type_not_supported          无法评估    信息      专著、学位论文等 Crossref 收录很少的类型
     doi_not_in_crossref         无法评估    信息      DOI 有效但不是 Crossref 登记的
@@ -34,8 +38,9 @@ from difflib import SequenceMatcher
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
-from ._crossref import (_has_cjk, _normalize, _record_authors, _same_surname, _same_work, _title,
-                        _title_similarity, _titles, _year, resolve, resolve_all, retraction_note)
+from ._crossref import (_book_base_title, _has_cjk, _is_chinese_book, _normalize, _record_authors,
+                        _same_surname, _same_work, _title, _title_similarity, _titles, _year,
+                        resolve, resolve_all, retraction_note)
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
 UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
@@ -94,6 +99,17 @@ class ReferenceExistenceCheck(Check):
 
             if result.status == "verified":
                 verified += 1
+                if result.record and result.record.get("_source") == "douban_books":
+                    # 豆瓣搜索页只能证明有同名/相关书目，不能确认具体版本、卷次或引文内容
+                    findings.append(self.finding(
+                        Status.ADVISORY, "book_record_found", f"参考文献 [{ref.label}] 找到书目记录",
+                        severity=Severity.INFO, location=ref.location,
+                        message="已在豆瓣读书找到高度匹配的书目记录，仅说明该书可能存在；"
+                                "搜索页不能确认本条引用的具体版本、卷次、页码或观点，请结合版权页与原文核对。",
+                        evidence=[Evidence(label="豆瓣读书书目", text=_record_title(result.record),
+                                           url=_record_url(result.record))],
+                        ref_label=ref.label,
+                        details={"existence_verified": True, "metadata_available": False}))
                 # 文献本身已核实存在，但 DOI 无法解析：这是可以确定的异常，之前被 verified 分支吞掉
                 if result.doi_not_found and ref.doi:
                     to_verify += 1
@@ -128,17 +144,25 @@ class ReferenceExistenceCheck(Check):
                 continue
             if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
                 uncovered += 1
+                reason_code, reason_message = _uncovered_reason(ref)  # type: ignore[misc]
+                if result.candidates and any(r.get("_source") == "douban_books"
+                                             for _, r in result.candidates):
+                    reason_message += " 豆瓣读书未返回同时满足书名与作者/年份条件的可靠匹配，" \
+                                      "这不代表文献不存在。"
                 findings.append(self.finding(
-                    Status.NOT_ASSESSABLE, _uncovered_reason(ref)[0], f"参考文献 [{ref.label}] 无法自动核验",
-                    severity=Severity.INFO, location=ref.location, message=_uncovered_reason(ref)[1],
+                    Status.NOT_ASSESSABLE, reason_code, f"参考文献 [{ref.label}] 无法自动核验",
+                    severity=Severity.INFO, location=ref.location, message=reason_message,
                     evidence=_search_links(ref), ref_label=ref.label))
                 continue
             if result.status == "error":
                 errors += 1
                 findings.append(self.finding(
-                    Status.NOT_ASSESSABLE, "source_error", f"参考文献 [{ref.label}] 查询失败",
+                    Status.NOT_ASSESSABLE, "source_error", f"参考文献 [{ref.label}] 自动查询失败",
                     severity=Severity.INFO, location=ref.location,
-                    message=result.error or "查询外部数据库失败，请稍后重试。", ref_label=ref.label))
+                    message="外部数据库暂时不可用或请求过于频繁，本次未能完成自动核验；"
+                            "这不代表文献不存在。请稍后重试，或用下方链接人工核对。"
+                            + (f"（技术信息：{result.error}）" if result.error else ""),
+                    evidence=_search_links(ref), ref_label=ref.label))
                 continue
 
             to_verify += 1
@@ -279,15 +303,23 @@ def _version_ambiguous(ref, result) -> bool:
 
 
 def _can_resolve(ref) -> bool:
-    """题名或标识符至少有一个，且解析置信度不是“基本没解析出来”。"""
+    """题名或标识符至少有一个，且解析置信度不是“基本没解析出来”。
+
+    古籍/方志的 title 可能是年份或编者，但《》中有可靠书名，仍可尝试图书源。
+    """
+    if ref.confidence < 0.5:
+        return False
     if (ref.doi or ref.arxiv_id) and ref.confidence >= 0.5:
         return True
-    return ref.confidence >= 0.5 and bool((ref.title or "").strip())
+    if _is_chinese_book(ref) and _book_base_title(ref.raw or ""):
+        return True
+    return bool((ref.title or "").strip())
 
 
 def _uncovered_reason(ref) -> tuple[str, str] | None:
     """Crossref 覆盖不到这条文献的原因：(原因代码, 说明)；能覆盖时返回 None。"""
-    if _has_cjk(ref.title) or any(_has_cjk(a) for a in ref.authors[:1]):
+    query_title = _book_base_title(ref.raw or "") or ref.title
+    if _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1]):
         return ("cjk_not_supported", "中文文献大多没有在 Crossref 登记，系统暂时无法自动核验。"
                 "这不代表文献有问题，请在中国知网、万方等数据库核对。")
     if ref.doc_type in UNCOVERED_TYPES:
@@ -302,19 +334,23 @@ def _record_title(record: dict) -> str:
 
 
 def _title_usable(ref) -> bool:
-    """题名太短或只是年份（古籍/地方志常见解析错误）时不拿去检索。"""
-    title = (getattr(ref, "title", "") or "").strip()
-    if len(title) < 4 or re.fullmatch(r"\d{4}", title):
+    """题名太短或只是年份时不拿去检索；《》中的主书名可作为补救检索词。"""
+    raw = getattr(ref, "raw", "") or ""
+    explicit_book = bool(re.search(r"《[^》]{2,80}》", raw))
+    title = _book_base_title(raw) or (getattr(ref, "title", "") or "").strip()
+    min_length = 2 if explicit_book else 4
+    if len(title) < min_length or re.fullmatch(r"\d{4}", title):
         return False
     return bool(re.search(r"[\u4e00-\u9fffA-Za-z]", title))
 
 
 def _manual_query(ref) -> str:
-    """人工核验用的检索词：优先用《》里的书名/篇名，否则用题名，题名不可用时退回原文。"""
+    """人工核验检索词：优先用《》里的主书名，否则用解析题名，最后才退回原文。"""
     raw = (getattr(ref, "raw", "") or "").strip()
-    book = re.search(r"《([^》]{2,60})》", raw)
+    book = re.search(r"《([^》]{2,80})》", raw)
     if book:
-        return book.group(1)
+        # 《浏阳市志·交通运输》的具体卷篇在数据库里未必单独收录，先核对整部方志
+        return re.split(r"[·•・]", book.group(1), maxsplit=1)[0].strip()
     title = (getattr(ref, "title", "") or "").strip()
     return title if _title_usable(ref) else re.sub(r"^\[\d+\]\s*", "", raw)[:160]
 
@@ -331,6 +367,8 @@ def _search_links(ref) -> list[Evidence]:
         Evidence(label="Google Scholar", text="在 Google Scholar 检索",
                  url=f"https://scholar.google.com/scholar?q={query}"),
         Evidence(label="百度学术", text="在百度学术检索", url=f"https://xueshu.baidu.com/s?wd={query}"),
+        Evidence(label="豆瓣读书", text="在豆瓣读书检索",
+                 url=f"https://book.douban.com/subject_search?search_text={query}"),
     ]
 
 

@@ -192,4 +192,5 @@ DEFAULT_RATES = {
     "export.arxiv.org": 0.34,     # arXiv 要求约 3 秒一次
     "dblp.org": 1.0,
     "serpapi.com": 1.0,
+    "book.douban.com": 0.5,   # 网页搜索而非公开 API，保守限速，避免给站点造成压力
 }

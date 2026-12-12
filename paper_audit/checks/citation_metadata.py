@@ -58,6 +58,8 @@ class CitationMetadataCheck(Check):
                 continue
             if self._ambiguous_version(ref, result):
                 continue          # 会议版/期刊版同题名，无法确定是哪一版：宁可漏报，不误报
+            if result.record.get("_metadata_available") is False:
+                continue          # 豆瓣/网页结果只证明存在，没有可核对的完整元数据
             compared += 1
             diffs = self._compare(ref, result.record, result)
             if not diffs:

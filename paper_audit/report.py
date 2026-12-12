@@ -10,7 +10,8 @@ STATUS_ORDER = ["confirmed", "suspected", "to_verify", "advisory", "not_assessab
 STATUS_LABELS = {"confirmed": "确认问题", "suspected": "疑似问题", "to_verify": "待核实",
                  "advisory": "提示", "not_assessable": "无法评估"}
 SEVERITY_LABELS = {"major": "重要", "minor": "一般", "info": "信息"}
-DECISION_LABELS = {"confirmed": "确认问题成立", "rejected": "误报", "uncertain": "暂无法判断"}
+DECISION_LABELS = {"confirmed": "确认问题成立", "rejected": "误报", "uncertain": "暂无法判断",
+                   "exists": "人工核实存在", "missing": "人工检索未找到（不等于不存在）"}
 
 
 def render_pdf(html: str) -> bytes:
@@ -59,6 +60,7 @@ def render_html(data: dict[str, Any]) -> str:
         f"<div class=\"meta\">{_e(data.get('filename', ''))}　·　{_e(str(data.get('page_count', 0)))} 页"
         f"　·　{_e(data.get('created_at', ''))}　·　编号 {_e(data.get('review_id', ''))}</div>",
         _counts_html(counts),
+        _verdict_summary_html(verdicts),
         _checks_html(data.get("checks", [])),
         "<h2>发现项</h2>",
     ]
@@ -81,6 +83,23 @@ def _counts_html(counts: dict[str, int]) -> str:
     items = "".join(f"<span class=\"count\">{_e(STATUS_LABELS[s])}<b>{n}</b></span>"
                     for s, n in counts.items())
     return f"<div class=\"counts\">{items}</div>"
+
+
+def _latest_verdicts(verdicts: dict[str, list[dict]]) -> list[dict]:
+    latest = [max(items, key=lambda item: item.get("revision", 0)) for items in verdicts.values() if items]
+    return sorted(latest, key=lambda item: item.get("revision", 0))
+
+
+def _verdict_summary_html(verdicts: dict[str, list[dict]]) -> str:
+    latest = _latest_verdicts(verdicts)
+    if not latest:
+        return ""
+    exists = sum(item.get("decision") == "exists" for item in latest)
+    missing = sum(item.get("decision") == "missing" for item in latest)
+    other = len(latest) - exists - missing
+    return (f"<p class=\"muted\">人工已处理 {len(latest)} 项：核实存在 {exists} 项，"
+            f"检索未找到 {missing} 项，其他结论 {other} 项。"
+            "人工结论单独追加保存，不改变上方自动核查计数。</p>")
 
 
 def _checks_html(checks: list[dict]) -> str:

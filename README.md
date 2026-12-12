@@ -139,7 +139,7 @@ TRAE_GUIDE.md    开发说明书（任务卡）
 PA_DATA_DIR=data                  # 上传文件和结果的存放目录
 PA_OFFLINE=0                      # 1 表示不访问外部文献数据库
 PA_CROSSREF_MAILTO=you@example.com   # 填写后 Crossref 限流更宽松（T5 起使用）
-PA_EXTRA_SOURCES=                 # Crossref 之外的来源，逗号分隔：openalex,semantic_scholar,arxiv,dblp
+PA_EXTRA_SOURCES=                 # Crossref 之外的来源，逗号分隔：openalex,semantic_scholar,arxiv,dblp,douban
 PA_OPENALEX_API_KEY=              # OpenAlex 的 API key（2026 年 2 月起必需）
 PA_SEMANTIC_SCHOLAR_API_KEY=      # 可选，提高 Semantic Scholar 的限速
 PA_FORENSICS_URL=                 # AI 图像识别接口地址（T7 起使用）
