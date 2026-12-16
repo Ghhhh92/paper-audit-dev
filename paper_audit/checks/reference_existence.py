@@ -7,6 +7,9 @@ Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 Open
 （默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
 额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。
 查不到可靠记录的标为“待核实”，不判定为编造，并附知网/万方/Google Scholar/百度学术/豆瓣读书的人工核验链接。
+“待核实”项会带 `details.fabrication_risk`（high / medium / low）帮助人工排优先级：DOI 查不到、
+原文残留大模型对话文字、或英文期刊格式但 Crossref 无相近记录为 high；图书、报告、中文文献等
+Crossref 覆盖不足的类型为 low。所有文献结论仍是“待核实”，不会升级为“确认编造”。
 “无法自动核验”和“查询失败”不等于文献不存在，可在工作台追加“人工核实存在 / 检索未找到”结论。
 核验逻辑与缓存放在 _crossref.py，供 T6 复用。
 
@@ -50,6 +53,22 @@ UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标�
 
 # DOI 记录题名与文中题名的相似度低于这个值才考虑“张冠李戴”
 DOI_TITLE_MISMATCH = 0.5
+
+# 英文期刊论文的 APA 引文格式：
+#   “Journal of Marriage and Family, 62(1), 1–12.” 或 “Demographic Research, 32, 1–30.”
+# 用来判断“查不到时该文献是否属于 Crossref 覆盖较好的英文期刊论文”，只影响提示优先级，不下结论。
+JOURNAL_CITE_RE = re.compile(
+    r"(?:\b\d{1,4}\s*\(\s*\d{1,4}\s*\)\s*[,，]\s*[eE]?\d"
+    r"|\b\d{1,4}\s*[,，]\s*[eE]?\d{1,5}\s*[–\-—]\s*[eE]?\d)",
+    re.I)
+JOURNAL_RISK_HIGH_SCORE = 0.7
+# 参考文献原文里残留的大模型对话 / 复制痕迹（PLOS ONE 撤稿论文第 62 条末尾就带着 ChatGPT 的
+# “Regenerate response”按钮文字）。只匹配很少见于正常文献的固定短语，避免误伤研究 ChatGPT 的论文。
+AI_RESIDUE_RE = re.compile(
+    r"regenerate\s+response|as\s+an?\s+(?:ai|large)\s+language\s+model"
+    r"|as\s+an?\s+ai\s+text[- ]based\s+model|i(?:'|’)m\s+sorry,?\s+but\s+i\s+can(?:'|’)t"
+    r"|i\s+cannot\s+fulfill\s+this\s+request",
+    re.I)
 from .base import Check, CheckContext, CheckOutcome, register
 
 
@@ -178,6 +197,13 @@ class ReferenceExistenceCheck(Check):
             message = "未在 Crossref 等外部数据库中找到可靠记录，不等于文献不存在，请人工核对。"
             if result.doi_not_found and ref.doi:
                 message += f" DOI {ref.doi} 无法解析。"
+            risk, signals = _fabrication_risk(ref, result)
+            if risk == "high":
+                reason_text = signals[0] if signals else "存在疑似编造特征"
+                message = (f"风险提示：这条文献符合“大模型编造参考文献”的常见特征（{reason_text}），"
+                           "建议优先核对它是否真实存在。" + message)
+            elif risk == "medium":
+                message = "风险提示：只检索到部分相似的记录，可能是题名/作者写错或出处不实，请核对。" + message
             evidence = []
             if result.candidates:
                 best_score, best = result.candidates[0]
@@ -191,6 +217,7 @@ class ReferenceExistenceCheck(Check):
                 Status.TO_VERIFY, reason, f"参考文献 [{ref.label}] 待核实",
                 severity=severity, message=message + " 可点击下方链接到知网、万方或 Google Scholar 人工确认。",
                 location=ref.location, evidence=evidence, ref_label=ref.label,
+                details={"fabrication_risk": risk, "fabrication_signals": signals},
             ))
 
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
@@ -280,6 +307,46 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
         # 年份差只作为辅助证据写进计算过程，不参与 confirmed 判定
         parts.append(f"年份：文中 {ref.year}，DOI 记录 {rec_year}（仅作参考：预印本转正式发表时年份常不同）")
     return _DoiMismatch(status, message, "\n".join(parts), evidence)
+
+
+def _journal_like(ref) -> bool:
+    """是否像 Crossref 覆盖较好的英文期刊论文（只看格式特征，不下结论）。"""
+    raw = getattr(ref, "raw", "") or ""
+    title = getattr(ref, "title", "") or ""
+    if _has_cjk(raw) or _has_cjk(title):
+        return False
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type and doc_type != "J":
+        return False
+    if getattr(ref, "volume", "") or getattr(ref, "issue", ""):
+        return True
+    venue = (getattr(ref, "venue", "") or "").strip()
+    return bool(venue and JOURNAL_CITE_RE.search(raw))
+
+
+def _fabrication_risk(ref, result) -> tuple[str, list[str]]:
+    """给“待核实”文献分一个疑似编造的风险等级（high / medium / low）。
+
+    只影响人工核对的先后顺序，不改变结论：所有文献仍然是“待核实”，不会写成“确认不存在”。
+    - high：DOI 在 Crossref、DataCite、doi.org 都查不到；或英文期刊格式的文献在 Crossref
+      连相近记录都没有（最高相似度 < 0.7）。英文期刊是 Crossref 覆盖最好的类型，大模型编造
+      的参考文献常带看似正常的卷期页码却查无此文。
+    - medium：英文期刊论文只找到 0.7–0.85 的弱匹配记录（可能是题名/作者写错）。
+    - low：图书、报告、政府文件、学位论文、中文文献等 Crossref 收录本来就少的类型；
+      查不到很正常，不提示编造。
+    """
+    if AI_RESIDUE_RE.search(getattr(ref, "raw", "") or ""):
+        return "high", ["参考文献原文残留大模型对话文字：Regenerate response 等"]
+    if getattr(result, "doi_not_found", False):
+        return "high", ["DOI 在 Crossref、DataCite 和 doi.org 都查不到"]
+    if not _journal_like(ref):
+        return "low", []
+    best = result.candidates[0][0] if result.candidates else 0.0
+    if best < JOURNAL_RISK_HIGH_SCORE:
+        signals = ["英文期刊格式的文献，Crossref 按题名检索没有足够相近的记录"]
+        signals.append(f"最相近记录相似度 {best:.2f}" if result.candidates else "Crossref 没有返回类似记录")
+        return "high", signals
+    return "medium", [f"英文期刊论文，Crossref 只检索到相似度 {best:.2f} 的弱匹配记录"]
 
 
 def _version_ambiguous(ref, result) -> bool:

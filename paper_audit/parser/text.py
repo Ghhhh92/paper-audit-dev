@@ -21,6 +21,9 @@ _KEEP_FULLWIDTH = set("，（）：；！？．")
 _TRANSLATE.update({code: chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)
                    if chr(code) not in _KEEP_FULLWIDTH and code != 0xFF0D})
 _TRANSLATE.update({0x00A0: " ", 0x3000: " ", 0x00AD: ""})                          # 不换行空格、全角空格、软连字符
+# 零宽字符：有的 PDF（如 Word 导出的超链接）把 DOI 的每个字符之间插入 U+200B，
+# 不去掉的话 DOI 无法被识别，文献核验会直接跳过这条 DOI
+_TRANSLATE.update({0x200B: "", 0x200C: "", 0x200D: "", 0x2060: "", 0xFEFF: ""})
 _TRANSLATE.update({0xFB00: "ff", 0xFB01: "fi", 0xFB02: "fl", 0xFB03: "ffi", 0xFB04: "ffl"})   # 连字
 
 

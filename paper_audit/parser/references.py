@@ -210,7 +210,8 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     body = re.sub(r"\b(10\.)\s*(\d{4,9})\s*/\s*", r"\1\2/", body)
     body = re.sub(r"(10\.\d{4,9}/)\s+(?=\S)", r"\1", body)
     # DOI 中间的空格：“10.1109/TAP. 2010.2041144”“10.1109/LGRS.2022. 3186283”
-    body = re.sub(r"\b(10\.\d{4,9}/[^\s]+?)\s+(?=\d{1,4}[.\-]\d|\d{5,})", r"\1", body)
+    # 以及 “10.1016/j.heliyon. 2022.e12657”（后半段是 e 编号）、“10.1073/pnas .1420441111”
+    body = re.sub(r"\b(10\.\d{4,9}/[^\s]+?)\s+(?=\d{1,4}[.\-](?:\d|e\d)|\.\d|\d{5,})", r"\1", body)
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
     arxiv_m = ARXIV_RE.search(body)
