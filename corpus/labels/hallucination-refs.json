@@ -1,0 +1,147 @@
+{
+  "name": "大模型编造参考文献小评测集",
+  "version": "2026-12-16",
+  "description": "从两篇因 AI 编造参考文献被撤稿的真实论文中，抽取有公开证据可核对的条目。用于检验“待核实”风险分层是否能把疑似编造/DOI 异常与普通查不到分开，不作为论文全文的完整标注。",
+  "sources": {
+    "hk-fertility": {
+      "file": "ai-halluc-ref-hk-fertility.pdf",
+      "title": "Forty years of fertility transition in Hong Kong",
+      "doi": "10.1007/s42379-025-00201-x",
+      "retraction": "撤稿声明 10.1007/s42379-025-00207-5：出版商无法核实至少 24 条参考文献来源，作者承认未声明使用 AI。明报统计：21 条带 DOI 的文献中 7 条 DOI 不存在。"
+    },
+    "plosone-0298220": {
+      "file": "ai-halluc-ref-plosone-0298220.pdf",
+      "title": "A comparative analysis of blended learning and traditional instruction: Effects on academic motivation and learning outcomes",
+      "doi": "10.1371/journal.pone.0298220",
+      "retraction": "撤稿声明 10.1371/journal.pone.0302484：76 条参考文献中 18 条无法核实，参考文献 62 末尾残留 ChatGPT 按钮文字“Regenerate response”。"
+    }
+  },
+  "items": [
+    {
+      "id": "hk-3",
+      "source": "hk-fertility",
+      "label": "3",
+      "class": "fabricated",
+      "expected_risk": "high",
+      "raw": "Brinton, M. C. (2019b). The impact of social stigma on non-marital births in Hong Kong. Asian Population Studies, 15(1), 1–20. https://doi.org/10.1080/17441730.2018.1491234",
+      "basis": "媒体报道点名：DOI 在 doi.org 显示 DOI NOT FOUND，Asian Population Studies 15(1) 当期没有这篇文章。"
+    },
+    {
+      "id": "hk-33",
+      "source": "hk-fertility",
+      "label": "33",
+      "class": "fabricated",
+      "expected_risk": "high",
+      "raw": "Klüsener, S. (2015). The role of non-marital fertility in fertility transitions: A cross-national analysis. Demographic Research, 32, 1–30. https://doi.org/10.4054/DemRes.2015.32.1",
+      "basis": "DOI 10.4054/DemRes.2015.32.1 实际指向另一篇文献 Is Buddhism the low fertility religion of Asia?（作者 Skirbekk 等），题名和第一作者都对不上。"
+    },
+    {
+      "id": "hk-37",
+      "source": "hk-fertility",
+      "label": "37",
+      "class": "fabricated",
+      "expected_risk": "high",
+      "raw": "Lee, J. (2021). Financial constraints and fertility intentions in Hong Kong. Population and Development Review, 47(3), 555–578. https://doi.org/10.1111/padr.12412",
+      "basis": "DOI 10.1111/padr.12412 实际指向另一篇文献 Frank H. Knight on Inheritance and Social Continuity，题名明显不符。"
+    },
+    {
+      "id": "hk-9",
+      "source": "hk-fertility",
+      "label": "9",
+      "class": "doi_invalid",
+      "expected_risk": "high",
+      "raw": "Chan, K. W., & Cheung, A. (2021). The impact of women’s education on fertility in Hong Kong. Asian Population Studies, 17(1), 1–20. https://doi.org/10.1080/17441730.2021.1923812",
+      "basis": "DOI 在 Crossref、DataCite、doi.org 均不存在（之前被 PDF 里的零宽字符拆碎，解析器修复后才识别出来）。"
+    },
+    {
+      "id": "hk-48",
+      "source": "hk-fertility",
+      "label": "48",
+      "class": "doi_invalid",
+      "expected_risk": "high",
+      "raw": "Stuart-Basten, S. (2019). Gender roles and family dynamics in Hong Kong. Asian Journal of Women’s Studies, 25(1), 1–20. https://doi.org/10.1080/12259276.2019.1571234",
+      "basis": "DOI 在 Crossref、DataCite、doi.org 均不存在（同为零宽字符隐藏 DOI）。"
+    },
+    {
+      "id": "hk-49",
+      "source": "hk-fertility",
+      "label": "49",
+      "class": "doi_invalid",
+      "expected_risk": "high",
+      "raw": "Sullivan, E., et al. (2016). The role of reproductive technologies in fertility trends. Reproductive Health, 13(1), 1–10. https://doi.org/10.1186/s12978-016-0174-5",
+      "basis": "DOI 在 Crossref、DataCite、doi.org 均不存在。"
+    },
+    {
+      "id": "plos-62",
+      "source": "plosone-0298220",
+      "label": "62",
+      "class": "fabricated",
+      "expected_risk": "high",
+      "raw": "Picciano A. G., & Seaman J. (2017). Blending in: The extent and promise of blended education in the United States. Babson Survey Research Group. Retrieved from https://files.eric.ed.gov/fulltext/ED581301.pdf Regenerate response",
+      "basis": "PubPeer 与撤稿声明：参考文献 62 末尾残留 ChatGPT 的 Regenerate response，检索不到匹配来源，专家认为很可能不存在。"
+    },
+    {
+      "id": "hk-2",
+      "source": "hk-fertility",
+      "label": "2",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Brinton, M. C. (2019a). Lost in transition: Youth, work, and instability in postindustrial Japan. Cambridge University Press.",
+      "basis": "真实出版的专著；Crossref 收录不到图书，属于“查不到很正常”的负例。"
+    },
+    {
+      "id": "hk-18",
+      "source": "hk-fertility",
+      "label": "18",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Elder, G. H. (1994). Time, human agency, and social change: Perspectives on the life course. Social Psychology Quarterly, 57(1), 4–15.",
+      "basis": "真实经典论文，Crossref 可按题名核实。"
+    },
+    {
+      "id": "hk-41",
+      "source": "hk-fertility",
+      "label": "41",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Lutz, W., Skirbekk, V., & Testa, M. R. (2006). The low fertility trap hypothesis. Vienna Yearbook of Population Research, 4, 167–192. https://doi.org/10.1553/populationyearbook2006s167",
+      "basis": "真实论文；DOI 记录的题名带副标题且年份登记为 2008，不能误报成 DOI 指向另一篇。"
+    },
+    {
+      "id": "hk-46",
+      "source": "hk-fertility",
+      "label": "46",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Sobotka, T. (2017). Post-transitional fertility: The role of childbearing postponement. Journal of Population Research, 34(4), 327–349. https://doi.org/10.1007/s12546-017-9197-y",
+      "basis": "按题名能核实到真实文献，但给出的 DOI 不存在——属于“DOI 写错”，不是编造，不应标疑似编造。"
+    },
+    {
+      "id": "hk-59",
+      "source": "hk-fertility",
+      "label": "59",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Sobotka, T., & Toulemon, L. (2008). Changing family and partnership behaviour: Common trends and persistent diversity across Europe. Demographic Research, 19(6), 85-138. https://doi.org/10.4054/DemRes.2008.19.6.",
+      "basis": "真实论文，Crossref 记录题名前多了 Overview Chapter 4: 前缀，属于同一篇。"
+    },
+    {
+      "id": "plos-7",
+      "source": "plosone-0298220",
+      "label": "7",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Graham C. R. (2006). Blended learning systems: Definition, current trends, and future directions. In Curtis J Bonk & Charles R Graham(Eds.), Handbook of blended learning: Global perspectives, local designs (pp. 3–21). Pfeiffer Publishing.",
+      "basis": "真实的著名图书章节；属于图书章节，Crossref 查不到不代表编造。"
+    },
+    {
+      "id": "plos-12",
+      "source": "plosone-0298220",
+      "label": "12",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Garrison D. R., & Vaughan N. D. (2008). Blended learning in higher education: Framework, principles, and guidelines. John Wiley & Sons.",
+      "basis": "真实出版的专著，系统已核实或归为低风险。"
+    }
+  ]
+}

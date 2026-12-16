@@ -1107,6 +1107,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 15） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 12 篇复评；测试 254 条 |
 | 无法自动核验文献的补查与人工闭环 | ✅ | 2026-12-11 | 可选豆瓣读书图书源（`PA_EXTRA_SOURCES=douban`，只确认书目存在）；古籍按《》主书名检索；查询失败补人工链接；新增 `exists/missing` 人工结论、总览状态和报告统计；测试见 tests/test_sources.py、tests/test_workbench.py |
 | 中文 DOI 落地页元数据核验 | ✅ | 2026-12-16 | Crossref/DataCite 查不到的中文期刊 DOI 改为从落地页取元数据（Highwire `citation_*` 标签、chndoi 多重解析页）；新增 `paper_audit/sources/landing.py`；测试见 tests/test_doi_landing.py |
+| 疑似编造参考文献风险分层与解析器零宽字符/DOI 空格修复（PARSER_VERSION 19） | ✅ | 2026-12-16 | 待核实 finding 增加 `details.fabrication_risk`（high/medium/low）与工作台提示，不改“待核实”结论；修复零宽字符隐藏 DOI、“pnas .1420441111”等断行 DOI、副标题/收录年份差 2 年的 DOI 误报；评测见 docs/hallucination-benchmark.md，测试见 tests/test_hallucination_triage.py |
 | 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---

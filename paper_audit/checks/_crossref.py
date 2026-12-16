@@ -394,7 +394,7 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
     """DOI 记录是否只是同一篇文献的另一种题名写法：副标题、英文译名、主标题截断。
 
     DOI 记录的题名常把中文副标题和英文译名放在同一个字段里，整串相似度被稀释到 0.2 左右；
-    如果“较短题名是较长题名的开头 + 第一作者相同 + 年份相差不超过 1 年”，视为同一篇，
+    如果“较短题名是较长题名的开头 + 第一作者相同 + 年份相差不超过 2 年”，视为同一篇，
     不再报 DOI 张冠李戴。作者信息缺失时不启用保护（宁可漏报，不放过真正的串号）。
     """
     cited = _normalize(getattr(ref, "title", "") or "")
@@ -410,7 +410,10 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
     ref_year, record_year = getattr(ref, "year", "") or "", _year(record)
     if ref_year and record_year:
         try:
-            if abs(int(ref_year) - int(record_year)) > 1:
+            # 数据库登记的 online-first / 收录年份常比正式卷期年份晚 1–2 年
+            # （如 Lutz 2006 被 Crossref 记为 2008），留 2 年余量；
+            # 题名开头已一致且有第一作者保护，不会放过指向无关文献的 DOI
+            if abs(int(ref_year) - int(record_year)) > 2:
                 return False
         except (TypeError, ValueError):
             pass

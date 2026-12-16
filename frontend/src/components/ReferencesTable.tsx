@@ -66,10 +66,18 @@ export default function ReferencesTable({ reviewId, onSelectFinding }: {
                 <td>{row.reference.venue ?? ""}</td>
                 <td>
                   {finding ? (
-                    <button className="link" type="button" onClick={() => onSelectFinding(finding.id)}
-                      style={{ color: STATUS_META[finding.status].color }}>
-                      {manualLabel || STATUS_META[finding.status]?.label || status}
-                    </button>
+                    <>
+                      <button className="link" type="button" onClick={() => onSelectFinding(finding.id)}
+                        style={{ color: STATUS_META[finding.status].color }}>
+                        {manualLabel || STATUS_META[finding.status]?.label || status}
+                      </button>
+                      {finding.details?.fabrication_risk === "high" && (
+                        <span style={{ marginLeft: 6, fontSize: 12, color: "#c2410c" }}>疑似编造·重点核对</span>
+                      )}
+                      {finding.details?.fabrication_risk === "medium" && (
+                        <span style={{ marginLeft: 6, fontSize: 12, color: "#b45309" }}>风险中等</span>
+                      )}
+                    </>
                   ) : (
                     <span className={row.status === "verified" ? "ok" : "muted"}>{status}</span>
                   )}
