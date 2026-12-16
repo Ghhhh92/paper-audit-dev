@@ -13,10 +13,12 @@ import re
 import threading
 import weakref
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 from .. import config
 from ..parser.references import author_surname
 from .base import DEFAULT_RATES, BibRecord, Cache, HttpClient, SourceError
+from .landing import parse_landing_page
 from .providers import Arxiv, DataCite, Dblp, DoubanBooks, OpenAlex, SemanticScholar, SerpApiScholar
 
 SOURCE_ALIASES = {
@@ -90,6 +92,22 @@ def arxiv_lookup(client: Any, arxiv_id: str) -> Optional[dict[str, Any]]:
         record = Arxiv(_http(client)).lookup_id(arxiv_id)
     except SourceError:
         return None
+    return bib_to_crossref(record) if record else None
+
+
+def landing_lookup(client: Any, doi: str) -> Optional[dict[str, Any]]:
+    """DOI 不在 Crossref/DataCite 时，从 DOI 落地页取元数据（中文期刊常见）。
+
+    doi.org 会把 DOI 重定向到期刊官网（citation_* 元标签）或中文 DOI 多重解析页。
+    落地页打不开、没有可解析的元数据时返回 None，调用方仍按“DOI 有效但无法比对”处理。
+    """
+    try:
+        html = _http(client).get(f"https://doi.org/{quote(doi, safe='/')}",
+                                 headers={"Accept": "text/html"}, as_json=False,
+                                 cache_key=f"doi-landing:{doi.lower()}")
+    except SourceError:
+        return None
+    record = parse_landing_page(html or "", doi=doi)
     return bib_to_crossref(record) if record else None
 
 
