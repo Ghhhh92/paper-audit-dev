@@ -32,10 +32,11 @@ import uuid
 from pathlib import Path
 from typing import Literal, Optional
 
-import pymupdf
+from .pdf_lock import PYMUPDF_LOCK
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import pymupdf
 from pydantic import BaseModel, Field
 
 from . import config, convert, storage
@@ -502,16 +503,17 @@ def figure_image(review_id: str, index: int) -> FileResponse:
         page_no = (figures[index].get("location") or {}).get("page")
         if not page_no:
             raise HTTPException(404, "这张图没有页码")
-        with pymupdf.open(_review_pdf(folder)) as pdf:
-            if not 1 <= page_no <= pdf.page_count:
-                raise HTTPException(404, "页码超出范围")
-            page = pdf[page_no - 1]
-            rect = _figure_rect(page, figures[index],
-                                _figure_boundary(figures, index, page_no))
-            if rect is None or rect.is_empty:
-                raise HTTPException(404, "没有找到这张图的图片区域")
-            cached.parent.mkdir(exist_ok=True)
-            page.get_pixmap(matrix=pymupdf.Matrix(PAGE_ZOOM, PAGE_ZOOM), clip=rect).save(cached)
+        with PYMUPDF_LOCK:
+            with pymupdf.open(_review_pdf(folder)) as pdf:
+                if not 1 <= page_no <= pdf.page_count:
+                    raise HTTPException(404, "页码超出范围")
+                page = pdf[page_no - 1]
+                rect = _figure_rect(page, figures[index],
+                                    _figure_boundary(figures, index, page_no))
+                if rect is None or rect.is_empty:
+                    raise HTTPException(404, "没有找到这张图的图片区域")
+                cached.parent.mkdir(exist_ok=True)
+                page.get_pixmap(matrix=pymupdf.Matrix(PAGE_ZOOM, PAGE_ZOOM), clip=rect).save(cached)
     return FileResponse(cached, media_type="image/png")
 
 
@@ -520,11 +522,12 @@ def page_image(review_id: str, page: int) -> FileResponse:
     folder = review_dir(review_id)
     cached = folder / "pages" / f"{page}.png"
     if not cached.exists():
-        with pymupdf.open(_review_pdf(folder)) as pdf:
-            if not 1 <= page <= pdf.page_count:
-                raise HTTPException(404, "页码超出范围")
-            cached.parent.mkdir(exist_ok=True)
-            pdf[page - 1].get_pixmap(matrix=pymupdf.Matrix(PAGE_ZOOM, PAGE_ZOOM)).save(cached)
+            with PYMUPDF_LOCK:
+                with pymupdf.open(_review_pdf(folder)) as pdf:
+                    if not 1 <= page <= pdf.page_count:
+                        raise HTTPException(404, "页码超出范围")
+                    cached.parent.mkdir(exist_ok=True)
+                    pdf[page - 1].get_pixmap(matrix=pymupdf.Matrix(PAGE_ZOOM, PAGE_ZOOM)).save(cached)
     return FileResponse(cached, media_type="image/png")
 
 

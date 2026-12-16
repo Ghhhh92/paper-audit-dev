@@ -9,6 +9,13 @@
 - 提升量、差值（“提高了 5.5%”“by 3.9%”“from 82.1%”）不是表格里的结果，跳过。
 只有方法和列都唯一对应到一个单元格时才比较。
 同时检查“在所有数据集上最优”“在某个数据集上最高”这类表述是否与表格中的其他方法矛盾。
+
+已实现：
+- 列名/行名模糊匹配（空白、短横线、斜杠空格），列名支持去掉括号单位与 “MACE at 30 Days”→“30-day” 别名；
+- 单元格支持 “47 (27.98%)” 这类百分比（n;%）；
+- 带符号小数（如回归系数 β = –0.223）按正负号比较；相对提升/增量/区间/诊断特异度等不会拿去和表格绝对值比较；
+- 同一行名在表里出现多次且值不同（如两行 CLIP）时放弃比较，避免误报；
+- 未被解析器识别的表格碎片行（数字很多、几乎没有逗号）不当作正文结果句。
 """
 
 from __future__ import annotations
@@ -81,6 +88,18 @@ DELTA_BEFORE_RE = re.compile(
     re.I,
 )
 DELTA_AFTER_RE = re.compile(r"^\s*(?:%\s*)?(?:higher|lower|more|less|better|worse|improvement|gain|个百分点|百分点)", re.I)
+# BERT：“obtaining 4.5% and 7.0% respective average accuracy improvement over the prior state of the art”
+# 数值 4.5% 是相对提升量，不是表里的 82.1 分；同一分句后面出现 improvement/gain 等且带对比对象时跳过。
+IMPROVEMENT_AFTER_RE = re.compile(r"\b(?:improvement|gain|increase|decrease|reduction)\b", re.I)
+COMPARISON_AFTER_RE = re.compile(r"\b(?:over|compared|relative|respective|respectively|than|from)\b", re.I)
+# 诊断试验指标：正文写 “specificity of 79.35% for 30-day MACE” 时，数值是特异度，
+# 不能和 “MACE at 30 Days (n;%)” 列的发病率/例数相比；列名本身含这个指标词时除外。
+DIAGNOSTIC_METRIC_RE = re.compile(
+    r"\b(?:sensitivity|specificity|positive\s+predictive\s+value|negative\s+predictive\s+value|"
+    r"ppv|npv|odds\s+ratio|hazard\s+ratio|relative\s+risk|likelihood\s+ratio)\b|"
+    r"敏感度|灵敏度|特异度|阳性预测值|阴性预测值",
+    re.I,
+)
 # 带符号的正负值、“2-3%”这类区间、以及 “adds 3%” 这类增量，不是表格里的结果
 SIGN_BEFORE_RE = re.compile(r"[+＋±]\s*$")
 RANGE_BEFORE_RE = re.compile(r"\d\s*[-–—]\s*$")
@@ -114,6 +133,7 @@ class ResultConsistencyCheck(Check):
         claims = 0
         proposed = self.proposed
         columns = _column_names(tables)
+        claim_columns, alias_map = _claim_columns(tables, columns)
         methods = _method_names(tables, proposed)
         for index, s in enumerate(doc.sentences):
             if _looks_like_table_text(s.text):
@@ -122,15 +142,16 @@ class ResultConsistencyCheck(Check):
             if not named and _refers_to_figure(doc.sentences, index):
                 continue                  # 说的是图里的数（“In Figure 2, we plot … (0.15 vs 0.35 …)”），不与表格比
             scope = named or tables       # 句子（或上一句）点名了表格时只查那几张
-            for m, method, column in _claims(s.text, columns, methods, proposed):
-                matches = _matching_cells(scope, method, column, proposed)
+            for m, method, column, raw in _claims(s.text, claim_columns, methods, proposed):
+                shown = raw + ("%" if m.group(0).rstrip().endswith("%") else "")
+                percent = shown.endswith("%")
+                column = alias_map.get(column.lower(), column)
+                matches = _matching_cells(scope, method, column, proposed, percent=percent)
                 if len(matches) != 1:
                     continue
                 claims += 1
-                raw = m.group(1)
-                shown = raw + ("%" if m.group(0).rstrip().endswith("%") else "")
-                table, row, col_index, cell = matches[0]
-                if _same_value(cell, raw, percent=shown.endswith("%")):
+                table, row, col_index, cell, cell_value = matches[0]
+                if _same_value(cell_value, raw, percent=percent):
                     continue
                 row_label = table.rows[row][0].strip()
                 name = f"表 {table.label}" if table.label else "表格"
@@ -273,10 +294,15 @@ def _looks_like_table_text(text: str) -> bool:
     """一“句”里有 8 个以上数值、却几乎没有逗号分号：多半是没识别出来的表格行拼成的。
 
     例：“Papers w/ PDF 28.9M (35.6%) Papers w/ bibliographies 27.6M (34.1%) Papers w/ GROBID …”
+    但医学论文的结果句也会在一句话里连续列不同时间点/分组的百分比（“30-day: 58.6%; 45-day: 63.8%”），
+    带句末标点且有不少英文/中文实词的不是表格碎片，不能跳过。
     """
     numbers = len(re.findall(r"(?<![\w.])\.?\d+(?:\.\d+)?[%kKMB]?", text))
     commas = len(re.findall(r"[,，;；、]", text))
-    return numbers >= 8 and commas < numbers / 3
+    if numbers < 8 or commas >= numbers / 3:
+        return False
+    words = len(re.findall(r"[A-Za-z]{2,}|[\u4e00-\u9fff]{2,}", text))
+    return not (words >= 8 and re.search(r"[.!?。！？]\s*$", text.strip()))
 
 
 TABLE_MENTION_RE = re.compile(r"(?:表|Table|Tab\.)\s*([A-Z]?\d+(?:[.\-–]\d+)?|[IVX]+\b)")
@@ -397,11 +423,32 @@ def _method_names(tables, proposed=()) -> list[str]:
     return sorted(names, key=len, reverse=True)
 
 
+def _name_pattern(name: str) -> str:
+    """名称的模糊匹配：空白可有可无，短横线兼容 – —，斜杠两侧可有空格（“> 52 ng/L” ↔ “>52 ng/L”）。"""
+    normalized = name.strip().replace("–", "-").replace("—", "-")
+    parts = []
+    for piece in re.split(r"(\s+|-|/)", normalized):
+        if not piece:
+            continue
+        if piece.isspace():
+            parts.append(r"\s*")
+        elif piece == "-":
+            parts.append(r"[-–—]")
+        elif piece == "/":
+            parts.append(r"\s*/\s*")
+        else:
+            parts.append(re.escape(piece))
+    return "".join(parts)
+
+
 def _mentions(text: str, names: list[str]) -> list[tuple[int, int, str]]:
     """文中出现的名称 (起, 止, 名称)，长名称优先，互不重叠。"""
     found: list[tuple[int, int, str]] = []
     for name in names:
-        for m in re.finditer(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.I):
+        pattern = _name_pattern(name)
+        if not pattern:
+            continue
+        for m in re.finditer(rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])", text, re.I):
             if all(m.end() <= a or m.start() >= b for a, b, _ in found):
                 found.append((m.start(), m.end(), name))
     return sorted(found)
@@ -438,13 +485,38 @@ def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
     for m in values:
         if _is_delta(text, m) or _is_statistic(text, m):
             continue
+        raw = m.group(1)
+        if not m.group(0).rstrip().endswith("%"):
+            raw = _signed_decimal(text, m)
         method = _method_for(m, method_spans, clauses)
         if method is None:
             continue
         column = _column_for(m, text, col_spans, numbers, values, clauses, cjk)
         if column is not None:
-            out.append((m, method, column))
+            before = text[max(0, m.start() - 48):m.start()]
+            metric = DIAGNOSTIC_METRIC_RE.search(before)
+            if metric and metric.group(0).lower() not in column.lower():
+                continue
+            out.append((m, method, column, raw))
     return out
+
+
+def _signed_decimal(text: str, m) -> str:
+    """小数前的负号（-、−、–、—）要保留：回归系数、相关系数的正负号本身是结果的一部分。
+
+    “0.05-0.10” 里的短横线是区间，不是第二个数的负号。
+    """
+    i = m.start() - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    if i < 0 or text[i] not in "-−–—":
+        return m.group(1)
+    j = i - 1
+    while j >= 0 and text[j].isspace():
+        j -= 1
+    if j >= 0 and re.match(r"[\d.]", text[j]):
+        return m.group(1)
+    return "-" + m.group(1)
 
 
 def _is_statistic(text: str, m) -> bool:
@@ -469,9 +541,14 @@ def _clause_index(pos: int, clauses: list[tuple[int, int]]) -> int:
 
 def _is_delta(text: str, m) -> bool:
     before = text[max(0, m.start() - 16):m.start()]
-    return bool(DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12])
-                or SIGN_BEFORE_RE.search(before) or RANGE_BEFORE_RE.search(before)
-                or INCREMENT_BEFORE_RE.search(before))
+    if (DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12])
+            or SIGN_BEFORE_RE.search(before) or RANGE_BEFORE_RE.search(before)
+            or INCREMENT_BEFORE_RE.search(before)):
+        return True
+    # “4.5% and 7.0% respective average accuracy improvement over …”：
+    # 同一分句剩下的部分（不含逗号/分号/句号）含 improvement/gain 且有 over/compared 等对比词
+    clause_tail = re.split(r"[,;，；。!?！？]|\.(?:\s|$)", text[m.end():], maxsplit=1)[0]
+    return bool(IMPROVEMENT_AFTER_RE.search(clause_tail) and COMPARISON_AFTER_RE.search(clause_tail))
 
 
 def _method_for(m, method_spans, clauses) -> str | None:
@@ -498,11 +575,18 @@ def _column_for(m, text, col_spans, numbers, percents, clauses, cjk) -> str | No
 
     prev_num = max((n.end() for n in numbers if a <= n.end() <= m.start()), default=a)
     next_num = min((n.start() for n in numbers if m.end() <= n.start() <= b), default=b)
-    before = [name for s, e, name in in_clause if prev_num <= s and e <= m.start()]
-    after = [name for s, e, name in in_clause if m.end() <= s and e <= next_num]
-    first, second = (before[-1:], after[:1]) if cjk else (after[:1], before[-1:])
-    if first or second:
-        return (first or second)[0]
+    before = [(s, e, name) for s, e, name in in_clause if prev_num <= s and e <= m.start()]
+    after = [(s, e, name) for s, e, name in in_clause if m.end() <= s and e <= next_num]
+    if cjk:
+        chosen = before[-1:] or after[:1]
+    elif before and after:
+        # 同一分句里数值前后都出现了列名（如 “30-day: 58.6%; 45-day: 63.8%”），取距离更近的一个
+        b, a = before[-1], after[0]
+        chosen = [b] if (m.start() - b[1]) <= (a[0] - m.end()) else [a]
+    else:
+        chosen = after[:1] or before[-1:]
+    if chosen:
+        return chosen[0][2]
 
     # 分句里没有列名：往前找不含数值的分句（“在 CellBench 数据集上，本文方法的准确率达到 85.3%”）
     for j in range(ci - 1, -1, -1):
@@ -515,25 +599,98 @@ def _column_for(m, text, col_spans, numbers, percents, clauses, cjk) -> str | No
     return None
 
 
-def _matching_cells(tables, method: str, column: str, proposed=()):
-    """方法所在行与列名对应的单元格；method 为 "ours" 时取本文方法行。"""
+def _column_key(name: str) -> str:
+    """列名的归一化形式：去掉括号里的单位/说明，统一空白、大小写和短横线。"""
+    text = re.sub(r"\s*[（(][^）)]*[）)]", "", name or "")
+    text = text.replace("–", "-").replace("—", "-")
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _claim_columns(tables, columns: list[str]) -> tuple[list[str], dict[str, str]]:
+    """正文里可能用来指代表格列的别名：去掉单位的表头、以及 “MACE at 30 Days” 的 “30-day” 写法。"""
+    alias_map: dict[str, str] = {}
+    keys: dict[str, str] = {}
+
+    def add(alias: str, display: str) -> None:
+        alias = " ".join(alias.split())
+        low = alias.lower()
+        if len(alias) < 2 or any(low == c.lower() for c in columns):
+            return
+        key = _column_key(display)
+        if keys.get(low) == "__conflict__":
+            return
+        if low in alias_map and keys[low] != key:
+            alias_map.pop(low, None)
+            keys[low] = "__conflict__"
+            return
+        alias_map[low] = display
+        keys[low] = key
+
+    for table in tables:
+        if not table.rows:
+            continue
+        for name in table.rows[0][1:]:
+            display = name.strip()
+            if not display or re.fullmatch(r"[\d.,%±<>≤≥\s\-–]+", display):
+                continue
+            core = re.sub(r"\s*[（(][^）)]*[）)]", "", display).strip()
+            if core and core.lower() != display.lower():
+                # 单词别名只给准确率、误差这类指标名（“Accuracy (%)” → “Accuracy”）；
+                # “Patients (n, %)”“MACE (n=82)” 去掉括号后成了常见词，会在正文里乱抢列对应。
+                metric_word = bool(METRIC_TERM_RE.search(core))
+                if (len(core.split()) >= 2 or metric_word) and not re.search(r"[<>≤≥]", core):
+                    add(core, display)
+            m = re.match(r"(.+?)\s+at\s+(\d+)\s*(days?|months?|years?)$", core, re.I)
+            if m:
+                unit = m.group(3).lower()
+                if unit.endswith("s"):
+                    unit = unit[:-1]
+                add(f"{m.group(2)}-{unit}", display)
+    claim_columns = list(columns) + sorted(alias_map, key=len, reverse=True)
+    return claim_columns, alias_map
+
+
+def _cell_claim_value(cell: str, percent: bool) -> str | None:
+    """从表格单元格取可与正文比较的数值：支持纯数字，以及 “47 (27.98%)” 里的百分比。"""
+    text = cell.strip()
+    if re.fullmatch(r"[-−–—]?\d+(?:\.\d+)?", text):
+        value = text.replace("−", "-")
+        if value.startswith(("–", "—")):
+            value = "-" + value[1:]
+        return value
+    if percent:
+        m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*%", text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool = False):
+    """方法所在行与列名对应的单元格；method 为 "ours" 时取本文方法行。
+
+    同一行名在表里出现多次（分组表、合并单元格）时保留所有候选，调用方发现不唯一就不会比较。
+    """
     matches = []
+    target = _column_key(column)
     for table in tables:
         if not table.rows:
             continue
         if method == "ours":
-            row = _ours_row(table, proposed)
+            ours = _ours_row(table, proposed)
+            rows = [ours] if ours is not None else []
         else:
-            row = next((r for r in range(1, len(table.rows))
-                        if table.rows[r] and _row_label(table.rows[r][0]).lower() == method.lower()), None)
-        if row is None:
+            rows = [r for r in range(1, len(table.rows))
+                    if table.rows[r] and _row_label(table.rows[r][0]).lower() == method.lower()]
+        if not rows:
             continue
         for col, name in enumerate(table.rows[0]):
-            if col == 0 or name.strip().lower() != column.lower():
+            if col == 0 or _column_key(name) != target:
                 continue
-            cell = table.rows[row][col] if col < len(table.rows[row]) else ""
-            if re.fullmatch(r"\d+(?:\.\d+)?", cell.strip()):
-                matches.append((table, row, col, cell.strip()))
+            for row in rows:
+                cell = table.rows[row][col] if col < len(table.rows[row]) else ""
+                value = _cell_claim_value(cell, percent)
+                if value is not None:
+                    matches.append((table, row, col, cell.strip(), value))
     return matches
 
 
