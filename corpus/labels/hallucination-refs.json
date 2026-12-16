@@ -1,7 +1,7 @@
 {
   "name": "大模型编造参考文献小评测集",
-  "version": "2026-12-16",
-  "description": "从两篇因 AI 编造参考文献被撤稿的真实论文中，抽取有公开证据可核对的条目。用于检验“待核实”风险分层是否能把疑似编造/DOI 异常与普通查不到分开，不作为论文全文的完整标注。",
+  "version": "2026-12-16b",
+  "description": "从三篇因 AI 编造/未经核实参考文献被撤稿的真实论文中，抽取有公开证据可核对的条目。用于检验“待核实”风险分层是否能把疑似编造/DOI 异常与普通查不到分开，不作为论文全文的完整标注。",
   "sources": {
     "hk-fertility": {
       "file": "ai-halluc-ref-hk-fertility.pdf",
@@ -14,6 +14,12 @@
       "title": "A comparative analysis of blended learning and traditional instruction: Effects on academic motivation and learning outcomes",
       "doi": "10.1371/journal.pone.0298220",
       "retraction": "撤稿声明 10.1371/journal.pone.0302484：76 条参考文献中 18 条无法核实，参考文献 62 末尾残留 ChatGPT 按钮文字“Regenerate response”。"
+    },
+    "pnas-2520203122": {
+      "file": "ai-halluc-ref-pnas-2520203122.xml",
+      "title": "Curiouser and curiouser: Meningeal lymphoid structures in the aging brain",
+      "doi": "10.1073/pnas.2520203122",
+      "retraction": "撤稿声明 10.1073/pnas.2621866123：作者承认用 Microsoft Copilot 将 PubMed ID 转成参考文献列表但提交前未核实；公开核查图把第 1–8、10–13 条标为查找不到，第 9、14 条为真实文献。"
     }
   },
   "items": [
@@ -142,6 +148,132 @@
       "expected_risk": "not_high",
       "raw": "Garrison D. R., & Vaughan N. D. (2008). Blended learning in higher education: Framework, principles, and guidelines. John Wiley & Sons.",
       "basis": "真实出版的专著，系统已核实或归为低风险。"
+    },
+    {
+      "id": "pnas-1",
+      "source": "pnas-2520203122",
+      "label": "1",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Smith A., Gupta R., Lee H., Adaptive immunity in the CNS under physiological conditions. J. Neuroimmunol. 350, 577–591 (2023).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-2",
+      "source": "pnas-2520203122",
+      "label": "2",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Jones B., Tanaka K., Miller S., Immune cell infiltration in the CNS: Pathology without BBB breakdown. Brain Res. 432, 45–53 (1987).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-3",
+      "source": "pnas-2520203122",
+      "label": "3",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Lee S., Kim Y., Endothelial receptors and transporter protein elevation mediating CNS immune infiltration. J. Neurosci. 15, 289–297 (1985).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-4",
+      "source": "pnas-2520203122",
+      "label": "4",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Patel D., Lewis J., Mendez O., Nutrient supply and immune cell migration through brain endothelium. Cell Immunol. 112, 201–210 (1986).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-5",
+      "source": "pnas-2520203122",
+      "label": "5",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Cheng N., Brown A., Wilson V., Astrocyte-endothelial cooperation in BBB regulation. Glia 10, 221–230 (1987).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-6",
+      "source": "pnas-2520203122",
+      "label": "6",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Meyer J., Fischer T., Adams R., Peripheral immune impairment and cognitive decline. Ann. Neurol. 55, 167–175 (2004).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-7",
+      "source": "pnas-2520203122",
+      "label": "7",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Nguyen P., Green J., Shapiro M., Peripheral cell entry and cognitive disorders. Neurobiol. Aging. 34, 2309–2316 (2013).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-8",
+      "source": "pnas-2520203122",
+      "label": "8",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "O’Brien C., West A., Novak D., Immune cell repertoire shifts in Alzheimer’s disease. Neurology 68, 1123–1131 (2007).",
+      "basis": "PNAS 撤稿声明指出参考文献未经核实；公开核查图把该条列为查找不到，Crossref 按题名检索无相近记录。"
+    },
+    {
+      "id": "pnas-9",
+      "source": "pnas-2520203122",
+      "label": "9",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Louveau A., et al. , Structural and functional features of central nervous system lymphatic vessels. Nature 523, 337–341 (2015).",
+      "basis": "真实论文：Louveau et al. 2015 Nature 523:337–341，DOI 10.1038/nature14432；Crossref 题名检索前排被 Commentary/Faculty Opinions 占据，需返回前 10 条才能匹配原文。"
+    },
+    {
+      "id": "pnas-10",
+      "source": "pnas-2520203122",
+      "label": "10",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Cugurra A., et al. , Skull bone marrow supplies the brain with immune cells and serves as an immunological niche. Cell 184, 3231–3247 (2021).",
+      "basis": "公开核查图列为查找不到；作者 Cugurra、Cell 184:3231–3247 对应真实论文的题名是 Skull and vertebral bone marrow are myeloid cell reservoirs for the meninges and CNS parenchyma，与本条不符。"
+    },
+    {
+      "id": "pnas-11",
+      "source": "pnas-2520203122",
+      "label": "11",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Herz J., et al. , Specialized vascular channels connect skull bone marrow and the brain surface, enabling direct immune cell exchange. Science 375, eabj0647 (2022).",
+      "basis": "公开核查图列为查找不到；真实论文是 Herisson 2018 Nat Neurosci 的 Direct vascular channels connect skull bone marrow and the brain surface enabling myeloid cell migration，作者/期刊/年份均不符。"
+    },
+    {
+      "id": "pnas-12",
+      "source": "pnas-2520203122",
+      "label": "12",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Rao D. A., et al. , Pathologically expanded tissue-resident lymphoid structures in human disease. Nat. Rev. Immunol. 14, 719–729 (2014).",
+      "basis": "公开核查图列为查找不到；Crossref 按题名检索最相近记录相似度约 0.27，无相近记录。"
+    },
+    {
+      "id": "pnas-13",
+      "source": "pnas-2520203122",
+      "label": "13",
+      "class": "unverifiable",
+      "expected_risk": "high",
+      "raw": "Gadani S. P., Kipnis J., Tertiary lymphoid organs and their role in the CNS. Trends Immunol. 45, 99–111 (2024).",
+      "basis": "公开核查图列为查找不到；Crossref 按题名检索最相近记录相似度约 0.41，无相近记录。"
+    },
+    {
+      "id": "pnas-14",
+      "source": "pnas-2520203122",
+      "label": "14",
+      "class": "real_control",
+      "expected_risk": "not_high",
+      "raw": "Davidi A. F., et al. , Dural ectopic lymphatic structures accumulate during aging and exhibit dysregulation in neurodegenerative diseases. Proc. Natl. Acad. Sci. U.S.A. 122, e2425081122 (2025).",
+      "basis": "真实论文：Davidi et al. PNAS 2025，DOI 10.1073/pnas.2425081122。"
     }
   ]
 }

@@ -52,6 +52,11 @@ def _source_cache() -> Optional[Cache]:
         return _CACHE
 
 
+def source_cache() -> Optional[Cache]:
+    """供 checks/_crossref.py 复用的持久缓存（Crossref 查询结果也缓存，减少重复请求触发 429）。"""
+    return _source_cache()
+
+
 def _http(client: Any) -> HttpClient:
     cache = _source_cache()          # 先取缓存，再进适配器锁，避免锁重入
     with _ADAPTERS_LOCK:

@@ -29,7 +29,9 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from ..parser import author_surname
-from ..sources.resolver import arxiv_lookup, datacite_lookup, landing_lookup, search_books, search_extra
+from ..sources.base import NOT_FOUND
+from ..sources.resolver import (arxiv_lookup, datacite_lookup, landing_lookup, search_books, search_extra,
+                                source_cache)
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
 DOI_HANDLES = "https://doi.org/api/handles"
@@ -79,7 +81,13 @@ _CACHE: "weakref.WeakKeyDictionary[Any, dict[tuple[str, str], Resolution]]" = we
 _CACHE_LOCK = threading.Lock()
 
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-MAX_RETRIES = 3
+MAX_RETRIES = 4
+MAX_RETRY_WAIT = 30.0
+
+# 同一个 http 客户端里，某个线程收到 429 后记下“冷却到什么时候”，
+# 其他并发线程接下来请求前也先等一等，避免继续撞限流。
+_COOLDOWNS: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
+_COOLDOWN_LOCK = threading.Lock()
 
 
 def resolve(http, ref, adjudicator=None) -> Resolution:
@@ -111,9 +119,12 @@ def resolve_all(http, refs, workers: int = 4, adjudicator=None) -> dict[str, Res
 
 
 def _get(http, url: str, params: Optional[dict] = None):
-    """所有 Crossref / doi.org 请求都走这里；429 和 5xx 最多重试 3 次。"""
-    delay = 1
+    """所有 Crossref / doi.org 请求都走这里；429 和 5xx 最多重试 4 次，
+    收到 429 时按 Retry-After（没有则指数退避）等待，并让同客户端的并发线程一起放缓。"""
+    delay = 1.0
     for attempt in range(MAX_RETRIES + 1):
+        if attempt:
+            _wait_cooldown(http)
         kwargs = {"params": params} if params is not None else {}
         resp = http.get(url, **kwargs)
         if resp.status_code not in RETRY_STATUSES:
@@ -121,9 +132,43 @@ def _get(http, url: str, params: Optional[dict] = None):
         if attempt >= MAX_RETRIES:
             raise RuntimeError(f"HTTP {resp.status_code}")
         wait = _retry_after(resp)
-        time.sleep(wait if wait is not None else delay)
-        delay = min(delay * 2, 8)
+        pause = wait if wait is not None else delay
+        pause = max(0.0, min(pause, MAX_RETRY_WAIT))
+        if resp.status_code == 429:
+            _note_rate_limit(http, pause)
+        time.sleep(pause)
+        delay = min(delay * 2, 16)
     raise RuntimeError("HTTP 请求失败")
+
+
+def _wait_cooldown(http) -> None:
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        until = _COOLDOWNS.get(http, 0.0)
+    remaining = until - now
+    if remaining > 0:
+        time.sleep(min(remaining, MAX_RETRY_WAIT))
+
+
+def _note_rate_limit(http, seconds: float) -> None:
+    if seconds <= 0:
+        return
+    with _COOLDOWN_LOCK:
+        until = max(_COOLDOWNS.get(http, 0.0), time.monotonic() + seconds)
+        _COOLDOWNS[http] = until
+
+
+def _cached_fetch(cache_key: str, fetch):
+    """Crossref 查询结果写入与其他外部源共用的 SQLite 缓存，重复审查同一篇论文不再重复请求。"""
+    cache = source_cache()
+    if cache is not None:
+        hit = cache.get(cache_key)
+        if hit is not None:
+            return None if hit == NOT_FOUND else hit
+    value = fetch()
+    if cache is not None:
+        cache.set(cache_key, NOT_FOUND if value is None else value)
+    return value
 
 
 def _retry_after(resp) -> Optional[float]:
@@ -288,21 +333,25 @@ def _score_book(ref, record: dict[str, Any]) -> float:
 
 
 def _lookup_doi(http, doi: str) -> Optional[dict[str, Any]]:
-    url = f"{CROSSREF_WORKS}/{quote(doi, safe='/')}"
-    resp = _get(http, url)
-    if resp.status_code == 404:
-        return None
-    resp.raise_for_status()
-    return resp.json()["message"]
+    def fetch():
+        url = f"{CROSSREF_WORKS}/{quote(doi, safe='/')}"
+        resp = _get(http, url)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()["message"]
+    return _cached_fetch(f"crossref:doi:{doi.lower()}", fetch)
 
 
 def _doi_registered(http, doi: str) -> bool:
     """问 doi.org：这个 DOI 是否存在（任何注册机构登记的都算）。responseCode 1 表示存在，100 表示不存在。"""
-    resp = _get(http, f"{DOI_HANDLES}/{quote(doi, safe='/')}")
-    if resp.status_code == 404:
-        return False
-    resp.raise_for_status()
-    return resp.json().get("responseCode") == 1
+    def fetch():
+        resp = _get(http, f"{DOI_HANDLES}/{quote(doi, safe='/')}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return resp.json().get("responseCode") == 1
+    return bool(_cached_fetch(f"doi-handles:{doi.lower()}", fetch))
 
 
 def _cross_language_match(ref, record: dict[str, Any]) -> bool:
@@ -321,9 +370,16 @@ def _cross_language_match(ref, record: dict[str, Any]) -> bool:
 def _search(http, ref) -> list[tuple[float, dict[str, Any]]]:
     author = author_surname(ref.authors[0]) if ref.authors else ""
     query = " ".join(part for part in (ref.title, author, ref.year) if part)
-    resp = _get(http, CROSSREF_WORKS, params={"query.bibliographic": query, "rows": 5})
-    resp.raise_for_status()
-    items = resp.json().get("message", {}).get("items", [])
+
+    def fetch():
+        # rows 至少 10：热门论文的题名检索前几条常被 Commentaries / Faculty Opinions 推荐记录占满，
+        # 原文可能排在第 6–10 条（如 Louveau 2015 Nature，前 7 条都是评论或推荐）。
+        resp = _get(http, CROSSREF_WORKS, params={"query.bibliographic": query, "rows": 10})
+        resp.raise_for_status()
+        return resp.json().get("message", {}).get("items", [])
+
+    # 缓存键带 v2：旧缓存只存了 rows=5 的检索结果，缺原文候选
+    items = _cached_fetch(f"crossref:search:v2:{query}", fetch)
     scored = [(_score(ref, item), _version_fit(ref, item), item)
               for item in items if isinstance(item, dict)]
     # 同一题名常有会议版/期刊版：分数相同时，优先来源、页码、年份对得上的版本

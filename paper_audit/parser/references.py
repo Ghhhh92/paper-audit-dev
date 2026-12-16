@@ -7,6 +7,7 @@
    注意：GB/T 中英文作者写作 “姓 名首字母”（HE K），姓在前，取姓氏要用 author_surname()。
 2. 顺序编码的英文格式（IEEE 等）：[1] K. He, X. Zhang, … Deep residual learning … In CVPR, pages 770–778, 2016.
 3. 著者-出版年格式（APA 等）：He, K., & Sun, J. (2016). Title. Venue, 1(2), 3–4.
+4. PNAS 格式：Smith A., Gupta R., Title. J. Neuroimmunol. 350, 577–591 (2023).
 """
 
 from __future__ import annotations
@@ -224,9 +225,17 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
                      r"|(?<=\d)\s*\(\s*\d+\s*\)",          # 卷（期）里的期号：“374(2065)” 去掉 “(2065)”，“2016(4)” 保留年份
                      " ", without_doi)
     years = [y for y in year_re.findall(cleaned) if int(y) <= MAX_YEAR]
-    fields = _parse_gbt(without_doi) if GBT_TYPE_RE.search(without_doi) else _parse_other(without_doi)
+    pnas_year = ""
+    if GBT_TYPE_RE.search(without_doi):
+        fields = _parse_gbt(without_doi)
+    else:
+        pnas_fields = _parse_pnas_like(without_doi)
+        fields = pnas_fields or _parse_other(without_doi)
+        if pnas_fields:
+            year_match = PNAS_YEAR_RE.search(without_doi)
+            pnas_year = year_match.group("year") if year_match else ""
     return Reference(label=label, raw=raw, doi=doi, arxiv_id=arxiv_m.group(1) if arxiv_m else "",
-                     year=_year(body, years, first_year, cleaned), location=location, **fields)
+                     year=_year(body, years, first_year, cleaned) or pnas_year, location=location, **fields)
 
 
 def _year(body: str, years: list[str], first_year: bool, cleaned: str = "") -> str:
@@ -307,6 +316,77 @@ def _parse_gbt(text: str) -> dict:
 # ---------------------------------------------------------------------------
 # 其他格式（IEEE、APA 等）
 # ---------------------------------------------------------------------------
+
+PNAS_TAIL_RE = re.compile(
+    r"(?P<volume>[A-Za-z]?\d+[A-Za-z]?),\s*"
+    r"(?P<pages>[A-Za-z]*\d+[A-Za-z0-9]*(?:\s*[–\-—]\s*[A-Za-z]*\d+[A-Za-z0-9]*)?)\s*$")
+PNAS_YEAR_RE = re.compile(r"\((?P<year>(?:19|20)\d{2})\)\.?\s*\d*\s*$")
+
+
+def _parse_pnas_like(text: str) -> dict | None:
+    """PNAS / 部分英文期刊格式：作者. 题名. 期刊缩写 卷, 页码 (年份).
+
+    例：“Smith A., Gupta R., Adaptive immunity in the CNS. J. Neuroimmunol. 350, 577–591 (2023).”
+    年份在末尾括号，期刊名常带缩写点，题名和作者之间用 “, ” 分隔。
+    不是这种格式时返回 None，交给 _parse_other。
+    """
+    year_match = PNAS_YEAR_RE.search(text)
+    if not year_match:
+        return None
+    head = text[:year_match.start()].strip()
+    tail = PNAS_TAIL_RE.search(head)
+    if not tail:
+        return None
+    front = head[:tail.start()].strip()
+    split = _split_pnas_front(front)
+    if not split:
+        return None
+    authors_text, title, venue = split
+    pages = re.sub(r"\s+", "", tail.group("pages")).replace("–", "-").replace("—", "-")
+    return {
+        "authors": split_authors(authors_text),
+        "title": title.strip(),
+        "venue": _clean_venue(venue),
+        "volume": tail.group("volume"),
+        "issue": "",
+        "pages": pages,
+        "doc_type": "",
+    }
+
+
+def _split_pnas_front(front: str) -> tuple[str, str, str] | None:
+    """把 “作者, 题名. 期刊缩写” 拆成 (作者, 题名, 期刊)。"""
+    for m in re.finditer(r"\.\s+", front):
+        venue = front[m.end():].strip().rstrip(".")
+        left = front[:m.start()].strip()
+        if not left or not venue or not _looks_like_venue(venue):
+            continue
+        parts = re.split(r",\s*", left)
+        authors: list[str] = []
+        idx = 0
+        while idx < len(parts):
+            part = parts[idx].strip()
+            if part.rstrip(".").lower() == "et al" or PNAS_AUTHOR_RE.fullmatch(part):
+                authors.append(part)
+                idx += 1
+            else:
+                break
+        if authors and idx < len(parts):
+            title = ", ".join(p.strip() for p in parts[idx:]).strip()
+            return ", ".join(authors), title, front[m.end():].strip()
+    return None
+
+
+PNAS_AUTHOR_RE = re.compile(r"[^\d,;]{2,48}?\s+(?:[A-Z]\.\s*){1,4}")
+PNAS_VENUE_TOKEN_RE = re.compile(r"(?:[A-Z][A-Za-z&]*\.?|[A-Z](?:\.[A-Z])+\.?|[A-Z]\.)+")
+
+
+def _looks_like_venue(venue: str) -> bool:
+    tokens = venue.split()
+    if not tokens or len(tokens) > 8:
+        return False
+    return all(PNAS_VENUE_TOKEN_RE.fullmatch(token) for token in tokens)
+
 
 def _parse_other(text: str) -> dict:
     apa = re.search(r"\((?:19|20)\d{2}[a-z]?\)\.?", text)
