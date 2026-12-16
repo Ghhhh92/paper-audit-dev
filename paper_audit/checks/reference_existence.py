@@ -1,6 +1,8 @@
 """参考文献真实性：按 DOI 或题名、作者到 Crossref 核实文献是否存在。
 
 有 DOI 时先查 Crossref，Crossref 没有时再查 DataCite；DOI 查不到或题名不相符时，再按题名检索并打分。
+DOI 在 doi.org 有效但不是 Crossref/DataCite 登记的（中文期刊常见）时，继续抓 DOI 落地页上的
+标准元数据（citation_* 标签或中文 DOI 多重解析页字段）来比对题名、作者和年份，可在 citation_metadata 中继续比对。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
 （默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
 额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。

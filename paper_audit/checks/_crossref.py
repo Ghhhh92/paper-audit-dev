@@ -11,7 +11,8 @@ DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
 
 中文文献的特殊处理：
 - 很多中文期刊的 DOI 不在 Crossref 登记（由其他 DOI 注册机构登记），Crossref 查不到时
-  再问 doi.org 的 Handle 接口，DOI 存在就不算“DOI 无法解析”；
+  再问 doi.org 的 Handle 接口，DOI 存在就继续抓 DOI 落地页上的标准元数据（citation_* 标签
+  或中文 DOI 多重解析页字段）；仍拿不到元数据才算“DOI 有效但无法比对”；
 - 中文期刊在 Crossref 登记的记录常常只有英文题名，此时按年份、卷期、页码比对。
 """
 
@@ -28,7 +29,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from ..parser import author_surname
-from ..sources.resolver import arxiv_lookup, datacite_lookup, search_books, search_extra
+from ..sources.resolver import arxiv_lookup, datacite_lookup, landing_lookup, search_books, search_extra
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
 DOI_HANDLES = "https://doi.org/api/handles"
@@ -141,15 +142,19 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
 
     if ref.doi:
         doi_record = _lookup_doi(http, ref.doi) or datacite_lookup(http, ref.doi)
+        if not doi_record:
+            if _doi_registered(http, ref.doi):
+                # DOI 由其他机构登记（中文期刊常见）：到 DOI 落地页取题名、作者等元数据
+                doi_record = landing_lookup(http, ref.doi)
+                if not doi_record:
+                    doi_elsewhere = True
+            else:
+                doi_not_found = True
         if doi_record:
             if (_title_similarity(ref.title, _title(doi_record)) >= DOI_TITLE_MATCH
                     or _cross_language_match(ref, doi_record)
                     or _same_work(ref, doi_record)):
                 return Resolution("verified", record=doi_record, score=1.0, doi_record=doi_record)
-        elif _doi_registered(http, ref.doi):
-            doi_elsewhere = True
-        else:
-            doi_not_found = True
 
     # arXiv 编号能唯一确定文献；先按编号核验，避免题名检索匹配到年份或来源不对的版本
     if ref.arxiv_id:
@@ -469,4 +474,5 @@ def _titles(record: dict[str, Any]) -> list[str]:
 
 def _year(record: dict[str, Any]) -> str:
     parts = (record.get("issued") or {}).get("date-parts") or [[None]]
-    return str(parts[0][0]) if parts and parts[0] else ""
+    value = parts[0][0] if parts and parts[0] else None
+    return str(value) if value not in (None, "") else ""

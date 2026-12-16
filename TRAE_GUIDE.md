@@ -1106,6 +1106,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 第五轮解析器改进（A1–A5、原文证据复核、审稿版行号等，PARSER_VERSION 5） | ✅ | 2026-12-06 | 分支 round5-parser；说明与评测结果见 docs/parser-round5-report.md；测试见 tests/test_round5_parser.py |
 | 第五轮后续修复（空表补全、竖线图注、参考文献作者、附录提示，PARSER_VERSION 15） | ✅ | 2026-12-07 | 29 篇：确认 24→1、提示 67→35；新论文 12 篇复评；测试 254 条 |
 | 无法自动核验文献的补查与人工闭环 | ✅ | 2026-12-11 | 可选豆瓣读书图书源（`PA_EXTRA_SOURCES=douban`，只确认书目存在）；古籍按《》主书名检索；查询失败补人工链接；新增 `exists/missing` 人工结论、总览状态和报告统计；测试见 tests/test_sources.py、tests/test_workbench.py |
+| 中文 DOI 落地页元数据核验 | ✅ | 2026-12-16 | Crossref/DataCite 查不到的中文期刊 DOI 改为从落地页取元数据（Highwire `citation_*` 标签、chndoi 多重解析页）；新增 `paper_audit/sources/landing.py`；测试见 tests/test_doi_landing.py |
 | 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---
