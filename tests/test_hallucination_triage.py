@@ -66,6 +66,28 @@ def test_doi_space_before_dot_or_elocator_is_joined():
     assert parse_reference(pnas, "38", LOC).doi == "10.1073/pnas.1420441111"
 
 
+def test_pnas_style_reference_parsed():
+    # PNAS 格式：作者. 题名. 期刊缩写 卷, 页码 (年份).（年份在末尾括号里）
+    ref = parse_reference(
+        "Smith A., Gupta R., Lee H., Adaptive immunity in the CNS under physiological conditions. "
+        "J. Neuroimmunol. 350, 577–591 (2023).", "1", LOC)
+    assert ref.title == "Adaptive immunity in the CNS under physiological conditions"
+    assert ref.authors == ["Smith A.", "Gupta R.", "Lee H."]
+    assert ref.venue == "J. Neuroimmunol"
+    assert ref.year == "2023" and ref.volume == "350" and ref.pages == "577-591"
+    # 带 e 编号、期刊缩写多个点、末尾粘连 PMID、et al. 前后空格
+    eloc = parse_reference(
+        "Herz J., et al. , Specialized vascular channels connect skull bone marrow. Science 375, eabj0647 (2022).",
+        "2", LOC)
+    assert eloc.title == "Specialized vascular channels connect skull bone marrow"
+    assert eloc.pages == "eabj0647" and eloc.year == "2022"
+    dotted = parse_reference(
+        "Rao D. A., et al. , Pathologically expanded tissue-resident lymphoid structures. "
+        "Nat. Rev. Immunol. 14, 719–729 (2014).25324123", "3", LOC)
+    assert dotted.title == "Pathologically expanded tissue-resident lymphoid structures"
+    assert dotted.venue == "Nat. Rev. Immunol" and dotted.year == "2014"
+
+
 def test_same_work_allows_database_year_lag_two():
     ref = _ref(title="The low fertility trap hypothesis", authors=["Lutz, W."], year="2006")
     record = {"title": ["The Low Fertility Trap Hypothesis. Forces that May Lead to Further Postponement "
