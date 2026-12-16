@@ -82,11 +82,11 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
     for page_no in sorted({ln.page for ln in captions}):
         page = pdf[page_no - 1]
         drawings = (dense_drawings or {}).get(page_no)
+        page_lines = [ln for ln in lines if ln.page == page_no]
         try:
-            raw = _merge_stacked([t for t in find_tables(page, drawings).tables if _has_content(t)])
+            raw = _merge_stacked([t for t in find_tables(page, drawings).tables if _has_content(t)], page_lines)
         except Exception:   # 个别 PDF 上 find_tables 会出错，不影响其他部分
             raw = []
-        page_lines = [ln for ln in lines if ln.page == page_no]
         words = page.get_text("words")
         page_caps: list[Line] = []
         labels_done: set[str] = set()        # 中英双语表注（“表 1”“Tab. 1”）只处理一次
@@ -477,15 +477,42 @@ class _StackedTable:
         return [row for p in self.parts for row in p.extract()]
 
 
-def _merge_stacked(tables: list) -> list:
-    """把上下间距 10 pt 以内、左右范围基本重合（重叠部分占较窄一块宽度的 80% 以上）的检测结果合并。"""
+def _merge_stacked(tables: list, lines: Optional[list[Line]] = None) -> list:
+    """把上下间距 10 pt 以内、左右范围基本重合（重叠部分占较窄一块宽度的 80% 以上）的检测结果合并。
+
+    部分无竖线表格会在分组标题行（“Gender”“Age”“Academic year” 这类没被识别成表格行的短标签）
+    处断成几块：左右边界几乎完全对齐、间隙不超过 35 pt，且间隙里只有短标签行（没有正文/表注）时也合并。
+    """
+    def can_merge(last, t) -> bool:
+        if t.bbox[1] < last.bbox[3] - 0.5:
+            return False
+        narrower = min(last.bbox[2] - last.bbox[0], t.bbox[2] - t.bbox[0])
+        if narrower <= 0 or horizontal_overlap(last.bbox, t.bbox) < 0.8 * narrower:
+            return False
+        gap = t.bbox[1] - last.bbox[3]
+        if gap <= 10:
+            return True
+        if gap > 35 or abs(last.bbox[0] - t.bbox[0]) > 3 or abs(last.bbox[2] - t.bbox[2]) > 3:
+            return False
+        if lines is None:
+            return False
+        for ln in lines:
+            cy = (ln.bbox[1] + ln.bbox[3]) / 2
+            if not (last.bbox[3] - 1 <= cy <= t.bbox[1] + 1):
+                continue
+            if horizontal_overlap(ln.bbox, t.bbox) <= 0:
+                continue
+            text = ln.text.strip()
+            if (not text or match_caption(text) or looks_like_prose(text)
+                    or len(text) > 60 or len(text.split()) > 8 or re.search(r"[.!?。！？]$", text)):
+                return False
+        return True
+
     tables = sorted(tables, key=lambda t: (t.bbox[1], t.bbox[0]))
     groups: list[list] = []
     for t in tables:
         for group in groups:
-            last = group[-1]
-            narrower = min(last.bbox[2] - last.bbox[0], t.bbox[2] - t.bbox[0])
-            if 0 <= t.bbox[1] - last.bbox[3] <= 10 and horizontal_overlap(last.bbox, t.bbox) >= 0.8 * narrower:
+            if can_merge(group[-1], t):
                 group.append(t)
                 break
         else:

@@ -9,6 +9,9 @@ from decimal import ROUND_HALF_UP, Decimal
 def to_decimal(text: str) -> Decimal:
     """“1,234.5%” → Decimal("1234.5")；“−3.2” → Decimal("-3.2")。"""
     cleaned = text.replace(",", "").replace("−", "-").replace("％", "").replace("%", "").strip()
+    # 论文排版常把负号排成 en dash（“β = –0.223”）；只处理开头的负号，不动 “0.77–0.85” 这类区间
+    if cleaned.startswith(("–", "—")):
+        cleaned = "-" + cleaned[1:]
     return Decimal(cleaned)
 
 

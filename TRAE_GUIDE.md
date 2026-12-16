@@ -1109,6 +1109,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 中文 DOI 落地页元数据核验 | ✅ | 2026-12-16 | Crossref/DataCite 查不到的中文期刊 DOI 改为从落地页取元数据（Highwire `citation_*` 标签、chndoi 多重解析页）；新增 `paper_audit/sources/landing.py`；测试见 tests/test_doi_landing.py |
 | 疑似编造参考文献风险分层与解析器零宽字符/DOI 空格修复（PARSER_VERSION 19） | ✅ | 2026-12-16 | 待核实 finding 增加 `details.fabrication_risk`（high/medium/low）与工作台提示，不改“待核实”结论；修复零宽字符隐藏 DOI、“pnas .1420441111”等断行 DOI、副标题/收录年份差 2 年的 DOI 误报；评测见 docs/hallucination-benchmark.md，测试见 tests/test_hallucination_triage.py |
 | Crossref 限流/缓存与 PNAS 参考文献解析（PARSER_VERSION 20） | ✅ | 2026-12-16 | 429 重试 4 次 + Retry-After/共享冷却；Crossref DOI/题名查询写 SQLite 缓存；题名检索 rows 5→10 避开 Commentary/Faculty Opinions 占位；支持 PNAS“作者. 题名. 期刊缩写 卷, 页码 (年份)”解析；评测集扩到 28 条（三篇撤稿论文），PNAS 12 条 high、2 条真实已核实；测试见 tests/test_crossref_resilience.py、tests/test_hallucination_triage.py |
+| 真实撤稿论文驱动的结果一致性改进与 PyMuPDF 并发解析锁（PARSER_VERSION 21） | ✅ | 2026-12-16 | Cureus 撤稿论文（10.7759/cureus.r215）摘要 58.6%/63.8%/1.7%/1.9% 与 Table 6 的 47 (27.98%)/60 (35.71%)/3 (1.06%)/5 (1.76%) 不一致，现可报出 4 处；修复 PLOS mlearning Table 4 被分组标签行切块导致的漏解析；`result_consistency` 支持列名别名、百分比单元格、带符号回归系数、重复行标签歧义，排除相对提升与诊断特异度误报；修复并发解析导致 PyMuPDF 表格/句子的结果漂移（解析、页面截图、AI 取图共用进程内锁）；测试见 tests/test_round6_result_consistency.py |
 | 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---

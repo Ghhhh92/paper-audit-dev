@@ -8,6 +8,7 @@ from __future__ import annotations
 import pymupdf
 
 from ..models import Location, Severity, Status
+from ..pdf_lock import PYMUPDF_LOCK
 from .base import Check, CheckContext, CheckOutcome, register
 
 
@@ -33,45 +34,50 @@ class AiImageCheck(Check):
         threshold = float(ctx.cfg("suspect_threshold", 0.7))
         findings = []
         applicable = sent = suspected = 0
-        with pymupdf.open(ctx.services.pdf_path) as pdf:
-            for fig in figures:
-                page = pdf[fig.location.page - 1]
-                caption_box = _union_bboxes(fig.location.bboxes)
-                image_box = _image_above(page, caption_box)
-                if image_box is None:
-                    continue
-                if not _applicable(page, image_box):
-                    continue
-                applicable += 1
-                png = page.get_pixmap(clip=image_box, dpi=150).tobytes("png")
-                try:
-                    result = client.analyze(png) if hasattr(client, "analyze") else None
-                    score = float(result.score) if result is not None else float(client.detect(png))
-                except Exception as exc:  # 单张图失败不影响其他图
-                    findings.append(self.finding(
-                        Status.NOT_ASSESSABLE, "forensics_error", f"图 {fig.label} 检测失败",
-                        severity=Severity.INFO,
-                        message=f"{type(exc).__name__}: {exc}",
-                        location=Location(page=fig.location.page, bboxes=[image_box], quote=fig.caption[:200]),
-                    ))
-                    continue
-                sent += 1
-                details = {"score": round(score, 4), "threshold": threshold}
-                if result is not None:
-                    details.update({k: v for k, v in {
-                        "label": result.label, "model_version": result.model_version,
-                        "heatmap_png": result.heatmap_png,
-                    }.items() if v})
-                if score >= threshold:
-                    suspected += 1
-                    findings.append(self.finding(
-                        Status.SUSPECTED, "ai_generated_suspected", f"图 {fig.label} 疑似 AI 生成",
-                        severity=Severity.MAJOR,
-                        message="检测分数只表示可能性，请结合原始数据人工复核。",
-                        location=Location(page=fig.location.page, bboxes=[image_box], quote=fig.caption[:200]),
-                        computation=f"检测分数 {score:.2f}（阈值 {threshold:.2f}）",
-                        details={"forensics": details},
-                    ))
+        prepared = []
+        with PYMUPDF_LOCK:
+            with pymupdf.open(ctx.services.pdf_path) as pdf:
+                for fig in figures:
+                    page = pdf[fig.location.page - 1]
+                    caption_box = _union_bboxes(fig.location.bboxes)
+                    image_box = _image_above(page, caption_box)
+                    if image_box is None:
+                        continue
+                    if not _applicable(page, image_box):
+                        continue
+                    applicable += 1
+                    png = page.get_pixmap(clip=image_box, dpi=150).tobytes("png")
+                    prepared.append((fig, image_box, png))
+        # 网络请求不放在 PDF 锁里，避免一次图像检测阻塞其他论文解析/翻页
+        for fig, image_box, png in prepared:
+            try:
+                result = client.analyze(png) if hasattr(client, "analyze") else None
+                score = float(result.score) if result is not None else float(client.detect(png))
+            except Exception as exc:  # 单张图失败不影响其他图
+                findings.append(self.finding(
+                    Status.NOT_ASSESSABLE, "forensics_error", f"图 {fig.label} 检测失败",
+                    severity=Severity.INFO,
+                    message=f"{type(exc).__name__}: {exc}",
+                    location=Location(page=fig.location.page, bboxes=[image_box], quote=fig.caption[:200]),
+                ))
+                continue
+            sent += 1
+            details = {"score": round(score, 4), "threshold": threshold}
+            if result is not None:
+                details.update({k: v for k, v in {
+                    "label": result.label, "model_version": result.model_version,
+                    "heatmap_png": result.heatmap_png,
+                }.items() if v})
+            if score >= threshold:
+                suspected += 1
+                findings.append(self.finding(
+                    Status.SUSPECTED, "ai_generated_suspected", f"图 {fig.label} 疑似 AI 生成",
+                    severity=Severity.MAJOR,
+                    message="检测分数只表示可能性，请结合原始数据人工复核。",
+                    location=Location(page=fig.location.page, bboxes=[image_box], quote=fig.caption[:200]),
+                    computation=f"检测分数 {score:.2f}（阈值 {threshold:.2f}）",
+                    details={"forensics": details},
+                ))
 
         summary = f"共 {len(figures)} 个图，适用检测 {applicable} 个，疑似 {suspected} 个。"
         return CheckOutcome(findings=findings, summary=summary)
