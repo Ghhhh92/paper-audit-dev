@@ -5,7 +5,8 @@ DOI 在 doi.org 有效但不是 Crossref/DataCite 登记的（中文期刊常见
 标准元数据（citation_* 标签或中文 DOI 多重解析页字段）来比对题名、作者和年份，可在 citation_metadata 中继续比对。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
 （默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
-额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。
+额外用豆瓣读书补查中文专著、方志；PA_EXTRA_SOURCES=web_search 时再用维普检索页补查
+中文期刊（只确认题名+作者/期刊同时出现，不核对卷期页码）。
 查不到可靠记录的标为“待核实”，不判定为编造，并附万方/必应网页/知网/Google Scholar/百度学术/豆瓣读书的人工核验链接。
 “待核实”项会带 `details.fabrication_risk`（high / medium / low）帮助人工排优先级：DOI 查不到、
 原文残留大模型对话文字、或英文期刊格式但 Crossref 无相近记录为 high；图书、报告、中文文献等

@@ -193,4 +193,5 @@ DEFAULT_RATES = {
     "dblp.org": 1.0,
     "serpapi.com": 1.0,
     "book.douban.com": 0.5,   # 网页搜索而非公开 API，保守限速，避免给站点造成压力
+    "www.cqvip.com": 2.0,     # 维普检索网页兜底，保守限速避免触发安全验证
 }

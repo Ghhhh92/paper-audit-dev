@@ -4,7 +4,8 @@
 - 外部请求都通过调用方的 httpx.Client（ctx.services.http），不新建客户端；
 - Crossref 查不到 DOI 时先问 DataCite（arXiv 等等），仍查不到再由 checks/_crossref.py 问 doi.org；
 - 额外的题名检索来源默认关闭，由 PA_EXTRA_SOURCES 控制，避免每次审查都请求多个限速接口；
-- 中文文献在配置 PA_SERPAPI_KEY 时用 Google Scholar 补查；未配置时只给知网/万方等人工核验链接。
+- 中文文献在配置 PA_SERPAPI_KEY 时用 Google Scholar 补查；未配置时可配置 PA_EXTRA_SOURCES=web_search
+  用维普检索网页兜底；都没有时只给知网/万方等人工核验链接。
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from .. import config
 from ..parser.references import author_surname
 from .base import DEFAULT_RATES, BibRecord, Cache, HttpClient, SourceError
 from .landing import parse_landing_page
-from .providers import Arxiv, DataCite, Dblp, DoubanBooks, OpenAlex, SemanticScholar, SerpApiScholar
+from .providers import (Arxiv, CqvipWeb, DataCite, Dblp, DoubanBooks, OpenAlex, SemanticScholar,
+                        SerpApiScholar)
 
 SOURCE_ALIASES = {
     "openalex": "openalex",
@@ -30,6 +32,9 @@ SOURCE_ALIASES = {
     "dblp": "dblp",
     "douban": "douban_books",
     "douban_books": "douban_books",
+    "web_search": "web_search",
+    "cqvip": "web_search",
+    "vip": "web_search",
 }
 
 # 每个 httpx.Client 一份适配器，复用限速器和持久缓存
@@ -138,7 +143,11 @@ def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85,
         if provider is None or not getattr(provider, "enabled", True):
             continue
         try:
-            records = provider.search(ref.title, author, ref.year)
+            if name == "web_search":
+                records = provider.search(ref.title, author, ref.year,
+                                          venue=getattr(ref, "venue", None))
+            else:
+                records = provider.search(ref.title, author, ref.year)
         except SourceError:
             continue       # 单个来源失败不影响其他来源
         scored = []
@@ -173,6 +182,8 @@ def _provider(name: str, http: HttpClient):
         return SerpApiScholar(http, getattr(config, "SERPAPI_KEY", ""))
     if name == "douban_books":
         return DoubanBooks(http)
+    if name == "web_search":
+        return CqvipWeb(http)
     return None
 
 

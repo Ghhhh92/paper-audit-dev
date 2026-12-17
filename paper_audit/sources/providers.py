@@ -7,6 +7,7 @@ Crossref 本身仍由 checks/_crossref.py 负责；这里只补 Crossref 覆盖�
     arXiv           https://export.arxiv.org/api/query
     DBLP            https://dblp.org/search/publ/api
     豆瓣读书         https://book.douban.com/subject_search（中文图书/方志，可选）
+    维普检索网页      https://www.cqvip.com/search      （中文期刊题名兜底，可选）
 
 各来源默认全部关闭，由环境变量 PA_EXTRA_SOURCES 控制（见 config.py）。
 豆瓣网页可能限流或改版；失败只降级为人工核验，不能把空结果当成“图书不存在”。
@@ -14,12 +15,16 @@ Crossref 本身仍由 checks/_crossref.py 负责；这里只补 Crossref 覆盖�
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
+import subprocess
+import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 from html import unescape
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from .base import BibRecord, HttpClient, SourceError
 
@@ -199,6 +204,184 @@ class SerpApiScholar:
                          url=item.get("link"), title=item.get("title"), authors=authors,
                          year=year.group(0) if year else None, venue=venue, type="web",
                          metadata_available=False)
+
+
+# ---------------------------------------------------------------------------
+# 维普检索网页兜底（可选，用于没有 DOI、Crossref 不收录的中文期刊文献）
+# ---------------------------------------------------------------------------
+
+CQVIP_SEARCH_URL = "https://www.cqvip.com/search"
+CQVIP_BLOCKED_RE = re.compile(r"验证码|安全验证|访问过于频繁|异常访问")
+
+# 维普检索页把结果放在 window.__NUXT__ 里，且 HTML 中的题名锚点是空的，
+# 只能执行页面自带的 Nuxt 数据脚本拿到 records。这里用本机 Node 在隔离上下文里求值，
+# 只取前 10 条记录的题名/作者/期刊/年份等基础字段，不执行任何页面脚本逻辑。
+_CQVIP_NUXT_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(0, 'utf8');
+const i = html.indexOf('window.__NUXT__=');
+if (i < 0) { process.stdout.write('[]'); process.exit(0); }
+const j = html.indexOf('</script>', i);
+if (j < 0) { process.stdout.write('[]'); process.exit(0); }
+const sb = { window: {} };
+try {
+  vm.createContext(sb);
+  vm.runInContext(html.slice(i, j), sb);
+} catch (e) {
+  process.stdout.write('[]');
+  process.exit(0);
+}
+let recs = [];
+(function walk(o) {
+  if (!o || typeof o !== 'object' || recs.length) return;
+  if (o.listData && Array.isArray(o.listData.records)) { recs = o.listData.records; return; }
+  for (const k of Object.keys(o)) {
+    walk(o[k]);
+    if (recs.length) return;
+  }
+})(sb.window.__NUXT__);
+const out = recs.slice(0, 10).map((r) => ({
+  title: String(r.title || r.name || ''),
+  year: r.year || ((r.journalInfo && r.journalInfo.year) || ''),
+  authors: (r.authorInfo || []).map((a) => String(a.name || '')).filter(Boolean),
+  journal: (r.journalInfo && r.journalInfo.name) || '',
+  vol: (r.journalInfo && r.journalInfo.vol) || '',
+  issue: (r.journalInfo && r.journalInfo.num) || '',
+  begin: String(r.beginPage || ''),
+  end: String(r.endPage || ''),
+  id: String(r.id || ''),
+  doi: String(r.doi || ''),
+}));
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _web_norm(text: str) -> str:
+    """网页匹配前去掉空格、标点和全半角差异，保留中文与字母数字。"""
+    value = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return re.sub(r"[\W_]+", "", value)
+
+
+def _clean_web_title(title: str) -> str:
+    """去掉中文 APA/GB/T 题名后面可能粘连的期刊名。"""
+    return re.split(r"[.．](?=[\u4e00-\u9fff])", (title or "").strip(), maxsplit=1)[0].strip()
+
+
+def _web_number_tokens(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"\d+", unicodedata.normalize("NFKC", str(text or ""))))
+
+
+def _web_title_score(cited: str, candidate: str) -> float:
+    """题名相似度；数字不同直接拒绝，避免把改年份的编造题名匹配到真实论文。"""
+    a, b = _web_norm(cited), _web_norm(candidate)
+    if not a or not b:
+        return 0.0
+    if _web_number_tokens(cited) != _web_number_tokens(candidate):
+        return 0.0
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    if a in b or b in a:
+        ratio = max(ratio, min(len(a), len(b)) / max(len(a), len(b)))
+    return ratio
+
+
+def _extract_cqvip_records(html: str) -> list[dict]:
+    """解析维普检索页中的 Nuxt records；Node 不可用或页面改版时返回空。"""
+    if "window.__NUXT__=" not in html:
+        return []
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["node", "-e", _CQVIP_NUXT_JS],
+            input=html, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=12, **kwargs,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+class CqvipWeb:
+    """维普检索页的只读兜底（仅在 PA_EXTRA_SOURCES 含 web_search 时启用）。
+
+    只做“文献确实存在”的证据（metadata_available=False），不参与卷期页码等字段比对。
+    题名允许轻微的写法差异（例如“近10年”与“近10年来”），但数字不一致直接拒绝；
+    同时要求年份一致，并有作者或期刊/年份佐证，避免把搜索词回显或近似标题误判为真实文献。
+    """
+
+    name = "web_search"
+    base = CQVIP_SEARCH_URL
+
+    def __init__(self, http: HttpClient):
+        self.http = http
+
+    def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None,
+               venue: Optional[str] = None) -> list[BibRecord]:
+        title = _clean_web_title(title)
+        if not title:
+            return []
+        # 维普检索页默认按题名/摘要匹配，附加作者词反而经常把精确结果挤掉（实测
+        # “市场化与人际信任变迁 辛自强”返回 0 条，只用题名能命中）；作者和期刊
+        # 由下面拿到记录后再核对，不用来拼查询词。
+        query = title
+        html = self.http.get(
+            self.base, params={"k": query},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                   "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                     "Accept-Language": "zh-CN,zh;q=0.9"},
+            cache_key=f"cqvip:title:{_web_norm(title)}", as_json=False)
+        if not html:
+            return []
+        if "window.__NUXT__=" not in html and CQVIP_BLOCKED_RE.search(html):
+            raise SourceError("维普检索触发安全验证")
+
+        author_norm = _web_norm(author or "")
+        venue_norm = _web_norm(venue or "")
+        matched: list[tuple[float, dict, str]] = []
+        for item in _extract_cqvip_records(html):
+            rec_title = str(item.get("title") or "").strip()
+            score = _web_title_score(title, rec_title)
+            if score < 0.93:
+                continue
+            rec_year = str(item.get("year") or "").strip()
+            if year and rec_year and str(year) != rec_year:
+                continue
+            authors = [str(a) for a in (item.get("authors") or []) if str(a).strip()]
+            author_ok = bool(author_norm and any(author_norm in _web_norm(a) for a in authors))
+            rec_venue = str(item.get("journal") or "").strip()
+            venue_ok = bool(venue_norm and _web_norm(rec_venue)
+                            and (venue_norm in _web_norm(rec_venue) or _web_norm(rec_venue) in venue_norm))
+            # 至少要有作者或期刊佐证；两者都识别不到时仅靠题名/年份容易误伤，交给人工。
+            if not (author_ok or venue_ok):
+                continue
+            matched.append((score, item, rec_title))
+
+        records: list[BibRecord] = []
+        for _, item, rec_title in sorted(matched, key=lambda x: x[0], reverse=True)[:2]:
+            rid = str(item.get("id") or "")
+            url = f"https://www.cqvip.com/doc/journal/{rid}" if rid else None
+            authors = [str(a) for a in (item.get("authors") or []) if str(a).strip()]
+            year_val = str(item.get("year") or "").strip() or None
+            venue_val = str(item.get("journal") or "").strip() or None
+            records.append(BibRecord(
+                source=self.name, record_id=rid or (url or re.sub(r"\s+", "", rec_title)),
+                url=url, title=rec_title, authors=authors, year=year_val, venue=venue_val,
+                volume=str(item.get("vol") or "").strip() or None,
+                issue=str(item.get("issue") or "").strip() or None,
+                pages=_pages(str(item.get("begin") or "").strip() or None,
+                             str(item.get("end") or "").strip() or None),
+                doi=str(item.get("doi") or "").strip() or None,
+                type="web", metadata_available=False,
+            ))
+        return records
 
 
 # ---------------------------------------------------------------------------

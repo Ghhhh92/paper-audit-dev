@@ -636,6 +636,9 @@ def _next_looks_like_surname(text: str, pos: int) -> bool:
 
 def _split_segments(text: str) -> list[str]:
     """按 “. / ? / ! + 空格” 切分，跳过人名首字母（“K. He”）和缩写。"""
+    # 中文 APA/GB/T 常见 “标题.期刊名” 之间没有空格（如 “研究.心理科学”）；
+    # 先补一个空格再切分，否则期刊名会被粘进题名，后续检索和比对都用错词。
+    text = re.sub(r"(?<=[\u4e00-\u9fff])[.．](?=[\u4e00-\u9fff])", ". ", text or "")
     segments, start = [], 0
     for m in re.finditer(r"(\.|\?|!)\s+", text):
         end = m.start()
