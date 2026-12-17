@@ -110,6 +110,14 @@ DIAGNOSTIC_METRIC_RE = re.compile(
 # 带符号的正负值、“2-3%”这类区间、以及 “adds 3%” 这类增量，不是表格里的结果
 SIGN_BEFORE_RE = re.compile(r"[+＋±]\s*$")
 RANGE_BEFORE_RE = re.compile(r"\d\s*[-–—]\s*$")
+RANGE_AFTER_RE = re.compile(r"^\s*[-–—~～]\s*\d")
+CHANGE_FROM_BASELINE_RE = re.compile(
+    r"\b(?:decreased|increased|improved|reduced|declined|changed?|change)\b[^.;]{0,100}"
+    r"\b(?:from\s+baseline|baseline\s+to)\b[^.;]{0,100}$", re.I)
+INTERACTION_HEADER_RE = re.compile(r"\binteraction(?:\s+term)?s?\b|交互(?:作用|项)?", re.I)
+TIME_INDEX_HEADER_RE = re.compile(
+    r"^(?:months?|weeks?|years?|time(?:\s*point)?|visit|follow[- ]?up|duration|"
+    r"id|no\.?|number|n|序号|时间|月份|周|年|随访|时间点)$", re.I)
 INCREMENT_BEFORE_RE = re.compile(
     r"\b(?:adds?|added|contribut(?:es|ed)|boosts?|boosting|gains?|yields?)\s*$", re.I)
 # 表头像是百分比/比率指标时才允许与整数单元格（如 Accuracy 列写 “85”）比较
@@ -593,20 +601,20 @@ def _signed_decimal(text: str, m) -> str:
     return "-" + m.group(1)
 
 
-# 统计检验量/统计量写法：χ²=241.00、χ²值为151.033、t = 3.21、P<0.01、OR = 1.5 等不是实验结果表中的数值
+# 统计检验量/统计量写法：χ²=241.00、χ²值为151.033、t = 3.21、P<0.01、OR = 1.5、κ = 0.05 等不是实验结果表中的数值
 STATISTIC_BEFORE_RE = re.compile(
-    r"(?:χ\s*[²2]|卡方|chi(?:-|\s*)?squared?)\s*(?:值|统计量)?\s*(?:[=＝<>≤≥]|为|小于|大于)\s*$"
-    r"|\b(?:t|F|Z|r|OR|HR|RR|SE)\s*(?:值)?\s*[=＝]\s*$"
-    r"|\b[pP]\s*值?\s*(?:[=＝<>≤≥]|小于|大于|为)\s*$"
+    r"(?:χ\s*[²2]|卡方|chi(?:-|\s*)?squared?|κ|kappa)\s*(?:值|统计量)?\s*(?:[=＝<>≤≥]|为|小于|大于)\s*$"
+    r"|\b(?:t|F|Z|r|OR|HR|RR|SE)\s*(?:值)?\s*[=＝]\s*[-−–—]?\s*$"
+    r"|\b[pP](?:[-\s]?values?)?\s*(?:值)?\s*(?:[=＝<>≤≥]|小于|大于|为)\s*$"
 )
 
 
 def _is_statistic(text: str, m) -> bool:
     """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“p < 0.05”“χ²=241.00”。"""
-    after, before = text[m.end():m.end() + 24], text[max(0, m.start() - 24):m.start()]
-    return bool(re.match(r"\s*(?:confidence|CI\b|credible|置信|可信)", after, re.I)
+    after, before = text[m.end():m.end() + 32], text[max(0, m.start() - 32):m.start()]
+    return bool(re.match(r"\s*(?:confidence|CI\b|credible|limits?\s+of\s+agreement|LoA\b|置信|可信)", after, re.I)
                 or re.match(r"\s*(?:significance\s+)?level\b|^\s*significance\b", after, re.I)
-                or re.search(r"\b(?:p|P)\s*[<>=≤≥]\s*$", before)
+                or re.search(r"\b(?:p|P)(?:[-\s]?values?)?\s*[<>=≤≥]\s*$", before)
                 or STATISTIC_BEFORE_RE.search(before))
 
 
@@ -625,8 +633,11 @@ def _clause_index(pos: int, clauses: list[tuple[int, int]]) -> int:
 
 def _is_delta(text: str, m) -> bool:
     before = text[max(0, m.start() - 16):m.start()]
+    long_before = text[max(0, m.start() - 160):m.start()]
     if (DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12])
             or SIGN_BEFORE_RE.search(before) or RANGE_BEFORE_RE.search(before)
+            or RANGE_AFTER_RE.match(text[m.end():m.end() + 12])
+            or CHANGE_FROM_BASELINE_RE.search(long_before)
             or INCREMENT_BEFORE_RE.search(before)):
         return True
     # “4.5% and 7.0% respective average accuracy improvement over …”：
@@ -870,6 +881,11 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
     for table in tables:
         if not table.rows:
             continue
+        headers = [h or "" for h in table.rows[0]]
+        # 交互/调节效应表只放交互项和模型统计量，不能拿正文里的主效应 β/R² 来比
+        if any(INTERACTION_HEADER_RE.search(h) for h in headers[1:]) and not any(
+                _is_coefficient_column(h) and not INTERACTION_HEADER_RE.search(h) for h in headers[1:]):
+            continue
         rows = _method_rows(table, method, proposed)
         if not rows:
             continue
@@ -879,11 +895,18 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
         for col, name in enumerate(table.rows[0]):
             if col == 0:
                 continue
+            if TIME_INDEX_HEADER_RE.match((name or "").strip()):
+                continue
             if _column_key(name) != target and not (
                     target in COEFFICIENT_WORDS and _is_coefficient_column(name)):
                 continue
             for row in rows:
                 cell = table.rows[row][col] if col < len(table.rows[row]) else ""
+                # 相关矩阵对角线（行名和列名相同且值为 1.000）不是两个变量之间的结果
+                row_label = table.rows[row][0].strip() if table.rows[row] else ""
+                if row_label and _column_key(row_label) == _column_key(name) and re.fullmatch(
+                        r"[-−–—]?(?:1|1\.0+|1\.0*1)", cell.strip()):
+                    continue
                 # 正文写的是百分比，而表头/单元格是人数这类整数（如 “男性 1750”）：不是同一类量，不比较
                 if percent and re.fullmatch(r"[-−–—]?\d+", cell.strip()) \
                         and not _is_percent_header(name or ""):
@@ -914,6 +937,10 @@ def _implicit_matching_cells(tables, method: str, percent: bool, proposed=(), co
     all_matches = []
     for table in tables:
         if not table.rows:
+            continue
+        headers = [h or "" for h in table.rows[0]]
+        if any(INTERACTION_HEADER_RE.search(h) for h in headers[1:]) and not any(
+                _is_coefficient_column(h) and not INTERACTION_HEADER_RE.search(h) for h in headers[1:]):
             continue
         rows = _method_rows(table, method, proposed)
         if not rows:

@@ -48,6 +48,10 @@ def _parse_pdf(path: str | Path, filename: Optional[str], *, ocr: bool, tessdata
     total_start = time.perf_counter()
     _report(progress, "pymupdf_open", "PyMuPDF 调用中（打开 PDF）", 0.0)
     with pymupdf.open(path) as pdf:
+        if pdf.needs_pass:
+            raise RuntimeError(f"PDF 已加密，无法读取：{path.name}")
+        if pdf.page_count <= 0:
+            raise RuntimeError(f"PDF 没有可读取的页面（页数为 0）：{path.name}")
         dense: dict[int, list] = {}            # 矢量图形特别多的页：版面阶段读出的图形，表格检测复用
         mark = time.perf_counter()
         pages = layout.read_document(pdf, dense, ocr=ocr, tessdata=tessdata, progress=progress)

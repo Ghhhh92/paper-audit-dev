@@ -95,10 +95,10 @@ PLAIN_CHANGE_RE = re.compile(
 
 # “A total of 200 …”“200 in total”“共 200 例”
 SUM_TOTAL_PATTERNS = [
-    re.compile(r"共[^，。；]{0,8}?(?P<N>\d+)\s*(?P<unit>张|例|名|人|个|份|篇|只|项)"),
-    re.compile(r"(?:a\s+total\s+of|in\s+total\s+of|total\s+of)\s+(?P<N>\d+)", re.I),
-    re.compile(r"(?P<N>\d+)\s+in\s+total", re.I),
-    re.compile(r"(?:共|总计|合计)\s*(?P<N>\d+)"),
+    re.compile(rf"共[^，。；]{{0,8}}?(?P<N>{INT_COMMA})\s*(?P<unit>张|例|名|人|个|份|篇|只|项)"),
+    re.compile(rf"(?:a\s+total\s+of|in\s+total\s+of|total\s+of)\s+(?P<N>{INT_COMMA})", re.I),
+    re.compile(rf"(?P<N>{INT_COMMA})\s+in\s+total", re.I),
+    re.compile(rf"(?:共|总计|合计)\s*(?P<N>{INT_COMMA})"),
 ]
 # “of which …”“including …”“其中 …”
 SUM_PARTS_START_RE = re.compile(r"(?:of\s+which|including|among\s+(?:them|which)|其中|包括)", re.I)
@@ -145,7 +145,7 @@ class NumericAccuracyCheck(Check):
                 continue
             checked += 1
             computed = n / total * 100
-            if not within_rounding(computed, reported):
+            if not within_rounding(computed, reported, allow_truncation=True):
                 findings.append(self._ratio_finding(doc, s, m.group(0), Status.CONFIRMED, m.group("n"),
                                                     m.group("N"), computed, reported))
         return findings, checked
@@ -162,7 +162,7 @@ class NumericAccuracyCheck(Check):
             if n > total:
                 continue  # 部分大于总数，说明找到的“总数”不是这个比例的分母
             computed = n / total * 100
-            results.append((m, computed, within_rounding(computed, m.group("p"))))
+            results.append((m, computed, within_rounding(computed, m.group("p"), allow_truncation=True)))
         consistent = sum(1 for *_, ok in results if ok)
         findings = []
         for m, computed, ok in results:
@@ -316,8 +316,10 @@ class NumericAccuracyCheck(Check):
         unit = total_match.groupdict().get("unit")
         parts: list[tuple[str, Decimal]] = []
         parts_text = s.text[parts_start.end():]
-        for m in re.finditer(r"\d+(?:\.\d+)?", parts_text):
+        for m in re.finditer(rf"(?<![A-Za-z0-9./:])(?P<num>{INT_COMMA}(?:\.\d+)?)(?![A-Za-z0-9])", parts_text):
             raw = m.group(0)
+            if len(raw) > 1 and raw.startswith("0") and not raw.startswith("0."):
+                continue  # 前导零编号/文章号（e0348496、0348496）不是计数
             if "." in raw:
                 continue  # 小数不是计数
             if re.match(r"\s*[%％]", parts_text[m.end():]):
@@ -459,6 +461,9 @@ class NumericAccuracyCheck(Check):
                 cells = []      # (行号, 原文, 数值, 是否带百分号)
                 for row in range(1, len(table.rows)):
                     if col >= len(table.rows[row]):
+                        continue
+                    if not table.rows[row][0].strip() and any(cell.strip() for cell in table.rows[row][1:]):
+                        # 首列为空的分组/续行（如 2^10 序列长度组头），不是数据行
                         continue
                     previous = table.rows[row][col - 1].strip() if col > 0 else ""
                     if previous in {"·", "×"} or previous.endswith(("·", "×")):

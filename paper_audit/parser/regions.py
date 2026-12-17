@@ -28,6 +28,12 @@ KNOWN_HEADINGS = (
     r"abstract|introduction|related work|background|preliminaries|methods?|methodology|materials and methods|"
     r"experiments?|experimental results|results?|discussion|conclusions?|acknowledge?ments?|references|"
     r"bibliography|appendix|"
+    r"resumen|resumo|introducci[oó]n|introdu[cç][aã]o|introdu[cç][ií]o|metodolog[ií]a|m[eé]tod[oa]s?|"
+    r"resultados?|discusi[oó]n|discuss[aã]o|conclus(?:i[oó]n|iones|oes|ões|aos)|consideraciones|"
+    r"literaturverzeichnis|einleitung|methodik|ergebnisse|diskussion|schlussfolgerung|"
+    r"introduction|m[eé]thodes?|r[eé]sultats?|discussion|conclusion|"
+    r"περίληψη|εισαγωγή|μεθοδολογία|αποτελέσματα|συζήτηση|συμπεράσματα|"
+    r"johdanto|menetelmät|tulokset|keskustelu|johtopäätökset|"
     r"摘要|引言|前言|绪论|概述|相关工作|研究现状|方法|研究方法|材料与方法|资料与方法|对象与方法|实验|实验结果|"
     r"结果|讨论|结果与讨论|结论|结语|结束语|总结|展望|总结与展望|结论与展望|致谢|参考文献|附录"
 )
@@ -57,12 +63,26 @@ COVER_WORDS_RE = re.compile(r"(?:毕业|学位|硕士|博士|本科|研究生)(?
 # 中文 “摘要” 后面常直接接正文（标签用黑体区分，没有冒号）
 ABSTRACT_RE = re.compile(r"^(?:abstract(?=$|[\s:：.—-])|摘\s*要)\s*[:：.—-]?\s*", re.I)
 KEYWORDS_RE = re.compile(r"^(?:关\s*键\s*[词字]|key\s*words?|index\s+terms)\s*[:：]?", re.I)
-# “7 | References”（PLOS 版式的竖线分隔）、“参考文献:”
-REFERENCES_RE = re.compile(r"^(?:\d{1,2}\s*[.|｜]?\s*)?(?:references|bibliography|参考文献)\s*[:：]?$", re.I)
+# “7 | References”（PLOS 版式的竖线分隔）、“参考文献:”，以及西语/葡语/法语/德语/希腊语/芬兰语等常见写法
+REFERENCE_TERMS = (
+    r"references?|bibliography|"
+    r"referencias?(?:\s+bibliogr[aá]ficas?)?|refer[eê]ncias?(?:\s+bibliogr[aá]ficas?)?|"
+    r"r[eé]f[eé]rences?(?:\s+bibliographiques?)?|refer[eè]ncies?|"
+    r"bibliograf[ií]as?|bibliografias?|bibliografi[eë]n?|"
+    r"literatur(?:verzeichnis)?|literature|l[aä]hteet|viitteet|litteraturlista|"
+    r"riferimenti(?:\s+bibliografici)?|βιβλιογραφία|αναφορές|"
+    r"список\s+литературы|литература|参考文献|參考文獻|"
+    r"daftar\s+pustaka|kaynak[cç]a|piśmiennictwo"
+)
+REFERENCES_RE = re.compile(
+    rf"^(?:\d{{1,2}}\s*[.|｜]?\s*)?(?:{REFERENCE_TERMS})\s*[:：]?$", re.I)
 # 参考文献之后可能还有附录、致谢等，遇到这些标题就离开参考文献区
 AFTER_REFERENCES_RE = re.compile(r"^(?:[\d.]+\s*)?(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
                                  r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
-                                 r"appendix|acknowledg|supplementary|about the authors?|authors?\s*biograph|biograph)",
+                                 r"appendix|appendices|acknowledg|supplementary|about the authors?|authors?\s*biograph|biograph|"
+                                 r"ap[eé]ndices?|anexos?|agradecimientos?|agradecimentos?|"
+                                 r"παράρτημα|ευχαριστίες|liite|kiitokset|"
+                                 r"anhang|danksagung|annexe|remerciements)",
                                  re.I)
 # 其中属于文末附属内容（不是正文）的
 BACK_MATTER_RE = re.compile(r"^(?:[\d.]+\s*)?(?:作者简介|作者介绍|通讯作者简介|个人简历|作者简历|攻读|在学期间|"
@@ -135,8 +155,23 @@ def _cn_sentence_after_label(rest: str) -> bool:
     return bool(CN_VERB_NEAR_START_RE.match(rest)) and bool(re.search(r"[，,。；;]", rest))
 
 
+CAPTION_LINE_NUMBER_RE = re.compile(
+    rf"^\d{{1,3}}\s+(?=(?:S\d+\s+)?(?:Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.|图|表))")
+CAPTION_DECORATION_RE = re.compile(r"^[\s◂◃▸▹►◄◀▶■□▪▫●○◆◇★☆※•·†‡*]+")
+
+
+def _strip_caption_line_number(text: str) -> str:
+    """去掉图注/表注前的装饰符号和期刊校样行号（“◂Fig. 1”“324 Figure 4. …”）。"""
+    text = text.strip()
+    for _ in range(2):
+        text = CAPTION_DECORATION_RE.sub("", text)
+        text = CAPTION_LINE_NUMBER_RE.sub("", text)
+    return text.strip()
+
+
 def match_caption(text: str) -> Optional[tuple[str, str]]:
     """判断一行是否为图注或表注的开头，返回 ("figure" | "table", 编号)。"""
+    text = _strip_caption_line_number(text)
     m = PLOS_CAPTION_RE.match(text)
     if m:
         kind = "table" if m.group("kind").lower().startswith("tab") else "figure"
@@ -188,6 +223,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
     """标注每行的 kind 和 section，返回题名。page_heights（页号 → 页高）用于识别页脚注释。"""
     region, section = "front", ""
     caption_block = keyword_block = meta_block = -1
+    caption_styles: dict[int, list[tuple[float, float, float]]] = {}   # 页 → 图注字号/横向范围，用于接续跨栏图注
     refs_sizes: list[float] = []
     last_ref_number = 0                       # 最近一条 “[n]” 参考文献的编号
     previous_line: Optional[Line] = None      # 上一行（判断居中的图注末行）
@@ -227,9 +263,11 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
         if ln.block == caption_block \
                 or (match_caption(text) and (first_in_block or size_break or _after_figure_text(lines, ln))) \
                 or _centered_caption_tail(previous_line, ln) \
-                or _caption_continuation(previous_line, ln, page_heights):
-            caption_block = ln.block          # 图注常跨多行，同一块的后续行也算图注
+                or _caption_continuation(previous_line, ln, page_heights) \
+                or _caption_column_continuation(ln, text, lines, caption_styles):
+            caption_block = ln.block          # 图注常跨多行、跨栏，同一块的后续行也算图注
             ln.kind, ln.section = "caption", section
+            caption_styles.setdefault(ln.page, []).append((ln.size or 0, ln.bbox[0], ln.bbox[2]))
             previous_line = ln
             continue
         previous_line = ln
@@ -322,7 +360,7 @@ def _caption_continuation(previous: Optional[Line], ln: Line,
     if previous.page == ln.page:
         height = max(min(previous.bbox[3] - previous.bbox[1], ln.bbox[3] - ln.bbox[1]), 1)
         gap = ln.bbox[1] - previous.bbox[3]
-        return -1 <= gap <= 0.75 * height
+        return -0.35 * height <= gap <= 0.75 * height
     if ln.page == previous.page + 1 and page_heights:
         prev_h, cur_h = page_heights.get(previous.page), page_heights.get(ln.page)
         if not prev_h or not cur_h:
@@ -330,6 +368,34 @@ def _caption_continuation(previous: Optional[Line], ln: Line,
         return (prev_h - previous.bbox[3] <= 0.15 * prev_h
                 and ln.bbox[1] <= 0.15 * cur_h)
     return False
+
+
+def _caption_column_continuation(ln: Line, text: str, lines: list[Line],
+                                 caption_styles: dict[int, list[tuple[float, float, float]]]) -> bool:
+    """双栏排版的长图注：左栏图注写到栏末，续文从右栏顶部继续（小字号图注与正文不同）。"""
+    styles = caption_styles.get(ln.page) or []
+    if not styles or not text or KNOWN_HEADING_RE.match(compact(text)):
+        return False
+    size, x0, x1 = ln.size or 0, ln.bbox[0], ln.bbox[2]
+    width = x1 - x0
+    matching = [(sz, a, b) for sz, a, b in styles
+                if abs((sz or 0) - size) <= 0.35 and abs((b - a) - width) <= max(6.0, 0.2 * width)]
+    if not matching:
+        return False
+    # 和已经出现的图注在不同栏（横向不重叠）
+    if not any(x1 <= a + 2 or x0 >= b - 2 for _, a, b in matching):
+        return False
+    # 续文所在栏上方不能已有正文（图内文字除外）
+    for other in lines:
+        if other is ln or other.page != ln.page or other.kind not in ("body", "abstract", "caption", "references", "heading"):
+            continue
+        if other.bbox[1] >= ln.bbox[1]:
+            continue
+        if len(other.text.strip()) < 30 or not re.search(r"[,.;:，。；：]", other.text):
+            continue
+        if min(other.bbox[2], x1) - max(other.bbox[0], x0) > 20:
+            return False
+    return True
 
 
 def _after_figure_text(lines: list[Line], ln: Line) -> bool:

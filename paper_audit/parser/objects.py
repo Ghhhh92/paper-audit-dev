@@ -21,14 +21,21 @@ from .table_structure import PageChar, read_page_chars, rebuild_table_grid
 from .text import has_cjk, join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-zA-Z])\s*[)）]")
-# 分组子图：“(H, I)”“(G, H)”
-SUBFIGURE_GROUP_RE = re.compile(r"[(（]\s*([a-zA-Z](?:\s*,\s*[a-zA-Z])+)\s*[)）]")
-# 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”
-SUBFIGURE_RANGE_RE = re.compile(r"[(（]\s*([a-zA-Z])\s*[)）]?\s*[-–—~～至]\s*[(（]?\s*([a-zA-Z])\s*[)）]")
+# 分组子图：“(H, I)”“(G, H)”“(C and D)”“(A & B)”
+SUBFIGURE_GROUP_RE = re.compile(r"[(（]\s*([a-zA-Z](?:\s*(?:,|and|&)\s*[a-zA-Z])+)\s*[)）]", re.I)
+# 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”“a–c”“From a–h”（不要求括号和第二个字母用括号括起来）
+SUBFIGURE_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])[（(]?\s*([a-zA-Z])\s*[)）]?\s*[-–—~～至]\s*[（(]?\s*([a-zA-Z])\s*[)）]?(?![A-Za-z0-9])"
+)
 # PLOS 图注写法：“a, c Immunofluorescence…” “b, d Immune cells…”（分句开头、逗号分隔的一组子图标签）
-SUBFIGURE_LIST_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z](?:\s*,\s*[a-z])+)\s+(?=[A-Z0-9])")
-# PLOS 单子图写法：“a Kaplan-Meier curve…”“g GSEA enrichment plots…”（分句开头的小写字母 + 大写说明）
-SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z][A-Za-z\-])")
+SUBFIGURE_LIST_RE = re.compile(
+    r"(?:^|[.;:！？。；：]\s*)([a-z](?:\s*,\s*[a-z])+)\s*\.?\s+(?=[A-Z0-9])")
+# PLOS/Nature 单子图写法：“a Kaplan-Meier curve…”“g GSEA enrichment plots…”“b A summary…”（分句开头的小写字母 + 大写说明）
+SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z0-9])")
+# 大写句首写法：“C. Measured doubling times. D. Cell cycle distribution…”
+SUBFIGURE_UPPER_PERIOD_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([A-Z])\.\s+(?=[A-Z0-9])")
+# 提取丢左括号的子图标签：“VLDL B) triglyceride…”“C) 8305C” → B / C
+SUBFIGURE_CLOSE_PAREN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z])\)\s+(?=[A-Za-z0-9])")
 EQUATION_LABEL_RE = re.compile(r"[(（]\s*(\d{1,3}(?:[.\-]\d{1,3})?)\s*[)）]\s*$")
 
 class PageTables(dict):
@@ -336,6 +343,27 @@ def _inside(box: BBox, region: BBox, tolerance: float = 2.0) -> bool:
 # 图、表、公式对象
 # ---------------------------------------------------------------------------
 
+def _same_column(a: Line, b: Line) -> bool:
+    return min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0]) > 20
+
+
+def _attach_orphan_caption(groups: list[list[Line]], ln: Line, allow_single_fallback: bool = True) -> bool:
+    """把没有图注开头的续行接回同页同一排的图注组（双栏排版的长图注常跨到另一栏顶部）。"""
+    candidates = [g for g in groups if g and g[0].page == ln.page and match_caption(g[0].text)]
+    if not candidates:
+        return False
+    # 优先：横向与续行分属两栏，且组里有一行与续行在同一高度（图注起始行）
+    for group in reversed(candidates):
+        if any(not _same_column(other, ln) and abs(other.bbox[1] - ln.bbox[1]) <= 20 for other in group):
+            group.append(ln)
+            return True
+    # 同页只有一个图注组时直接接上（单栏跨块续行）
+    if allow_single_fallback and len(candidates) == 1:
+        candidates[0].append(ln)
+        return True
+    return False
+
+
 def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Equation]]:
     figures: list[Figure] = []
     tables: list[Table] = []
@@ -354,6 +382,17 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
             # 并排的两个图注会分进同一块，或紧挨着出现：遇到新的图注开头就拆开
             groups.append(current)
             current = []
+        if not hit:
+            # 跨栏图注续行可能被栏间正文/其他图注隔开：按同页、同一排高度接回对应图注组
+            if current and _same_column(current[0], ln):
+                current.append(ln)
+            elif _attach_orphan_caption(groups, ln, allow_single_fallback=False):
+                continue
+            elif current:
+                current.append(ln)
+            else:
+                _attach_orphan_caption(groups, ln, allow_single_fallback=True)
+            continue
         current.append(ln)
     if current:
         groups.append(current)
@@ -383,7 +422,8 @@ def _subfigure_labels(caption: str) -> list[str]:
     """从图注里读取子图标签，只保留从 a 开始的连续字母。"""
     letters = {m.group(1).lower() for m in SUBFIGURE_RE.finditer(caption)}
     for m in SUBFIGURE_GROUP_RE.finditer(caption):
-        letters |= {part.strip().lower() for part in m.group(1).split(",") if part.strip()}
+        letters |= {part.strip().lower() for part in re.split(r"\s*(?:,|and|&)\s*", m.group(1), flags=re.I)
+                    if part.strip()}
     for m in SUBFIGURE_RANGE_RE.finditer(caption):
         a, b = m.group(1).lower(), m.group(2).lower()
         if a < b and ord(b) - ord(a) <= 12:
@@ -391,6 +431,10 @@ def _subfigure_labels(caption: str) -> list[str]:
     for m in SUBFIGURE_LIST_RE.finditer(caption):
         letters |= {part.strip().lower() for part in m.group(1).split(",") if part.strip()}
     for m in SUBFIGURE_SINGLE_RE.finditer(caption):
+        letters.add(m.group(1).lower())
+    for m in SUBFIGURE_UPPER_PERIOD_RE.finditer(caption):
+        letters.add(m.group(1).lower())
+    for m in SUBFIGURE_CLOSE_PAREN_RE.finditer(caption):
         letters.add(m.group(1).lower())
     letters = sorted(letters)
     result: list[str] = []

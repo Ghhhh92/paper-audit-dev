@@ -782,6 +782,16 @@ def split_authors(text: str) -> list[str]:
     text = re.sub(r"\s*&\s*", ", ", text)
     # “..., and Last”“A and B”统一成逗号分隔，但不动 “Sand” 这类单词内部的 and
     text = re.sub(r",?\s+\band\b\s+", ", ", text, flags=re.I).strip(" ,，;；")
+    # MDPI/ACS 等格式用分号分隔作者，作者内部用逗号（"Kaim, U.; Labus, K."）：
+    # 必须在按逗号拆之前按分号拆，否则姓和名缩写会被当成两位作者。
+    if re.search(r"[;；]", text):
+        out = []
+        for part in re.split(r"[;；]", text):
+            value = re.sub(r"^(?:,|and|&)\s*", "", part.strip(), flags=re.I).strip(" ,，")
+            value = _strip_terminal_dot(value)
+            if value:
+                out.append(value)
+        return out
     if has_cjk(text):
         parts = re.split(r"[,，、;；]", text)
         return [_strip_terminal_dot(p.strip()) for p in parts if p.strip()]

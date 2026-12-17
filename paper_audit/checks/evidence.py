@@ -62,6 +62,9 @@ def label_pattern(label: str, roman: bool = False) -> str:
 def is_caption_text(text: str, kind: str, label: str) -> bool:
     """这行文字是不是这个图、表的图注、表注开头：“Figure 4: …”“Fig. 4. …”“TABLE IV …”“图4 …”“表 9 …”。"""
     text = text.strip()
+    hit = match_caption(text)
+    if hit and hit[0] == kind and canonical_label(hit[1]) == canonical_label(label):
+        return True
     number = label_pattern(label, roman=kind == "table")
     if text.startswith(("图", "表")):
         # 与解析器共用同一套图注判定；否则“表8六县驿铺地名…”会被解析器漏掉、

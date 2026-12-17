@@ -240,7 +240,13 @@ class NumberingCheck(Check):
                 if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
                     reported_sub.add((m.label, letter))
                     status = Status.CONFIRMED
-                    message = f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。"
+                    if len(fig.subfigures) == 1:
+                        listed = fig.subfigures[0]
+                    elif all(ord(b) - ord(a) == 1 for a, b in zip(fig.subfigures, fig.subfigures[1:])):
+                        listed = f"{fig.subfigures[0]}–{fig.subfigures[-1]}"
+                    else:
+                        listed = "、".join(fig.subfigures)
+                    message = f"图注中列出的子图为 {listed}。"
                     proof = evidence.subfigure_line(doc, fig.location.page, letter)
                     if proof is not None:
                         status = Status.NOT_ASSESSABLE
@@ -457,6 +463,13 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
         if _refers_to_other_source(text, end):
             pos = end                  # “Fig. 7 in [17]”：引用的是另一篇文献里的图，不是本文的图
             continue
+        if prefix.start() == 0 and text[end:end + 1] == ")":
+            pos = end                  # 页首页尾被截断的“Fig. 25).”残句，前缀“Supplementary (”在上一页/上一栏丢失
+            continue
+        if re.match(r"\s*\)[.,;]?\s*$", text[end:]) \
+                and re.search(r"(?<!\w)\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?){2,}", text[max(0, prefix.start() - 80):prefix.start()]):
+            pos = end                  # 图内坐标/刻度的数字串和正文残行粘连成句（“generations 0 100 100 220 0 … Fig. 25).”）
+            continue
         if re.match(r"(?:\s+[-+]?\d+(?:\.\d+)?%?){2,}", text[end:end + 40]):
             pos = end                     # “Table 81.4 51.3 73.68 …”：表格数据行（类别名 Table 后面是数值），不是提及
             continue
@@ -609,8 +622,11 @@ SUPPLEMENT_BEFORE_RE = re.compile(r"(?:Supplementa(?:ry|l)|Suppl\.|Supporting(?:
 
 
 def _refers_to_other_source(text: str, end: int) -> bool:
-    """“Fig. 7 in [17]”“Table 2 in 17”：正文说这是被引文献里的图/表，不是本文图表。"""
-    return bool(re.match(r"\s+(?:in|of)\s+\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", text[end:]))
+    """“Fig. 7 in [17]”“Table 2 in 17”“following Fig. 8(c) in ref. 23”：正文说这是被引文献里的图/表，不是本文图表。"""
+    tail = text[end:end + 120]
+    if re.match(r"\s+(?:in|of)\s+\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", tail):
+        return True
+    return bool(re.search(r"\b(?:in|of)\s+(?:ref(?:erence)?\.?)\s*\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", tail, re.I))
 
 
 def _in_citation(text: str, pos: int) -> bool:
@@ -681,8 +697,10 @@ def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
     if "-" not in m.label or m.label in known or any("-" in k for k in known):
         return [m]
     a, b = m.label.split("-", 1)
-    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?)\s", m.raw)       # “Tables 6-30 exhibit …”
-    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= (60 if plural else 20):
+    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?|图|表)\s", m.raw)       # “Tables 6-30 exhibit …”
+    if not plural:
+        return [m]          # 单数 “Table 14-25” 更像一个异常编号/排版错误，不展开成十几个不存在的表
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 60:
         return [m]
     return [_Mention(m.kind, str(n), [], m.raw, m.sentence) for n in range(int(a), int(b) + 1)]
 

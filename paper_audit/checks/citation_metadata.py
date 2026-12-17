@@ -57,8 +57,10 @@ GENERIC_VENUE_RE = re.compile(
     r"openreview|research square)\b", re.I)
 ORG_AUTHOR_RE = re.compile(
     r"\b(?:university|institute|institution|college|school|department|center|centre|laborator(?:y|ies)|"
+    r"panel|authority|administration|commission|board|council|office|task\s+force|working\s+group|"
     r"network|consortium|collaboration|group|team|committee|society|association|organization|organisation|"
     r"studies|workshop|foundation|hospital|agency|government|ministry|bureau|company|corp|inc|ltd|"
+    r"efsa|cope|publication\s+ethics|"
     r"openai|google|microsoft|meta|facebook|deepmind|anthropic)\b", re.I)
 
 
@@ -144,7 +146,7 @@ class CitationMetadataCheck(Check):
         cross_language = _has_cjk(ref.title) and not any(_has_cjk(t) for t in _titles(record))
         best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
         if ref.title and rec_title and not cross_language and best_title < 0.85 \
-                and not _same_work(ref, record):
+                and not _same_work(ref, record) and not _raw_supports_title(ref, record):
             # 同一篇文献的副标题/英文译名会让整串相似度变低，不能据此报题名不一致
             diffs.append(("题名", ref.title, rec_title, "major"))
 
@@ -155,7 +157,8 @@ class CitationMetadataCheck(Check):
                                 and _venue_compatible(ref, record, rec_venue))
         rec_year = _year(record)
         record_years = _record_years(record)
-        if ref.year and rec_year and not _year_matches(ref.year, record):
+        if ref.year and rec_year and not _year_matches(ref.year, record) \
+                and not _is_web_reference(ref):
             gap = _min_year_gap(ref.year, record_years)
             gap = 99 if gap is None else gap
             rec_display = rec_year if len(record_years) <= 1 else " / ".join(record_years)
@@ -164,7 +167,8 @@ class CitationMetadataCheck(Check):
                     _is_preprint_venue(ref.venue) or _is_preprint_venue(rec_venue))):
                 diffs.append(("年份", ref.year, rec_display, "minor" if gap <= 2 else "major"))
 
-        if ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue):
+        if ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue) \
+                and not _is_web_reference(ref):
             if not venue_compatible:
                 diffs.append(("发表来源", ref.venue, rec_venue, "minor"))
 
@@ -172,7 +176,8 @@ class CitationMetadataCheck(Check):
         rec_pages = str(record.get("page") or "").strip()
         # IEEE 早期访问记录常写 “1–5”“1–11”，论文正式发表后是文章编号（4023405）
         # 或正式页码（1505–1509），两者不可比，不能据此报引用错误
-        if cited_pages and rec_pages and not _early_access_pages(rec_pages):
+        if cited_pages and rec_pages and not _early_access_pages(rec_pages) \
+                and not _is_web_reference(ref):
             cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)
             if cited_start is not None and rec_start is not None:
                 gap = abs(cited_start - rec_start)
@@ -209,7 +214,9 @@ class CitationMetadataCheck(Check):
         same = _surnames_equivalent(cited_first, rec_authors[0]) or (
             _is_org_author(rec_authors[0])
             and any(_surnames_equivalent(cited_first, author) for author in rec_authors[1:]))
-        if comparable and not same:
+        # 文中第一作者是团体作者（EFSA Panel、COPE Council 等）时，外部记录可能用个人作者或另一机构名，
+        # 不能把机构名与个人姓氏的差异当成第一作者错误
+        if comparable and not same and not _is_org_author(ref.authors[0]):
             diffs.append(("第一作者", cited_first, rec_authors[0], "major"))
 
         # 人数比对的前置守卫
@@ -222,6 +229,8 @@ class CitationMetadataCheck(Check):
 
         cited_surnames = [_surname(a) for a in ref.authors if not _is_org_author(a)]
         cited_surnames = [s for s in cited_surnames if s]
+        if not cited_surnames or any(_is_org_author(a) for a in rec_authors):
+            return diffs                      # 团体作者无法按人数比对
         if not _same_language(cited_surnames, rec_authors):
             return diffs                      # 中文姓名与拼音记录无法逐位比较
 
@@ -257,6 +266,24 @@ def _container_title(record: dict) -> str:
 
 
 PREPRINT_VENUE_RE = re.compile(r"\b(?:arxiv|corr|biorxiv|medrxiv|ssrn|preprint)\b", re.I)
+
+
+def _is_web_reference(ref) -> bool:
+    """网页/在线指南类文献：没有固定卷期页码，年份也常随页面更新，不用严格按期刊元数据比对。"""
+    raw = ref.raw or ""
+    return bool(re.search(r"https?://|\b(?:available|retrieved|accessed)\s+(?:from|at)\b", raw, re.I))
+
+
+def _raw_supports_title(ref, record: dict) -> bool:
+    """解析器把题名截成副标题或误取期刊名时，原文 raw 中若完整包含外部记录题名，就不报题名不一致。"""
+    raw = _normalize(getattr(ref, "raw", "") or "")
+    if len(raw) < 12:
+        return False
+    for title in _titles(record):
+        candidate = _normalize(title)
+        if len(candidate) >= 12 and candidate in raw:
+            return True
+    return False
 
 
 def _is_preprint_venue(venue: str) -> bool:
