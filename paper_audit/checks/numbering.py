@@ -12,6 +12,8 @@
     table_not_mentioned       提示      一般       表在正文中没有被提及
 
 中文支持：复合词（视图/代表/方式）不当作编号前缀；支持“图2、3”“图1(a)和(b)”等并列写法。
+PLOS 版式支持：补充材料“S1 Fig”“S2 Table”、括号别名“Table 3 (S1 Table)”、分组子图“(G, H)”；
+带定位说明的引用“[22, Section 5.1]”视为正文引用；引用括号内的“Table 2”和“Fig. 7 in 17”不算本文图表提及。
 """
 
 from __future__ import annotations
@@ -34,6 +36,10 @@ PREFIX_RE = re.compile(
     r"(?P<cn_fig>图)|(?P<cn_tab>表)|(?P<cn_eq>公式|式)",
     re.I,
 )
+# PLOS 版式的补充材料编号：“S1 Fig”“S2 Table”（S 编号在 Fig/Table 前面）
+PLOS_PREFIX_RE = re.compile(r"(?P<label>S\d+)\s+(?P<marker>Figs?\.?|Figures?|Tables?|Tab\.)(?![A-Za-z])", re.I)
+# “Table 3 (S1 Table)”：正文用表号 3 标注，括号里给出补充材料编号 S1
+PLOS_ALIAS_RE = re.compile(r"\s*[(（]\s*(?P<label>S\d+)\s+(?P<marker>Fig(?:ure)?s?|Tables?|Tab\.)\b", re.I)
 # “视图/代表/方式”这类复合词里的 图/表/式 不是编号前缀（只列会出现在前面的字）
 COMPOUND_PREFIXES = {
     "图": set("视地试意企构草蓝截制绘版拼"),
@@ -137,7 +143,8 @@ class NumberingCheck(Check):
         姓氏或年份解析不出来的条目不判断；全文一处都对不上时（多半是解析问题）整体不判断。
         """
         text = _fold(" ".join([s.text for s in doc.sentences] +
-                              [ln.text for ln in doc.lines() if ln.kind in ("body", "abstract", "caption", "table", "footnote")]))
+                              [ln.text for ln in doc.lines()
+                               if ln.kind in ("body", "abstract", "caption", "table", "footnote", "front")]))
         # 行末断词的姓氏：“(Grish- man and Sundheim 1996)”“(Hernandez- Garcia & Sutton, 2019)”（复合姓保留连字符）
         text += " " + re.sub(r"([a-z])-\s+([a-z])", r"\1\2", text, flags=re.I) \
             + " " + re.sub(r"([a-z])-\s+([a-z])", r"\1-\2", text, flags=re.I)
@@ -402,6 +409,15 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
     pos = 0
     while True:
         prefix = PREFIX_RE.search(text, pos)
+        plos = PLOS_PREFIX_RE.search(text, pos)
+        if plos and (prefix is None or plos.start() < prefix.start()):
+            kind = "table" if plos.group("marker").lower().startswith("tab") else "figure"
+            if not _in_citation(text, plos.start()) \
+                    and not _refers_to_other_source(text, plos.end()):
+                out.append(_ParsedMention(kind, canonical_label(plos.group("label")), [],
+                                          text[plos.start():plos.end()]))
+            pos = plos.end()
+            continue
         if not prefix:
             break
         kind, chinese, marker = _prefix_info(prefix)
@@ -432,6 +448,15 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
 
         run_start = len(out)
         label, subs, end = first
+        alias = PLOS_ALIAS_RE.match(text[end:])
+        if alias:
+            alias_kind = "table" if alias.group("marker").lower().startswith("tab") else "figure"
+            if alias_kind == kind:
+                label = alias.group("label")
+                end += alias.end()
+        if _refers_to_other_source(text, end):
+            pos = end                  # “Fig. 7 in [17]”：引用的是另一篇文献里的图，不是本文的图
+            continue
         if re.match(r"(?:\s+[-+]?\d+(?:\.\d+)?%?){2,}", text[end:end + 40]):
             pos = end                     # “Table 81.4 51.3 73.68 …”：表格数据行（类别名 Table 后面是数值），不是提及
             continue
@@ -447,6 +472,26 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
                     out[-1].subfigures.append(sub.group(1).lower())
                     end = sub.end()
                     continue
+            # “Fig 3B and S8 Table”：并列项带自己的类型/前缀时按它自己的类型解析，不能沿用前面的图
+            next_plos = PLOS_PREFIX_RE.match(text, next_pos)
+            if next_plos:
+                kind2 = "table" if next_plos.group("marker").lower().startswith("tab") else "figure"
+                out.append(_ParsedMention(kind2, canonical_label(next_plos.group("label")), [],
+                                          text[prefix.start():next_plos.end()]))
+                end = next_plos.end()
+                continue
+            next_prefix = PREFIX_RE.match(text, next_pos)
+            if next_prefix:
+                kind2, chinese2, _ = _prefix_info(next_prefix)
+                if kind2 not in ("figure", "table"):
+                    break
+                first2 = _parse_label(text, next_prefix.end(), kind2)
+                if first2 is None:
+                    break
+                label2, subs2, end2 = first2
+                out.append(_ParsedMention(kind2, canonical_label(label2), subs2, text[prefix.start():end2]))
+                end = end2
+                continue
             nxt = _parse_label(text, next_pos, kind)
             if nxt is None:
                 break
@@ -563,12 +608,26 @@ SUPPLEMENT_BEFORE_RE = re.compile(r"(?:Supplementa(?:ry|l)|Suppl\.|Supporting(?:
                                   r"Online|SI|补充材料|补充|附录|电子附件)\s*(?:[(（]?\s*)$", re.I)
 
 
+def _refers_to_other_source(text: str, end: int) -> bool:
+    """“Fig. 7 in [17]”“Table 2 in 17”：正文说这是被引文献里的图/表，不是本文图表。"""
+    return bool(re.match(r"\s+(?:in|of)\s+\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", text[end:]))
+
+
 def _in_citation(text: str, pos: int) -> bool:
-    """提及位于引用括号内、跟在文献编号或著者年份之后：“[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”。"""
-    before = text[max(0, pos - 80):pos]
-    if re.search(r"\[\s*\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\s*[,;]\s*(?:see\s+)?$", before, re.I):
+    """提及位于引用括号内、跟在文献编号或著者年份之后：“[9, Table 6b]”“[21, Section 4, Table 2]”
+    “(Smith et al., 2020, Fig. 3)”。"""
+    before = text[max(0, pos - 120):pos]
+    if re.search(r"\([^()]*\b(?:19|20)\d{2}[a-z]?\s*[,;]\s*(?:see\s+)?$", before):
         return True
-    return bool(re.search(r"\([^()]*\b(?:19|20)\d{2}[a-z]?\s*[,;]\s*(?:see\s+)?$", before))
+    last_open = text.rfind("[", 0, pos)
+    if last_open < 0 or text.rfind("]", 0, pos) > last_open:
+        return False
+    close = text.find("]", pos)
+    if close < 0:
+        return False
+    inner = text[last_open + 1:pos]
+    # 引用括号里先出现文献编号，后面还可以跟 “Section 4,”“see” 等定位说明
+    return bool(re.match(r"^\s*\d{1,3}(?:\s*[,–\-—]\s*\d{1,3})*(?:\s*[,;]\s*[^\[\]]*)?$", inner))
 
 
 def _parse_label(text: str, pos: int, kind: str) -> tuple[str, list[str], int] | None:

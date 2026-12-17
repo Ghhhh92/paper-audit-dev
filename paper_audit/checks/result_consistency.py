@@ -15,7 +15,8 @@
 - 单元格支持 “47 (27.98%)” 这类百分比（n;%）；
 - 带符号小数（如回归系数 β = –0.223）按正负号比较；相对提升/增量/区间/诊断特异度等不会拿去和表格绝对值比较；
 - 同一行名在表里出现多次且值不同（如两行 CLIP）时放弃比较，避免误报；
-- 未被解析器识别的表格碎片行（数字很多、几乎没有逗号）不当作正文结果句。
+- 未被解析器识别的表格碎片行（数字很多、几乎没有逗号）不当作正文结果句；
+- 统计检验量（χ²值、t/F/Z/r 值、P 值等）不拿去和表格结果比较；正文百分比与“人数”类整数单元格不比较。
 """
 
 from __future__ import annotations
@@ -105,6 +106,10 @@ SIGN_BEFORE_RE = re.compile(r"[+＋±]\s*$")
 RANGE_BEFORE_RE = re.compile(r"\d\s*[-–—]\s*$")
 INCREMENT_BEFORE_RE = re.compile(
     r"\b(?:adds?|added|contribut(?:es|ed)|boosts?|boosting|gains?|yields?)\s*$", re.I)
+# 表头像是百分比/比率指标时才允许与整数单元格（如 Accuracy 列写 “85”）比较
+PERCENT_HEADER_RE = re.compile(
+    r"%|％|率|比|占比|成分|percent|percentage|rate|ratio|proportion|share|fraction|"
+    r"accuracy|precision|recall|score|f1|auc|sensitivity|specificity", re.I)
 
 
 @register
@@ -146,7 +151,9 @@ class ResultConsistencyCheck(Check):
                 shown = raw + ("%" if m.group(0).rstrip().endswith("%") else "")
                 percent = shown.endswith("%")
                 column = alias_map.get(column.lower(), column)
-                matches = _matching_cells(scope, method, column, proposed, percent=percent)
+                context_before = s.text[max(0, m.start() - 160):m.start()]
+                matches = _matching_cells(scope, method, column, proposed, percent=percent,
+                                          context_before=context_before)
                 if len(matches) != 1:
                     continue
                 claims += 1
@@ -519,11 +526,20 @@ def _signed_decimal(text: str, m) -> str:
     return "-" + m.group(1)
 
 
+# 统计检验量/统计量写法：χ²=241.00、χ²值为151.033、t = 3.21、P<0.01、OR = 1.5 等不是实验结果表中的数值
+STATISTIC_BEFORE_RE = re.compile(
+    r"(?:χ\s*[²2]|卡方|chi(?:-|\s*)?squared?)\s*(?:值|统计量)?\s*(?:[=＝<>≤≥]|为|小于|大于)\s*$"
+    r"|\b(?:t|F|Z|r|OR|HR|RR|SE)\s*(?:值)?\s*[=＝]\s*$"
+    r"|\b[pP]\s*值?\s*(?:[=＝<>≤≥]|小于|大于|为)\s*$"
+)
+
+
 def _is_statistic(text: str, m) -> bool:
-    """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“95%置信区间”“p < 0.05”。"""
-    after, before = text[m.end():m.end() + 14], text[max(0, m.start() - 6):m.start()]
+    """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“p < 0.05”“χ²=241.00”。"""
+    after, before = text[m.end():m.end() + 14], text[max(0, m.start() - 20):m.start()]
     return bool(re.match(r"\s*(?:confidence|CI\b|credible|置信|可信)", after, re.I)
-                or re.search(r"\b[pP]\s*[<>=≤≥]\s*$", before))
+                or re.search(r"\b[pP]\s*[<>=≤≥]\s*$", before)
+                or STATISTIC_BEFORE_RE.search(before))
 
 
 def _clauses(text: str) -> list[tuple[int, int]]:
@@ -665,7 +681,65 @@ def _cell_claim_value(cell: str, percent: bool) -> str | None:
     return None
 
 
-def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool = False):
+SUBGROUP_HEADER_RE = re.compile(
+    r"\b(?:gender|sex|group|cohort|subgroup|category|arm)\b|性别|组别|分组", re.I)
+
+
+def _method_rows(table, method: str, proposed=()) -> list[int]:
+    """方法名对应的所有行；首列留空的分组续行（如 Environment 下的 Male/Female）归入上一行名。"""
+    if method == "ours":
+        ours = _ours_row(table, proposed)
+        return [ours] if ours is not None else []
+    rows = []
+    current = ""
+    for r in range(1, len(table.rows)):
+        if not table.rows[r]:
+            continue
+        label = table.rows[r][0].strip()
+        if label:
+            current = _row_label(label).lower()
+        if current == method.lower():
+            rows.append(r)
+    return rows
+
+
+def _filter_by_subgroup(table, rows: list[int], context_before: str) -> list[int]:
+    """正文写了性别/组别等限定词时，只保留表格对应分组列匹配的行。
+
+    例：“female students … (Mean = 3.4515)”应比对 Gender=Female 行，而不是同组第一条
+    Environment/Male 行；找不到对应分组时返回空列表，宁可跳过也不跨组比较。
+    """
+    if not context_before or not table.rows:
+        return rows
+    header = table.rows[0]
+    ctx = context_before.lower()
+    best = None       # (出现位置, 列号, 单元格小写)
+    for col in range(1, len(header)):
+        if not SUBGROUP_HEADER_RE.search(header[col] or ""):
+            continue
+        for r in range(1, len(table.rows)):
+            if col >= len(table.rows[r]):
+                continue
+            cell = table.rows[r][col].strip()
+            if not cell:
+                continue
+            if re.search(r"[\u4e00-\u9fff]", cell):
+                matches = [m.start() for m in re.finditer(re.escape(cell.lower()), ctx)]
+            else:
+                matches = [m.start() for m in re.finditer(
+                    rf"(?<![a-z]){re.escape(cell.lower())}(?![a-z])", ctx, re.I)]
+            if matches and (best is None or matches[-1] > best[0]):
+                best = (matches[-1], col, cell.lower())
+    if best is None:
+        return rows
+    _, col, wanted = best
+    kept = [r for r in rows
+            if col < len(table.rows[r]) and table.rows[r][col].strip().lower() == wanted]
+    return kept
+
+
+def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool = False,
+                    context_before: str = ""):
     """方法所在行与列名对应的单元格；method 为 "ours" 时取本文方法行。
 
     同一行名在表里出现多次（分组表、合并单元格）时保留所有候选，调用方发现不唯一就不会比较。
@@ -675,12 +749,10 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
     for table in tables:
         if not table.rows:
             continue
-        if method == "ours":
-            ours = _ours_row(table, proposed)
-            rows = [ours] if ours is not None else []
-        else:
-            rows = [r for r in range(1, len(table.rows))
-                    if table.rows[r] and _row_label(table.rows[r][0]).lower() == method.lower()]
+        rows = _method_rows(table, method, proposed)
+        if not rows:
+            continue
+        rows = _filter_by_subgroup(table, rows, context_before)
         if not rows:
             continue
         for col, name in enumerate(table.rows[0]):
@@ -688,6 +760,10 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
                 continue
             for row in rows:
                 cell = table.rows[row][col] if col < len(table.rows[row]) else ""
+                # 正文写的是百分比，而表头/单元格是人数这类整数（如 “男性 1750”）：不是同一类量，不比较
+                if percent and re.fullmatch(r"[-−–—]?\d+", cell.strip()) \
+                        and not PERCENT_HEADER_RE.search(name or ""):
+                    continue
                 value = _cell_claim_value(cell, percent)
                 if value is not None:
                     matches.append((table, row, col, cell.strip(), value))

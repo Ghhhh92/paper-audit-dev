@@ -18,7 +18,8 @@
 再把方法名加到 SENTENCE_DETECTORS。
 
 中文支持：量词（45人/120例）、总数说法（在……中/共……）、单位相同的合计、“由……提升至……”，
-以及年份不参与变化幅度核算。
+以及年份不参与变化幅度核算。千分位整数（如“409,031 (8.0%)”）按完整数值参与占比核算，
+不会被拆成“031 (8.0%)”，也不会把计数误当作分母。
 """
 
 from __future__ import annotations
@@ -34,28 +35,36 @@ from ._vocab import load_vocabulary
 from .base import Check, CheckContext, CheckOutcome, register
 
 NUM = r"\d+(?:\.\d+)?"
+# 千分位整数：“409,031”；COUNT_PERCENT_RE / TOTAL_PATTERNS 不能从 “409,031” 里截出 “031”
+INT_COMMA = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+
+# “45/120 (37.5%)”“409,031/5,100,000 (8.0%)”
+EXPLICIT_RATIO_RE = re.compile(
+    rf"(?<![\d.,])(?P<n>{INT_COMMA})\s*/\s*(?P<N>{INT_COMMA})\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]")
+# “45 (37.5%)”，n 只取整数；前面是 “/” 的属于上一种写法；前面是逗号时不能把 “409,031” 拆成 “031”
+COUNT_PERCENT_RE = re.compile(
+    rf"(?<![\d.,/])(?P<n>{INT_COMMA})\s*(?:[人名例个张份只篇所家次项位])?\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]"
+)
+# 句中的总数（分母）
+TOTAL_PATTERNS = [
+    # “rate of 785 (65.4%)” 里的 785 是占比的分子，不是总数
+    re.compile(rf"\bof (?:the |all |these )?(?P<N>{INT_COMMA})\b"
+               rf"(?!\s*[(（]\s*{NUM}\s*[%％])", re.I),
+    # “438,835 cases (8.6%)” 里的 438,835 是这一类的计数，不是总数：紧跟百分比时排除
+    re.compile(rf"\b(?P<N>{INT_COMMA}) (?:participants|patients|subjects|respondents|samples|images|cases)\b"
+               rf"(?!\s*[(（]\s*{NUM}\s*[%％])", re.I),
+    re.compile(rf"在[^，。；]{{0,20}}?(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)[^，。；]{{0,10}}?中"),
+    re.compile(rf"共[^，。；]{{0,8}}?(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)"),
+    re.compile(rf"(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)[^，。；]{{0,8}}?中"),
+    # “受试者（n=120）中”是总数；“N = 1000 (55.8%)”里的 N 是实验参数，不是比例分母
+    re.compile(rf"\b[nN]\s*=\s*(?P<N>{INT_COMMA})\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
+               r"participants?|patients?|subjects?|samples?|cases?|images?)", re.I),
+]
 
 
 def _is_year(value: Decimal) -> bool:
     return value == value.to_integral_value() and Decimal(1900) <= value <= Decimal(2100)
 
-# “45/120 (37.5%)”
-EXPLICIT_RATIO_RE = re.compile(rf"(?<![\d.])(?P<n>\d+)\s*/\s*(?P<N>\d+)\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]")
-# “45 (37.5%)”，n 只取整数；前面是 “/” 的属于上一种写法
-COUNT_PERCENT_RE = re.compile(
-    rf"(?<![\d./])(?P<n>\d+)\s*(?:[人名例个张份只篇所家次项位])?\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]"
-)
-# 句中的总数（分母）
-TOTAL_PATTERNS = [
-    re.compile(r"\bof (?:the |all |these )?(?P<N>\d+)\b", re.I),
-    re.compile(r"\b(?P<N>\d+) (?:participants|patients|subjects|respondents|samples|images|cases)\b", re.I),
-    re.compile(r"在[^，。；]{0,20}?(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)[^，。；]{0,10}?中"),
-    re.compile(r"共[^，。；]{0,8}?(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)"),
-    re.compile(r"(?P<N>\d+)\s*(?:名|例|人|位|个|张|份)[^，。；]{0,8}?中"),
-    # “受试者（n=120）中”是总数；“N = 1000 (55.8%)”里的 N 是实验参数，不是比例分母
-    re.compile(r"\b[nN]\s*=\s*(?P<N>\d+)\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
-               r"participants?|patients?|subjects?|samples?|cases?|images?)", re.I),
-]
 
 # “from 82.1% to 87.6%”“从 82.1% 提高到 87.6%”
 CHANGE_RE = re.compile(

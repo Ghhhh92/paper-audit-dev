@@ -642,7 +642,7 @@ def _reading_order(rows: list[_Row], page_width: float) -> tuple[list[tuple[_Row
     left = [r for r, c in cols if c == 0 and r.bbox[2] - r.bbox[0] > wide]
     right = [r for r, c in cols if c == 1 and r.bbox[2] - r.bbox[0] > wide]
     spanning = [r for r, c in cols if c == -1 and r.bbox[2] - r.bbox[0] > page_width * 0.5]
-    two_column = len(left) >= 3 and len(right) >= 3 and len(spanning) < 0.5 * (len(left) + len(right))
+    two_column = len(left) >= 3 and len(right) >= 3 and _columns_overlap(left, right)
 
     if not two_column:
         ordered = sorted(((r, 0) for r in rows), key=lambda rc: (rc[0].bbox[1], rc[0].bbox[0]))
@@ -670,6 +670,20 @@ def _reading_order(rows: list[_Row], page_width: float) -> tuple[list[tuple[_Row
     ordered = sorted(cols, key=key)
     bounds = {c: _bounds([r for r, cc in cols if cc == c]) for c in (-1, 0, 1) if any(cc == c for _, cc in cols)}
     return ordered, bounds
+
+
+def _columns_overlap(left: list[_Row], right: list[_Row]) -> bool:
+    """左、右两栏的行在纵向上有足够重叠，才算双栏区。
+
+    有的页面上半页是双栏参考文献、下半页是通栏摘要：通栏行再多，上半页的左右栏仍然是
+    并排的两栏，需要按左栏→右栏读；仅凭“通栏行少于一半”会把这种页面误判成单栏，逐行交错。
+    """
+    ly0 = min(r.bbox[1] for r in left)
+    ly1 = max(r.bbox[3] for r in left)
+    ry0 = min(r.bbox[1] for r in right)
+    ry1 = max(r.bbox[3] for r in right)
+    overlap = min(ly1, ry1) - max(ly0, ry0)
+    return overlap > 0 and overlap >= 0.25 * min(ly1 - ly0, ry1 - ry0)
 
 
 def _three_columns(rows: list[_Row], page_width: float):
