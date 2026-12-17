@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import unicodedata
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from ..parser import author_surname
+from ..parser.references import SURNAME_PARTICLES
 from ..sources.base import NOT_FOUND
 from ..sources.resolver import (arxiv_lookup, datacite_lookup, landing_lookup, search_books, search_extra,
                                 source_cache)
@@ -325,7 +327,7 @@ def _score_book(ref, record: dict[str, Any]) -> float:
         # 古籍/方志常只有书名可比较；“长沙府志”和“长沙县志”不能靠 0.9 相似度放过
         return 1.0 if title >= 0.999 else round(0.6 * title, 3)
     author_match = bool(ref.authors) and _same_surname(ref.authors[0], _record_authors(record))
-    year_match = bool(ref.year and _year(record) and ref.year == _year(record))
+    year_match = bool(ref.year and _record_years(record) and _year_matches(ref.year, record))
     if author_match or year_match:
         return round(0.9 + 0.1 * title, 3)
     # 题名完全相同但作者、年份都对不上：可能是同名不同书，最多作为弱候选
@@ -358,7 +360,7 @@ def _cross_language_match(ref, record: dict[str, Any]) -> bool:
     """中文文献对应的 Crossref 记录只有英文题名时：年份一致，且起始页或卷期一致，就认为是同一篇。"""
     if not _has_cjk(ref.title) or any(_has_cjk(t) for t in _titles(record)):
         return False
-    if not ref.year or ref.year != _year(record):
+    if not ref.year or not _year_matches(ref.year, record):
         return False
     rec_page = _first_int(str(record.get("page") or ""))
     if ref.pages and rec_page is not None and _first_int(ref.pages) == rec_page:
@@ -412,6 +414,8 @@ def _version_fit(ref, record: dict[str, Any]) -> int:
         fit += 1
     if ref.year and ref.year == _year(record):
         fit += 1
+    elif ref.year and _record_years(record) and _year_matches(ref.year, record):
+        fit += 1
     return fit
 
 
@@ -420,8 +424,19 @@ def _container_title(record: dict[str, Any]) -> str:
     return str(titles[0]) if titles else ""
 
 
+def _title_match_score(cited: str, candidate: str) -> float:
+    score = _title_similarity(cited, candidate)
+    a, b = _normalize(cited), _normalize(candidate)
+    shorter, longer = sorted((a, b), key=len)
+    # Crossref 有些记录只保留主标题，漏了副标题（Mindfulness Revisited vs
+    # Mindfulness revisited: A Buddhist-based conceptualization）；较长标题以较短标题开头视为同一题名
+    if len(shorter) >= 12 and longer.startswith(shorter):
+        return max(score, 1.0)
+    return score
+
+
 def _score(ref, record: dict[str, Any]) -> float:
-    title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+    title = max((_title_match_score(ref.title, t) for t in _titles(record)), default=0.0)
     if record.get("_metadata_available") is False:
         # 网页/Google Scholar 结果只用来证明“存在”，作者等字段经常缺失：
         # 题名高度一致即可，不因为解析不到作者而漏掉真实文献
@@ -430,9 +445,15 @@ def _score(ref, record: dict[str, Any]) -> float:
     author = 0.0
     if ref.authors:
         author = 1.0 if _same_surname(ref.authors[0], _record_authors(record)) else 0.0
+    years = _record_years(record)
     year = 0.0
-    if ref.year and _year(record):
-        year = 1.0 if ref.year == _year(record) else 0.0
+    if ref.year and years:
+        year = 1.0 if _year_matches(ref.year, record) else 0.0
+        gap = _min_year_gap(ref.year, years)
+        if gap is not None and gap > 3 and author > 0:
+            # 题名、作者都对但年份差很多，多半是 Crossref 的同题重复/污染记录；
+            # 压低分数避免仅靠题名+作者就把它当成已核实记录（作者也对不上时仍保留原分数，交给来源/人工裁决）。
+            return round(max(0.0, 0.6 * title + 0.25 * author - 0.35), 3)
     return round(0.6 * title + 0.25 * author + 0.15 * year, 3)
 
 
@@ -464,12 +485,13 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
     if not _same_surname(ref_authors[0], record_authors):
         return False
     ref_year, record_year = getattr(ref, "year", "") or "", _year(record)
-    if ref_year and record_year:
+    if ref_year and _record_years(record):
+        gap = _min_year_gap(ref_year, _record_years(record))
         try:
             # 数据库登记的 online-first / 收录年份常比正式卷期年份晚 1–2 年
             # （如 Lutz 2006 被 Crossref 记为 2008），留 2 年余量；
             # 题名开头已一致且有第一作者保护，不会放过指向无关文献的 DOI
-            if abs(int(ref_year) - int(record_year)) > 2:
+            if gap is not None and gap > 2:
                 return False
         except (TypeError, ValueError):
             pass
@@ -491,15 +513,43 @@ def _surname(name: str) -> str:
     return author_surname(name)
 
 
+def _fold(text: str) -> str:
+    """小写、去掉变音符号，把连字符/标点归一成空格（用于姓名比较）。"""
+    value = (text or "").lower()
+    value = re.sub(r"[\u00a8\u00b4\u00b8\u02c6\u02dc]", "", value)
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", value).strip()
+
+
+def _surname_tokens(name: str) -> list[str]:
+    tokens = _fold(_surname(name)).split()
+    meaningful = [t for t in tokens if t not in SURNAME_PARTICLES]
+    return meaningful or tokens
+
+
+def _surnames_equivalent(cited: str, recorded: str) -> bool:
+    """兼容复姓、姓氏前缀、变音符和 “Abdul Manan” vs “Manan” 这类记录差异。"""
+    a_tokens, b_tokens = _surname_tokens(cited), _surname_tokens(recorded)
+    if not a_tokens or not b_tokens:
+        return False
+    if a_tokens == b_tokens:
+        return True
+    if all(re.search(r"[\u4e00-\u9fff]", t) for t in (a_tokens[0], b_tokens[0])):
+        return a_tokens[0].startswith(b_tokens[0]) or b_tokens[0].startswith(a_tokens[0])
+    shorter, longer = sorted((a_tokens, b_tokens), key=len)
+    # “Abdul Manan” vs “Manan”、“Sutirta Yasa” vs “Yasa”：记录只保留最后一段姓
+    return len(shorter) == 1 and len(longer) <= 3 and longer[-1] == shorter[-1]
+
+
 def _same_surname(cited: str, record_authors: list[str]) -> bool:
-    surname = _surname(cited).lower()
+    surname = _surname(cited)
     if not surname or (_has_cjk(surname) and not any(_has_cjk(a) for a in record_authors)):
         return False   # 中文姓名与拼音记录无法可靠比较
     for author in record_authors:
-        a = author.lower()
-        if a == surname or _surname(author).lower() == surname:
+        if _surnames_equivalent(surname, author):
             return True
-        if _has_cjk(a) and surname.startswith(a):      # 记录只登记了姓 “张”，文中写全名 “张三”
+        if _has_cjk(author) and surname.startswith(author):      # 记录只登记了姓 “张”，文中写全名 “张三”
             return True
     return False
 
@@ -515,7 +565,18 @@ def _first_int(text: str) -> Optional[int]:
 
 def _record_authors(record: dict[str, Any]) -> list[str]:
     authors = record.get("author") or []
-    return [str(a.get("family", "")) for a in authors if isinstance(a, dict)]
+    personal, organizations = [], []
+    for author in authors:
+        if isinstance(author, dict):
+            # 机构作者只有 name，没有 family；但个人作者记录里偶尔混入院系名条目，
+            # 只有整条记录没有个人作者时才采用 name，避免把院系当成第一作者
+            if author.get("family"):
+                personal.append(str(author["family"]))
+            elif author.get("name"):
+                organizations.append(str(author["name"]))
+        elif isinstance(author, str) and author.strip():
+            personal.append(author.strip())
+    return personal or organizations
 
 
 def _title(record: dict[str, Any]) -> str:
@@ -531,7 +592,47 @@ def _titles(record: dict[str, Any]) -> list[str]:
     return out or [""]
 
 
+DATE_FIELDS = ("issued", "published-print", "published-online", "published", "posted")
+
+
+def _record_years(record: dict[str, Any]) -> list[str]:
+    """记录里所有可能的出版年份：在线首发年、正式卷期年、issued 年都算。"""
+    years: list[str] = []
+    for key in DATE_FIELDS:
+        parts = (record.get(key) or {}).get("date-parts") or []
+        if not parts or not parts[0]:
+            continue
+        value = parts[0][0]
+        if value not in (None, ""):
+            text = str(value)
+            if text not in years:
+                years.append(text)
+    return years
+
+
+def _base_year(value: str) -> str:
+    return re.sub(r"[a-z]$", "", str(value or "").strip(), flags=re.I)
+
+
+def _year_matches(ref_year: str, record: dict[str, Any]) -> bool:
+    y = _base_year(ref_year)
+    return bool(y) and any(_base_year(item) == y for item in _record_years(record))
+
+
+def _min_year_gap(ref_year: str, years: list[str]) -> int | None:
+    try:
+        cited = int(_base_year(ref_year))
+    except ValueError:
+        return None
+    gaps = []
+    for item in years:
+        try:
+            gaps.append(abs(cited - int(_base_year(item))))
+        except ValueError:
+            continue
+    return min(gaps) if gaps else None
+
+
 def _year(record: dict[str, Any]) -> str:
-    parts = (record.get("issued") or {}).get("date-parts") or [[None]]
-    value = parts[0][0] if parts and parts[0] else None
-    return str(value) if value not in (None, "") else ""
+    years = _record_years(record)
+    return years[0] if years else ""

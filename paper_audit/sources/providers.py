@@ -277,16 +277,36 @@ class Arxiv:
         self.http = http
 
     def lookup_id(self, arxiv_id: str) -> Optional[BibRecord]:
-        text = self.http.get(self.base, params={"id_list": arxiv_id}, cache_key=f"arxiv:id:{arxiv_id}",
-                             as_json=False)
+        try:
+            text = self.http.get(self.base, params={"id_list": arxiv_id}, cache_key=f"arxiv:id:{arxiv_id}",
+                                 as_json=False)
+        except SourceError:
+            return self._lookup_abs(arxiv_id)      # API 超时/限流时改抓摘要页
         if not text:
-            return None
+            return self._lookup_abs(arxiv_id)
         try:
             root = ET.fromstring(text)
         except ET.ParseError as exc:
             raise SourceError(f"arXiv 返回内容无法解析：{exc}") from exc
         entry = root.find("a:entry", ATOM)
-        return self._record(entry) if entry is not None else None
+        record = self._record(entry) if entry is not None else None
+        return record or self._lookup_abs(arxiv_id)
+
+    def _lookup_abs(self, arxiv_id: str) -> Optional[BibRecord]:
+        """arXiv API 不可用时抓 https://arxiv.org/abs/{id} 上的 citation_* 元标签。"""
+        from .landing import parse_landing_page
+        try:
+            html = self.http.get(f"https://arxiv.org/abs/{quote(arxiv_id)}",
+                                 headers={"Accept": "text/html"},
+                                 cache_key=f"arxiv:abs:{arxiv_id}", as_json=False)
+        except SourceError:
+            return None
+        parsed = parse_landing_page(html or "", doi="")
+        if not parsed.title:
+            return None
+        return BibRecord(source=self.name, record_id=arxiv_id, url=f"https://arxiv.org/abs/{arxiv_id}",
+                         title=parsed.title, authors=parsed.authors, year=parsed.year,
+                         venue="arXiv", arxiv_id=arxiv_id, type="preprint")
 
     def search(self, title: str, author: Optional[str] = None, year: Optional[str] = None) -> list[BibRecord]:
         query = f'ti:"{title}"'
