@@ -20,9 +20,15 @@ from .regions import match_caption
 from .table_structure import PageChar, read_page_chars, rebuild_table_grid
 from .text import has_cjk, join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
-SUBFIGURE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]")
+SUBFIGURE_RE = re.compile(r"[(（]\s*([a-zA-Z])\s*[)）]")
+# 分组子图：“(H, I)”“(G, H)”
+SUBFIGURE_GROUP_RE = re.compile(r"[(（]\s*([a-zA-Z](?:\s*,\s*[a-zA-Z])+)\s*[)）]")
 # 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”
-SUBFIGURE_RANGE_RE = re.compile(r"[(（]\s*([a-z])\s*[)）]?\s*[-–—~～至]\s*[(（]?\s*([a-z])\s*[)）]")
+SUBFIGURE_RANGE_RE = re.compile(r"[(（]\s*([a-zA-Z])\s*[)）]?\s*[-–—~～至]\s*[(（]?\s*([a-zA-Z])\s*[)）]")
+# PLOS 图注写法：“a, c Immunofluorescence…” “b, d Immune cells…”（分句开头、逗号分隔的一组子图标签）
+SUBFIGURE_LIST_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z](?:\s*,\s*[a-z])+)\s+(?=[A-Z0-9])")
+# PLOS 单子图写法：“a Kaplan-Meier curve…”“g GSEA enrichment plots…”（分句开头的小写字母 + 大写说明）
+SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z][A-Za-z\-])")
 EQUATION_LABEL_RE = re.compile(r"[(（]\s*(\d{1,3}(?:[.\-]\d{1,3})?)\s*[)）]\s*$")
 
 class PageTables(dict):
@@ -335,21 +341,21 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
     tables: list[Table] = []
     seen: set[tuple[str, str]] = set()
 
-    caption_blocks: dict[int, list[Line]] = {}
-    for ln in lines:
-        if ln.kind == "caption":
-            caption_blocks.setdefault(ln.block, []).append(ln)
     groups: list[list[Line]] = []
-    for block_lines in caption_blocks.values():
-        # 并排的两个图注（“Figure 3: LSUN Church …”“Figure 4: LSUN Bedroom …” 在同一高度）会分进同一块：
-        # 块内另一行也是图注开头且编号不同时，从这一行起是另一个图注
-        current: list[Line] = []
-        for ln in block_lines:
-            hit = match_caption(ln.text)
-            if current and hit and hit != match_caption(current[0].text):
+    current: list[Line] = []
+    for ln in lines:
+        if ln.kind != "caption":
+            if ln.kind != "figure" and current:       # 图内文字不打断图注；其他区域结束当前图注
                 groups.append(current)
                 current = []
-            current.append(ln)
+            continue
+        hit = match_caption(ln.text)
+        if current and hit and hit != match_caption(current[0].text):
+            # 并排的两个图注会分进同一块，或紧挨着出现：遇到新的图注开头就拆开
+            groups.append(current)
+            current = []
+        current.append(ln)
+    if current:
         groups.append(current)
     for group in groups:
         hit = match_caption(group[0].text)
@@ -375,11 +381,17 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
 
 def _subfigure_labels(caption: str) -> list[str]:
     """从图注里读取子图标签，只保留从 a 开始的连续字母。"""
-    letters = {m.group(1) for m in SUBFIGURE_RE.finditer(caption)}
+    letters = {m.group(1).lower() for m in SUBFIGURE_RE.finditer(caption)}
+    for m in SUBFIGURE_GROUP_RE.finditer(caption):
+        letters |= {part.strip().lower() for part in m.group(1).split(",") if part.strip()}
     for m in SUBFIGURE_RANGE_RE.finditer(caption):
-        a, b = m.group(1), m.group(2)
+        a, b = m.group(1).lower(), m.group(2).lower()
         if a < b and ord(b) - ord(a) <= 12:
             letters |= {chr(c) for c in range(ord(a), ord(b) + 1)}
+    for m in SUBFIGURE_LIST_RE.finditer(caption):
+        letters |= {part.strip().lower() for part in m.group(1).split(",") if part.strip()}
+    for m in SUBFIGURE_SINGLE_RE.finditer(caption):
+        letters.add(m.group(1).lower())
     letters = sorted(letters)
     result: list[str] = []
     for i, letter in enumerate(letters):
@@ -417,7 +429,9 @@ def _equations(lines: list[Line]) -> list[Equation]:
                 continue
             if prose_block:
                 before = ln.text[:m.start()].rstrip()
-                if _EQUATION_MENTION_BEFORE_RE.search(before) or looks_like_prose(before):
+                # 句子里出现 “equation (10)” 是提及；但带数学符号的行（hjh… = 0, (7)）是公式本体，
+                # 即使和前后文分到同一块、被 looks_like_prose 判成散文也不能跳过。
+                if _EQUATION_MENTION_BEFORE_RE.search(before):
                     continue
                 if not (_MATH_RE.search(before) or len(before) <= 12):
                     continue

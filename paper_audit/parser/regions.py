@@ -33,7 +33,7 @@ KNOWN_HEADINGS = (
 )
 KNOWN_HEADING_RE = re.compile(rf"^(?:{KNOWN_HEADINGS})$", re.I)
 NUMBERED_HEADING_RE = re.compile(
-    rf"^(?P<num>\d{{1,2}}(?:\.\d{{1,2}}){{0,3}})\.?\s*(?P<title>[A-Z{CJK_CHARS}].{{0,60}})$")
+    rf"^(?P<num>\d{{1,2}}(?:\.\d{{1,2}}){{0,3}})\.?\s*[|｜]?\s*(?P<title>[A-Z{CJK_CHARS}].{{0,60}})$")
 ROMAN_HEADING_RE = re.compile(r"^[IVX]{1,5}\.\s+[A-Z].{0,60}$")
 LETTER_HEADING_RE = re.compile(r"^[A-H](?:\.\d{1,2}){0,2}\.?\s+[A-Z].{0,60}$")      # 附录：A Proofs、A.1 Details
 # 参考文献之后的附录标题，常用小型大写字母、字号不比正文大：“A APPENDIX”“C PAPER REVISIONS”“APPENDIX A: PROOFS”
@@ -57,7 +57,8 @@ COVER_WORDS_RE = re.compile(r"(?:毕业|学位|硕士|博士|本科|研究生)(?
 # 中文 “摘要” 后面常直接接正文（标签用黑体区分，没有冒号）
 ABSTRACT_RE = re.compile(r"^(?:abstract(?=$|[\s:：.—-])|摘\s*要)\s*[:：.—-]?\s*", re.I)
 KEYWORDS_RE = re.compile(r"^(?:关\s*键\s*[词字]|key\s*words?|index\s+terms)\s*[:：]?", re.I)
-REFERENCES_RE = re.compile(r"^(?:\d+\.?\s*)?(?:references|bibliography|参考文献)$", re.I)
+# “7 | References”（PLOS 版式的竖线分隔）、“参考文献:”
+REFERENCES_RE = re.compile(r"^(?:\d{1,2}\s*[.|｜]?\s*)?(?:references|bibliography|参考文献)\s*[:：]?$", re.I)
 # 参考文献之后可能还有附录、致谢等，遇到这些标题就离开参考文献区
 AFTER_REFERENCES_RE = re.compile(r"^(?:[\d.]+\s*)?(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
                                  r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
@@ -93,6 +94,8 @@ LABEL = r"S?\d+(?:[.\-]\d+)*"
 EN_CAPTION_RE = re.compile(rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
                            r"\s*(?:[.:|](?!\d)|$|\s+(?=[A-Z“\"])|\s+(?=[a-z][a-z0-9\-]*\d)|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”“Figure 1 | …”“Table 27 int8 …”；
                                                                                     # “Table 5.3, surpassing…” 是正文
+# PLOS 补充材料图注：“S1 Fig. …”“S2 Table. …”（编号写在 Fig/Table 前面）
+PLOS_CAPTION_RE = re.compile(r"^(?P<label>S\d+)\s+(?P<kind>Figs?\.?|Figures?|Tables?|Tab\.)\s*(?:[.:|]|$|\s+)", re.I)
 # 中文图注：编号后接空格、冒号、汉字，或引号书名号括号（“图 8 “xxx.mat”数据集幅度图”，规范化后空格被去掉）
 CN_CAPTION_RE = re.compile(rf"^(?P<kind>[图表])\s*(?P<label>{LABEL})"
                            rf"(?:\s*[.:：、]\s*|\s+|(?=[{CJK_CHARS}“‘「《（(\[\"])|$)(?P<rest>.*)$")
@@ -134,6 +137,10 @@ def _cn_sentence_after_label(rest: str) -> bool:
 
 def match_caption(text: str) -> Optional[tuple[str, str]]:
     """判断一行是否为图注或表注的开头，返回 ("figure" | "table", 编号)。"""
+    m = PLOS_CAPTION_RE.match(text)
+    if m:
+        kind = "table" if m.group("kind").lower().startswith("tab") else "figure"
+        return kind, m.group("label")
     m = EN_CAPTION_RE.match(text)
     if m:
         if m.group("kind").lower().startswith("tab") or m.group("kind") == "TABLE":
@@ -219,7 +226,8 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             and abs(previous_line.size - ln.size) >= 0.5          # 表注紧接表格文字、分在同一块，但字号不同
         if ln.block == caption_block \
                 or (match_caption(text) and (first_in_block or size_break or _after_figure_text(lines, ln))) \
-                or _centered_caption_tail(previous_line, ln):
+                or _centered_caption_tail(previous_line, ln) \
+                or _caption_continuation(previous_line, ln, page_heights):
             caption_block = ln.block          # 图注常跨多行，同一块的后续行也算图注
             ln.kind, ln.section = "caption", section
             previous_line = ln
@@ -298,6 +306,32 @@ def _centered_caption_tail(previous: Optional[Line], ln: Line) -> bool:
             and inset_both and center_shift <= 6)
 
 
+def _caption_continuation(previous: Optional[Line], ln: Line,
+                          page_heights: Optional[dict[int, float]] = None) -> bool:
+    """图注续行被版面阶段分到了新块或被挤到下一页（PLOS 等排版常见：图注跨块但左对齐、字号相同、行距正常）。
+
+    只接在上一行图注正下方、左端对齐、字号相同的行；跨页时要求上一页图注在页底、续行在下一页页顶。
+    DOI 链接和新的图注不接。
+    """
+    if previous is None or previous.kind != "caption":
+        return False
+    if match_caption(ln.text) or re.match(r"^(?:https?://|doi\b|www\.)", ln.text.strip(), re.I):
+        return False
+    if abs((ln.size or 0) - (previous.size or 0)) > 0.35 or abs(ln.bbox[0] - previous.bbox[0]) > 4:
+        return False
+    if previous.page == ln.page:
+        height = max(min(previous.bbox[3] - previous.bbox[1], ln.bbox[3] - ln.bbox[1]), 1)
+        gap = ln.bbox[1] - previous.bbox[3]
+        return -1 <= gap <= 0.75 * height
+    if ln.page == previous.page + 1 and page_heights:
+        prev_h, cur_h = page_heights.get(previous.page), page_heights.get(ln.page)
+        if not prev_h or not cur_h:
+            return False
+        return (prev_h - previous.bbox[3] <= 0.15 * prev_h
+                and ln.bbox[1] <= 0.15 * cur_h)
+    return False
+
+
 def _after_figure_text(lines: list[Line], ln: Line) -> bool:
     """图注没有单独成块时（例如和图内文字分在一块）：同一块中它前面的行都不像正文。"""
     from .text import looks_like_prose
@@ -325,9 +359,16 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
     return None
 
 
+_EQ_NUM_END_RE = re.compile(r"[(（]\s*\d{1,3}(?:[.\-]\d{1,3})?\s*[)）]\s*$")
+_MATH_HINT_RE = re.compile(r"[=+−×·∑∏∫√≤≥<>^∂∇∈∝≈≡αβγδεζηθλμνξπρστφχψωΩΣΔ]")
+
+
 def _is_footnote(ln: Line, body_size: float, page_heights: Optional[dict[int, float]]) -> bool:
     """页面底部字号小于正文的行：脚注、首页的收稿日期和基金信息。"""
     if not page_heights or ln.page not in page_heights or not body_size:
+        return False
+    # 公式里的下标/希腊字母会让行字号偏小，行末又带编号：位于页底也是正文里的公式，不是脚注
+    if _EQ_NUM_END_RE.search(ln.text) and _MATH_HINT_RE.search(ln.text):
         return False
     # ICML 等模板首页的作者单位脚注只比正文小 1 pt（9 pt 对 10 pt），按 0.92 倍判断
     return ln.size <= 0.92 * body_size and ln.bbox[1] >= 0.72 * page_heights[ln.page]

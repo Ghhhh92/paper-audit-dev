@@ -111,7 +111,9 @@ def _max_citation(doc) -> int:
 
 def _anomalies(row: dict[str, Any], findings, doc, slow: float = 30.0) -> list[str]:
     out = []
-    empty_tables = [table.label for table in doc.tables if not table.rows]
+    # 补充材料表（S1 Table 等）在正文 PDF 里往往只有标题、没有表格本体，不算解析异常
+    empty_tables = [table.label for table in doc.tables
+                    if not table.rows and not str(table.label).upper().startswith("S")]
     if empty_tables:
         out.append("、".join(f"表 {label}" for label in empty_tables) + " 未解析出内容")
     seconds = float(row.get("seconds", 0.0))

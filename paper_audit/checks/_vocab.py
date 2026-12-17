@@ -23,8 +23,10 @@ class Metric:
     def __post_init__(self) -> None:
         parts = sorted({a.lower() for a in self.aliases + [self.name]}, key=len, reverse=True)
         alt = "|".join(re.escape(p) for p in parts)
-        # 英文按词边界匹配，中文直接匹配
-        self._pattern = re.compile(rf"(?<![A-Za-z])(?:{alt})(?![A-Za-z])", re.I)
+        # 英文按词边界匹配，中文直接匹配；短横线也视为词内连接符，
+        # 避免把 “Semantic-Map-to-Image” 里的 Map 当成指标 mAP
+        self._pattern = re.compile(
+            rf"(?<![A-Za-z-])(?:{alt})(?![A-Za-z-])", re.I)
 
     @property
     def display_name(self) -> str:

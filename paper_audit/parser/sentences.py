@@ -8,8 +8,15 @@ from ..models import Citation, Line, Sentence
 from .regions import ABSTRACT_RE
 from .text import TextStream, expand_citation, looks_like_prose, split_sentences
 
-# 正文中的顺序编码引用：[1]、[1, 3]、[2–5]、[1-3,5]（全角括号在规范化时已转为半角）
-CITATION_RE = re.compile(r"\[(\d{1,3}(?:\s*[,，;；–—~～-]\s*\d{1,3})*)\]")
+# 正文中的顺序编码引用：[1]、[1, 3]、[2–5]、[1-3,5]，以及带定位说明的 [22, Section 5.1]、
+# [23, Proposition 1.6.2]、[21, Section 4, Table 2]（全角括号在规范化时已转为半角）
+CITATION_RE = re.compile(
+    r"\[(\d{1,3}(?:\s*[,，;；–—~～-]\s*\d{1,3})*)"
+    r"(?:\s*[,;]\s*(?:Sections?|Secs?\.?|Sect\.?|Chapters?|Ch\.?|Propositions?|Prop\.?|Theorems?|Thm\.?|"
+    r"Lemmas?|Corollary|Cor\.?|Definitions?|Def\.?|Remarks?|Examples?|Appendix|App\.?|Tables?|Tab\.?|"
+    r"Figures?|Figs?\.?|Equations?|Eqs?\.?|Parts?|Volumes?|Vol\.?|pp?\.?|§)\s*[^\[\]]{0,80})?\]",
+    re.I,
+)
 
 
 def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
