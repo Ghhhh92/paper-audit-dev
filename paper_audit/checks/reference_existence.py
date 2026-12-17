@@ -6,7 +6,7 @@ DOI 在 doi.org 有效但不是 Crossref/DataCite 登记的（中文期刊常见
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
 （默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
 额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。
-查不到可靠记录的标为“待核实”，不判定为编造，并附知网/万方/Google Scholar/百度学术/豆瓣读书的人工核验链接。
+查不到可靠记录的标为“待核实”，不判定为编造，并附万方/必应网页/知网/Google Scholar/百度学术/豆瓣读书的人工核验链接。
 “待核实”项会带 `details.fabrication_risk`（high / medium / low）帮助人工排优先级：DOI 查不到、
 原文残留大模型对话文字、或英文期刊格式但 Crossref 无相近记录为 high；图书、报告、中文文献等
 Crossref 覆盖不足的类型为 low。所有文献结论仍是“待核实”，不会升级为“确认编造”。
@@ -69,6 +69,8 @@ AI_RESIDUE_RE = re.compile(
     r"|as\s+an?\s+ai\s+text[- ]based\s+model|i(?:'|’)m\s+sorry,?\s+but\s+i\s+can(?:'|’)t"
     r"|i\s+cannot\s+fulfill\s+this\s+request",
     re.I)
+# 中文参考文献“标题.期刊名”之间常无空格，解析器可能把期刊名粘进 title
+CJK_GLUED_VENUE_RE = re.compile(r"[.．]\s*(?=[\u4e00-\u9fff])")
 from .base import Check, CheckContext, CheckOutcome, register
 
 
@@ -414,25 +416,34 @@ def _title_usable(ref) -> bool:
 
 
 def _manual_query(ref) -> str:
-    """人工核验检索词：优先用《》里的主书名，否则用解析题名，最后才退回原文。"""
+    """人工核验检索词：优先用《》里的主书名，否则用清理后的解析题名，最后才退回原文。"""
     raw = (getattr(ref, "raw", "") or "").strip()
     book = re.search(r"《([^》]{2,80})》", raw)
     if book:
         # 《浏阳市志·交通运输》的具体卷篇在数据库里未必单独收录，先核对整部方志
         return re.split(r"[·•・]", book.group(1), maxsplit=1)[0].strip()
     title = (getattr(ref, "title", "") or "").strip()
-    return title if _title_usable(ref) else re.sub(r"^\[\d+\]\s*", "", raw)[:160]
+    # 中文 APA/GB/T 常见“标题.期刊名”之间没有空格，解析器可能把期刊名粘进题名。
+    # 直接拿“标题.期刊名”去检索会搜不到任何结果，这里只保留点号前的主标题。
+    title = CJK_GLUED_VENUE_RE.split(title, maxsplit=1)[0].strip(" .．。;；")
+    if title and _title_usable(ref.model_copy(update={"title": title})):
+        return title
+    return re.sub(r"^\[\d+\]\s*", "", raw)[:160]
 
 
 def _search_links(ref) -> list[Evidence]:
-    """自动数据库覆盖不到时，给出知网/万方/Google Scholar/百度学术的人工核验入口。"""
+    """自动数据库覆盖不到时，给出万方/必应精确题名/知网等人工核验入口。"""
     raw = _manual_query(ref)
     if not raw:
         return []
     query = quote(raw[:120])
+    # 精确短语检索，避免搜索引擎把标题拆成常见词后返回大量无关结果
+    exact_query = quote(f'"{raw[:120].replace(chr(34), " ")}"')
     return [
-        Evidence(label="中国知网", text="在知网检索", url=f"https://kns.cnki.net/kns8s/defaultresult/index?kw={query}"),
         Evidence(label="万方", text="在万方检索", url=f"https://s.wanfangdata.com.cn/paper?q={query}"),
+        Evidence(label="必应网页", text="精确题名搜网页", url=f"https://www.bing.com/search?q={exact_query}"),
+        Evidence(label="中国知网", text="在知网检索（可能需安全验证）",
+                 url=f"https://kns.cnki.net/kns8s/defaultresult/index?kw={query}"),
         Evidence(label="Google Scholar", text="在 Google Scholar 检索",
                  url=f"https://scholar.google.com/scholar?q={query}"),
         Evidence(label="百度学术", text="在百度学术检索", url=f"https://xueshu.baidu.com/s?wd={query}"),
