@@ -169,6 +169,7 @@ class ReferenceExistenceCheck(Check):
             if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
                 uncovered += 1
                 reason_code, reason_message = _uncovered_reason(ref)  # type: ignore[misc]
+                kind = _reference_kind(ref)
                 if result.candidates and any(r.get("_source") == "douban_books"
                                              for _, r in result.candidates):
                     reason_message += " 豆瓣读书未返回同时满足书名与作者/年份条件的可靠匹配，" \
@@ -176,7 +177,8 @@ class ReferenceExistenceCheck(Check):
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, reason_code, f"参考文献 [{ref.label}] 无法自动核验",
                     severity=Severity.INFO, location=ref.location, message=reason_message,
-                    evidence=_search_links(ref), ref_label=ref.label))
+                    evidence=_search_links(ref), ref_label=ref.label,
+                    details={"reference_kind": kind} if kind else None))
                 continue
             if result.status == "error":
                 errors += 1
@@ -388,12 +390,45 @@ def _can_resolve(ref) -> bool:
     return bool((ref.title or "").strip())
 
 
+def _reference_kind(ref) -> str:
+    """把覆盖不到的中文文献再分成学位论文/图书/会议/网页，便于给出更准确的提示。"""
+    raw = f"{getattr(ref, 'raw', '') or ''} {getattr(ref, 'title', '') or ''}"
+    venue = getattr(ref, "venue", "") or ""
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type == "D" or re.search(
+            r"硕士|博士|学位论文|dissertation|doctoral\s+thesis|master['’]?s\s+thesis|ph\.?d\.?\s+(?:thesis|dissertation)",
+            raw, re.I):
+        return "thesis"
+    if doc_type == "C" or re.search(r"会议|conference|symposium|workshop|文摘选集|会刊", raw, re.I):
+        return "conference"
+    if re.search(r"取自\s*https?://|新华网|人民网|光明网|中国新闻网|央视网|新浪网|搜狐网|网易网", raw, re.I):
+        return "news"
+    if doc_type in ("M", "G", "Z", "R") or "出版社" in (raw + venue) or re.search(
+            r"\b(?:University Press|Press|Publishing|Publishers|Books)\b|\(pp\.", raw + venue, re.I):
+        return "book"
+    return ""
+
+
 def _uncovered_reason(ref) -> tuple[str, str] | None:
     """Crossref 覆盖不到这条文献的原因：(原因代码, 说明)；能覆盖时返回 None。"""
     query_title = _book_base_title(ref.raw or "") or ref.title
-    if _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1]):
-        return ("cjk_not_supported", "中文文献大多没有在 Crossref 登记，系统暂时无法自动核验。"
-                "这不代表文献有问题，请在中国知网、万方等数据库核对。")
+    has_cjk = _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1])
+    kind = _reference_kind(ref)
+    kind_messages = {
+        "thesis": "该文献是学位论文，期刊数据库和 Crossref 通常不收录学位论文，系统无法自动核验；"
+                  "请到知网/万方学位论文库或学校图书馆人工核对。",
+        "book": "该文献是图书/专著（含章节），期刊数据库覆盖有限，系统无法自动核验；"
+                "请结合豆瓣读书、图书馆目录或出版社页面人工核对。",
+        "conference": "该文献是会议论文/会议文摘，公开期刊库检索不稳定，系统无法自动核验；"
+                      "请到会议论文集或万方/知网人工核对。",
+        "news": "该文献是新闻/网页来源，不属于学术期刊数据库核验范围；"
+                "请直接打开原文链接核对。",
+    }
+    if kind:
+        return ("cjk_not_supported" if has_cjk else "type_not_supported", kind_messages[kind])
+    if has_cjk:
+        return ("cjk_not_supported", "中文期刊文献在 Crossref/维普未找到可靠记录，系统暂时无法自动核验。"
+                "这不代表文献有问题，请点击下方链接到知网、万方等数据库核对。")
     if ref.doc_type in UNCOVERED_TYPES:
         kind = UNCOVERED_TYPES[ref.doc_type]
         return ("type_not_supported", f"该文献是{kind}，Crossref 对这类文献收录很少，系统无法自动核验，请人工核对。")

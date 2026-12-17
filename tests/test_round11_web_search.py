@@ -12,7 +12,7 @@ import httpx
 
 from paper_audit import config
 from paper_audit.checks import _crossref
-from paper_audit.checks.reference_existence import ReferenceExistenceCheck
+from paper_audit.checks.reference_existence import ReferenceExistenceCheck, _reference_kind, _uncovered_reason
 from paper_audit.checks import CheckContext, Services
 from paper_audit.models import Location, PaperDoc, Reference
 from paper_audit.parser.references import parse_reference
@@ -83,6 +83,32 @@ def test_parser_keeps_quoted_phrase_inside_chinese_apa_title():
         "Stanford University Press.", "114", LOC)
     assert ref3.title == ("Urban occupational mobility and employment institutions: "
                           "hierarchy, market, and networks in a mixed system")
+
+
+def test_uncovered_non_journal_refs_are_classified_with_specific_tips():
+    cases = [
+        ("45", "个人现代化程度与人格之关系(硕士学位论文). 台北: 国立台湾大学心理学研究所.",
+         "thesis", "学位论文"),
+        ("55", "中国社会心态研究报告(2012~2013). 北京: 社会科学文献出版社.",
+         "book", "图书"),
+        ("14", "大学生的个人现代性、传统性及其与心理健康的关系. 第八届全国心理学学术会议文摘选集.",
+         "conference", "会议"),
+        ("61", "2019年度人类社会发展十大科学问题发布. 新华网, 取自http://www.xinhuanet.com/tech/2019-10/17/c_1.htm.",
+         "news", "新闻"),
+    ]
+    for label, raw, kind, keyword in cases:
+        ref = Reference(label=label, raw=raw, title=raw.split(".")[0], authors=["张三"],
+                        venue="", doc_type="", location=LOC)
+        assert _reference_kind(ref) == kind
+        code, message = _uncovered_reason(ref)
+        assert keyword in message
+        assert code == "cjk_not_supported"
+
+    journal = Reference(label="1", raw="蔡笑岳. (1999). 我国青少年学生观念现代性的研究.心理科学.",
+                        title="我国青少年学生观念现代性的研究", authors=["蔡笑岳"],
+                        venue="心理科学", doc_type="J", location=LOC)
+    assert _reference_kind(journal) == ""
+    assert "维普" in _uncovered_reason(journal)[1]
 
 
 def test_web_search_verifies_chinese_article_from_title_author_and_venue(monkeypatch):
