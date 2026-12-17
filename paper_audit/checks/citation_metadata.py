@@ -9,9 +9,10 @@
     metadata_mismatch   疑似/提示  重要/一般  题名、作者、年份、来源、页码或 DOI 与外部记录不一致
 
 字段级别：
-    题名、第一作者、DOI、漏列合作者  → major（疑似问题）
-    年份（差 1 年）、发表来源、页码（差 ≤ 4）→ minor（提示）
+    题名（副标题/短题名变体除外）、第一作者（复姓/前缀/变音符除外）、DOI、漏列合作者 → major（疑似问题）
+    年份（差 1–2 年；同出处预印本的在线/正式年份差、发表来源（缩写/全称、预印本/会议版/期刊版）、页码（差 ≤ 4）→ minor（提示）
     作者顺序目前不比对；留待下一步单独评估误报率。
+    外部记录有多个日期字段时取任一匹配年份，避免 online-first / print 年份差 1 年误报。
 """
 
 from __future__ import annotations
@@ -20,16 +21,49 @@ import re
 from difflib import SequenceMatcher
 
 from ..models import Evidence, Severity, Status
-from ._crossref import (_has_cjk, _normalize, _record_authors, _same_work, _surname, _title, _title_similarity,
-                        _titles, _year, resolve, resolve_all)
+from ._crossref import (_has_cjk, _min_year_gap, _normalize, _record_authors, _record_years, _same_surname,
+                        _same_work, _surname, _surnames_equivalent, _title, _title_similarity, _titles, _year,
+                        _year_matches, resolve, resolve_all)
 from .base import Check, CheckContext, CheckOutcome, register
 
-PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—]+\s*(\d+)", re.I)
-ANY_PAGES_RE = re.compile(r"\b(\d{2,5})\s*[-–—]+\s*(\d{2,5})\b")
+PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—−]+\s*(\d+)", re.I)
+ANY_PAGES_RE = re.compile(r"(?:,|，|:|：)\s*([A-Za-z]?\d{1,5})\s*[-–—−]\s*([A-Za-z]?\d{1,5})\s*\.?\s*$")
 # 文中作者列表用了缩写：无法比对人数
-ABBREVIATED_RE = re.compile(r"\bet\s+al\b|等人|等\s*[.．]", re.I)
+ABBREVIATED_RE = re.compile(r"\bet\s+al\b|等人|等\s*[.．]|…|\.{3,}", re.I)
 # 解析置信度低于这个值时作者列表可能不完整，不比人数
 AUTHOR_CONFIDENCE_MIN = 0.6
+# 常见会议/期刊的缩写与全称归到同一来源类别
+VENUE_FAMILY_PATTERNS = {
+    "cvpr": (r"\bcvpr\b", r"computer vision and pattern recognition"),
+    "iccv": (r"\biccv\b", r"international conference on computer vision"),
+    "eccv": (r"\beccv\b", r"european conference on computer vision"),
+    "neurips": (r"\b(?:nips|neurips)\b", r"neural information processing systems"),
+    "icml": (r"\bicml\b", r"international conference on machine learning"),
+    "iclr": (r"\biclr\b", r"international conference on learning representations"),
+    "acl": (r"\bacl\b", r"association for computational linguistics"),
+    "emnlp": (r"\bemnlp\b", r"empirical methods in natural language processing"),
+    "naacl": (r"\bnaacl\b", r"north american chapter of the association for computational linguistics"),
+    "aaai": (r"\baaai\b", r"aaai conference on artificial intelligence"),
+    "ijcai": (r"\bijcai\b", r"international joint conference on artificial intelligence"),
+    "bmvc": (r"\bbmvc\b", r"british machine vision conference"),
+    "tpami": (r"\btpami\b", r"pattern analysis and machine intelligence"),
+    "ijcv": (r"\bijcv\b", r"international journal of computer vision"),
+    "jmlr": (r"\bjmlr\b", r"journal of machine learning research"),
+    "tmlr": (r"\btmlr\b", r"transactions on machine learning research"),
+    "pnas": (r"\bpnas\b", r"proceedings of the national academy of sciences"),
+}
+GENERIC_VENUE_RE = re.compile(
+    r"\b(?:arxiv|corr|preprint|biorxiv|medrxiv|ssrn|lecture notes in computer science|lncs|"
+    r"openreview|research square)\b", re.I)
+ORG_AUTHOR_RE = re.compile(
+    r"\b(?:university|institute|institution|college|school|department|center|centre|laborator(?:y|ies)|"
+    r"network|consortium|collaboration|group|team|committee|society|association|organization|organisation|"
+    r"studies|workshop|foundation|hospital|agency|government|ministry|bureau|company|corp|inc|ltd|"
+    r"openai|google|microsoft|meta|facebook|deepmind|anthropic)\b", re.I)
+
+
+def _is_org_author(name: str) -> bool:
+    return bool(ORG_AUTHOR_RE.search(name or ""))
 
 
 @register
@@ -116,18 +150,22 @@ class CitationMetadataCheck(Check):
 
         diffs += self._compare_authors(ref, record)
 
-        rec_year = _year(record)
-        if ref.year and rec_year and ref.year != rec_year:
-            try:
-                gap = abs(int(ref.year) - int(rec_year))
-            except ValueError:
-                gap = 99
-            diffs.append(("年份", ref.year, rec_year, "minor" if gap == 1 else "major"))
-
         rec_venue = _container_title(record)
+        venue_compatible = bool(ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue)
+                                and _venue_compatible(ref, record, rec_venue))
+        rec_year = _year(record)
+        record_years = _record_years(record)
+        if ref.year and rec_year and not _year_matches(ref.year, record):
+            gap = _min_year_gap(ref.year, record_years)
+            gap = 99 if gap is None else gap
+            rec_display = rec_year if len(record_years) <= 1 else " / ".join(record_years)
+            # 预印本（CoRR/arXiv/bioRxiv 等）与正式卷期常差 1–2 年，属于版本差异，不报年份
+            if not (gap <= 2 and venue_compatible and (
+                    _is_preprint_venue(ref.venue) or _is_preprint_venue(rec_venue))):
+                diffs.append(("年份", ref.year, rec_display, "minor" if gap <= 2 else "major"))
+
         if ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue):
-            similarity = SequenceMatcher(None, _normalize(ref.venue), _normalize(rec_venue)).ratio()
-            if similarity < 0.6:
+            if not venue_compatible:
                 diffs.append(("发表来源", ref.venue, rec_venue, "minor"))
 
         cited_pages = ref.pages or _pages_from_raw(ref.raw)
@@ -138,10 +176,11 @@ class CitationMetadataCheck(Check):
             cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)
             if cited_start is not None and rec_start is not None:
                 gap = abs(cited_start - rec_start)
-                if gap >= 5:
-                    diffs.append(("页码", cited_pages, rec_pages, "major"))
-                elif _normalize_pages(cited_pages) != _normalize_pages(rec_pages):
-                    diffs.append(("页码", cited_pages, rec_pages, "minor"))
+                if not _pages_consistent(cited_pages, rec_pages):
+                    if gap >= 5:
+                        diffs.append(("页码", cited_pages, rec_pages, "major"))
+                    else:
+                        diffs.append(("页码", cited_pages, rec_pages, "minor"))
 
         if result is not None:
             diffs += self._compare_doi(ref, record, result)
@@ -166,8 +205,10 @@ class CitationMetadataCheck(Check):
 
         cited_first = _surname(ref.authors[0])
         comparable = _has_cjk(cited_first) == _has_cjk(rec_authors[0])   # 中文姓名与拼音不比较
-        same = (cited_first.lower() == rec_authors[0].lower()
-                or (_has_cjk(cited_first) and cited_first.startswith(rec_authors[0])))
+        # Crossref 大型合作论文常把 “XX Workshop” 等机构列在首位，作者本人排在后面
+        same = _surnames_equivalent(cited_first, rec_authors[0]) or (
+            _is_org_author(rec_authors[0])
+            and any(_surnames_equivalent(cited_first, author) for author in rec_authors[1:]))
         if comparable and not same:
             diffs.append(("第一作者", cited_first, rec_authors[0], "major"))
 
@@ -179,7 +220,7 @@ class CitationMetadataCheck(Check):
         if ref.parse_status != "parsed" or ref.confidence < AUTHOR_CONFIDENCE_MIN:
             return diffs                      # 解析不可靠：作者列表可能不全
 
-        cited_surnames = [_surname(a) for a in ref.authors]
+        cited_surnames = [_surname(a) for a in ref.authors if not _is_org_author(a)]
         cited_surnames = [s for s in cited_surnames if s]
         if not _same_language(cited_surnames, rec_authors):
             return diffs                      # 中文姓名与拼音记录无法逐位比较
@@ -215,9 +256,45 @@ def _container_title(record: dict) -> str:
     return str(titles[0]) if titles else ""
 
 
+PREPRINT_VENUE_RE = re.compile(r"\b(?:arxiv|corr|biorxiv|medrxiv|ssrn|preprint)\b", re.I)
+
+
+def _is_preprint_venue(venue: str) -> bool:
+    return bool(PREPRINT_VENUE_RE.search(venue or ""))
+
+
+def _venue_families(venue: str) -> set[str]:
+    raw = re.sub(r"[^a-z0-9]+", " ", (venue or "").lower().replace("&", " and ")).strip()
+    return {family for family, patterns in VENUE_FAMILY_PATTERNS.items()
+            if any(re.search(pattern, raw) for pattern in patterns)}
+
+
+def _venue_compatible(ref, record: dict, rec_venue: str) -> bool:
+    cited, recorded = ref.venue or "", rec_venue or ""
+    if SequenceMatcher(None, _normalize(cited), _normalize(recorded)).ratio() >= 0.6:
+        return True
+    # arXiv/CoRR/LNCS 等泛型容器，只说明版本/收录渠道不同，不是引用错误
+    if GENERIC_VENUE_RE.search(cited) or GENERIC_VENUE_RE.search(recorded):
+        return True
+    if _venue_families(cited) & _venue_families(recorded):
+        return True
+    # 题名和第一作者都高度一致时，会议版/期刊版/正式版来源不同属于版本差异
+    best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+    return best_title >= 0.95 and bool(ref.authors) and _same_surname(ref.authors[0], _record_authors(record))
+
+
 def _pages_from_raw(raw: str) -> str:
-    m = PAGES_RE.search(raw or "") or ANY_PAGES_RE.search(raw or "")
+    text = re.sub(r"(?:https?://\S+|doi:\s*\S+|10\.\d{4,9}/\S+)", " ", raw or "", flags=re.I)
+    m = PAGES_RE.search(text) or ANY_PAGES_RE.search(text)
     return f"{m.group(1)}-{m.group(2)}" if m else ""
+
+
+def _pages_consistent(cited: str, recorded: str) -> bool:
+    c, r = _normalize_pages(cited), _normalize_pages(recorded)
+    if c == r:
+        return True
+    # Crossref 有些记录只写起始页，而文中写完整页码范围
+    return "-" not in r and c.startswith(r + "-")
 
 
 def _first_int(text: str) -> int | None:
@@ -232,7 +309,8 @@ def _early_access_pages(pages: str) -> bool:
 
 
 def _normalize_pages(text: str) -> str:
-    return re.sub(r"\s+", "", text).replace("–", "-").replace("—", "-")
+    value = re.sub(r"\s+", "", text or "").replace("–", "-").replace("—", "-").replace("−", "-")
+    return re.sub(r"^Article", "", value, flags=re.I)
 
 
 def _normalize_doi(doi: str) -> str:
