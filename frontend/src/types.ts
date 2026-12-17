@@ -57,6 +57,12 @@ export interface ReviewResult {
   created_at: string;
   status: string;
   error?: string;
+  progress?: number;
+  progress_message?: string;
+  stage?: string;
+  completed_checks?: number;
+  total_checks?: number;
+  events_seq?: number;
   checks: CheckRun[];
   findings: Finding[];
   verdicts: Verdict[];
@@ -72,6 +78,11 @@ export interface ReviewSummary {
   created_at: string;
   status: string;
   counts: Record<Status, number>;
+  progress?: number;
+  progress_message?: string;
+  stage?: string;
+  completed_checks?: number;
+  total_checks?: number;
 }
 
 export interface CheckInfo {
