@@ -514,6 +514,14 @@ def _parse_quoted_other(text: str) -> dict | None:
         return None
     prefix = text[:match.start()].strip()
     apa = APA_YEAR_RE.search(prefix)
+    if apa:
+        # 作者-出版年制题名里自带中文引号（如 “应付方式问卷”效度与信度研究），
+        # 不是 IEEE 的引号题名；交给下面的 APA 分支保留完整题名。
+        if prefix[apa.end():].strip():
+            return None
+        after_quote = re.sub(r"^[.,;:，；：\s]+", "", text[match.end():]).lstrip()
+        if re.match(r"[\u4e00-\u9fff]", after_quote):
+            return None
     authors_text = prefix[:apa.start()] if apa else prefix.rstrip(" ,，;；")
     rest = _remove_urls(text[match.end():]).strip()
     rest = re.sub(r"^[.,;:，；：]+", "", rest).strip()

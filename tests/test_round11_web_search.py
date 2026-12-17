@@ -61,6 +61,30 @@ def test_parser_splits_glued_chinese_venue():
     assert ref.venue == "心理科学"
 
 
+def test_parser_keeps_quoted_phrase_inside_chinese_apa_title():
+    """中文题名里的引号不能被当成 IEEE 的引号题名，否则题名会被截成引号内那一小段。"""
+    ref = parse_reference(
+        "王洪亮, 屠亚富. (2016). 中国“幸福收入之谜”现象研究.南京审计大学学报, 13(2), 31–39.",
+        "54", LOC)
+    assert ref.title == "中国“幸福收入之谜”现象研究"
+    assert ref.venue == "南京审计大学学报"
+
+    ref2 = parse_reference(
+        "肖计划, 许秀峰. (1996). “应付方式问卷”效度与信度研究.中国心理卫生杂志, 10(4), 164–168.",
+        "59", LOC)
+    assert ref2.title == "“应付方式问卷”效度与信度研究"
+    assert ref2.venue == "中国心理卫生杂志"
+
+    # 英文引号题名后面直接跟 “In 编者 (eds.)” 时仍按引号题名解析
+    ref3 = parse_reference(
+        "Bian, Y. J. (2008). “Urban occupational mobility and employment institutions: "
+        "hierarchy, market, and networks in a mixed system.”In D. S. Davis & F. Wang (eds.), "
+        "Creating wealth and poverty in postsocialist China (pp.165–183). Stanford, CA: "
+        "Stanford University Press.", "114", LOC)
+    assert ref3.title == ("Urban occupational mobility and employment institutions: "
+                          "hierarchy, market, and networks in a mixed system")
+
+
 def test_web_search_verifies_chinese_article_from_title_author_and_venue(monkeypatch):
     monkeypatch.setattr(config, "EXTRA_SOURCES", {"web_search"})
     monkeypatch.setattr(config, "SERPAPI_KEY", "")
