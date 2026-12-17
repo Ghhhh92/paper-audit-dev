@@ -18,6 +18,7 @@ import re
 from typing import Optional
 
 from ..models import Line
+from .references import AUTHOR_YEAR_START_RE
 from .text import CJK_CHARS, looks_like_prose
 
 # ---------------------------------------------------------------------------
@@ -97,7 +98,7 @@ EN_BIO_RE = re.compile(r"^[A-Z][a-zA-Z\-']+(?:\s+[A-Z]\.)*(?:\s+[A-Z][a-zA-Z\-']
                        r"(?:\((?:S|M|SM|F|LS|GS)[^)]{0,30}\)\s*)?"
                        r"(?:received|is currently|is a|is an|was born|is with|has been|is pursuing|is working)\b")
 EDITOR_RE = re.compile(r"^[(（]?\s*责任编辑")
-REF_START_RE = re.compile(r"^\[(\d{1,3})\]")
+REF_START_RE = re.compile(r"^\[(\d{1,3})\]|^(\d{1,3})\.?\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
 # 首页著录信息、页脚注释（不进入句子）
 META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识码|文献标志码|文章编号|DOI\s*[:：]|引用格式|引文格式|"
                           r"收稿日期|修回日期|改回日期|录用日期|网络出版|通信作者|通讯作者|\*\s*通信作者|基金项目|"
@@ -219,13 +220,29 @@ def is_heading(line: Line, body_size: float, in_body: bool = True) -> bool:
     return len(text) <= 25 and not re.search(r"[，,。%=（(]|\d", m.group("title"))
 
 
+def _is_references_heading(ln: Line, flat: str, body_size: float) -> bool:
+    if not REFERENCES_RE.match(flat):
+        return False
+    # 正文句子换行后的 “literature:”（如 “…gaps in the research literature:”）不是文献标题
+    if flat.lower().rstrip(":：") == "literature" and not (ln.bold or ln.size >= body_size + 0.8):
+        return False
+    return True
+
+
+def _looks_like_author_year_ref_start(text: str) -> bool:
+    """著者-出版年制条目开头： “Desjardins, C. A., Giamberardino, S., ...”"""
+    return bool(AUTHOR_YEAR_START_RE.match(text))
+
+
 def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dict[int, float]] = None) -> str:
     """标注每行的 kind 和 section，返回题名。page_heights（页号 → 页高）用于识别页脚注释。"""
     region, section = "front", ""
     caption_block = keyword_block = meta_block = -1
     caption_styles: dict[int, list[tuple[float, float, float]]] = {}   # 页 → 图注字号/横向范围，用于接续跨栏图注
     refs_sizes: list[float] = []
-    last_ref_number = 0                       # 最近一条 “[n]” 参考文献的编号
+    last_ref_number = 0                       # 最近一条 “[n]”/“n.” 参考文献的编号
+    last_ref_page = 0                         # 最近一篇参考文献所在页
+    seen_references = False                   # 是否已经进入过参考文献区（用于无编号文献被文末栏目打断后续接）
     previous_line: Optional[Line] = None      # 上一行（判断居中的图注末行）
     seen_heading = False
     previous_block = -1
@@ -272,15 +289,17 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             continue
         previous_line = ln
         if region in ("references", "back"):
-            if REFERENCES_RE.match(flat):                       # 学位论文：致谢之后才是参考文献
-                region, section = "references", text
+            if _is_references_heading(ln, flat, body_size):       # 学位论文：致谢之后才是参考文献
+                region, section, seen_references = "references", text, True
                 ln.kind, ln.section = "heading", text
                 continue
             label = REF_START_RE.match(text)
-            if region == "back" and label and last_ref_number and int(label.group(1)) == last_ref_number + 1:
+            ref_num = int(label.group(1) or label.group(2)) if label else 0
+            if region == "back" and label and last_ref_number and ref_num == last_ref_number + 1:
                 region = "references"                           # 作者简介之后编号接着出现：版面顺序乱了，参考文献还没完
             if region == "references" and label:
-                last_ref_number = int(label.group(1))
+                last_ref_number = ref_num
+                last_ref_page = ln.page
             leaving = _leaves_references(ln, text, flat, first_in_block, body_size, refs_sizes)
             if leaving == "back" or (region == "back" and leaving is None):
                 region = "back"
@@ -290,17 +309,42 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
                 ln.kind, ln.section = "heading", text
             else:
                 ln.kind, ln.section = "references", section
+                seen_references = True
+                last_ref_page = ln.page
                 refs_sizes.append(ln.size)
             continue
         if ln.block == meta_block or (first_in_block and META_LINE_RE.match(flat)):
             meta_block = ln.block              # 著录信息可能折行
             ln.kind, ln.section = "front", section
             continue
+        if region == "body" and last_ref_number and 0 <= ln.page - last_ref_page <= 1:
+            # 双栏排版：参考文献左栏被 Funding/Acknowledgments 等文末栏目打断后，
+            # 右栏或下一页接着出现下一条编号参考文献（如 “7. Government of Canada…”）。
+            resume = REF_START_RE.match(text)
+            resume_num = int(resume.group(1) or resume.group(2)) if resume else 0
+            if (resume and resume_num == last_ref_number + 1
+                    and not is_heading(ln, body_size, in_body=seen_heading)):
+                region, section = "references", "References"
+                ln.kind, ln.section = "references", section
+                last_ref_number = resume_num
+                last_ref_page = ln.page
+                refs_sizes.append(ln.size)
+                continue
+        if (region == "body" and seen_references and not last_ref_number and last_ref_page
+                and 0 <= ln.page - last_ref_page <= 1 and _looks_like_author_year_ref_start(text)
+                and not is_heading(ln, body_size, in_body=seen_heading)):
+            # 无编号（著者-出版年制）参考文献被 Generative AI statement 等文末栏目打断后，
+            # 同页或下一页继续出现 “Surname, I. N., Surname2, I., ... (Year).” 形式的条目
+            region, section = "references", "References"
+            ln.kind, ln.section = "references", section
+            last_ref_page = ln.page
+            refs_sizes.append(ln.size)
+            continue
         if region in ("body", "abstract") and _is_footnote(ln, body_size, page_heights):
             ln.kind, ln.section = "footnote", section    # 脚注：不成正文句子，但其中的引用、图表提及要算
             continue
-        if REFERENCES_RE.match(flat):
-            region, section = "references", text
+        if _is_references_heading(ln, flat, body_size):
+            region, section, seen_references = "references", text, True
             ln.kind, ln.section = "heading", text
             continue
         if ABSTRACT_RE.match(flat) and not seen_heading:

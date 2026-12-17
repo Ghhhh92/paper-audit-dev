@@ -293,9 +293,14 @@ class NumberingCheck(Check):
             return []
         findings: list[Finding] = []
         reported_missing: set[str] = set()
+        range_mentioned: set[str] = set()
         mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
             if m.label not in tables:
+                anchored = _anchored_table_range(m, tables)
+                if anchored is not None:
+                    range_mentioned.update(anchored)
+                    continue          # “Table 14-25” 是表号区间（至少一个端点存在），不能把 “14-25” 当成单个表号
                 if _numbered_children(m.label, tables) or _implausible(m.label, tables):
                     continue          # 按章编号的“表 3”同理
                 if m.label in reported_missing:
@@ -307,7 +312,7 @@ class NumberingCheck(Check):
                     status, "table_number_missing", f"正文提到的表 {m.label} 不存在",
                     severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
 
-        mentioned: set[str] = set()
+        mentioned: set[str] = set(range_mentioned)
         for m in (x for x in mentions if x.kind == "table"):
             if m.label in tables:
                 mentioned.add(m.label)
@@ -345,6 +350,8 @@ class NumberingCheck(Check):
         reported: set[str] = set()
         for m in (x for x in mentions if x.kind == "equation"):
             if m.label not in equations and m.label not in reported:
+                if _equation_mention_is_reference(doc, m):
+                    continue          # “using the Institute of Medicine equations (28)”：括号数字是参考文献 28，不是公式号
                 reported.add(m.label)
                 status = Status.CONFIRMED
                 message = f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。"
@@ -359,6 +366,29 @@ class NumberingCheck(Check):
     @staticmethod
     def _locate(doc: PaperDoc, mention: _Mention):
         return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
+
+
+def _equation_mention_is_reference(doc: PaperDoc, mention: _Mention) -> bool:
+    """括号式参考文献编号有时紧跟在 “equations” 后，如 “... Institute of Medicine equations (28)”。"""
+    ref = next((r for r in doc.references if canonical_label(r.label) == mention.label), None)
+    if ref is None:
+        return False
+    text = mention.sentence.text
+    idx = text.find(mention.raw)
+    if idx < 0:
+        return False
+    before = text[max(0, idx - 160):idx]
+    if not before:
+        return False
+    names = []
+    if ref.authors:
+        first_author = ref.authors[0]
+        names.extend(piece.strip() for piece in re.split(r"\.\s+", first_author) if piece.strip())
+        surname = author_surname(first_author)
+        if surname:
+            names.append(surname)
+    return any(len(name) >= 4 and re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", before, re.I)
+               for name in names)
 
 
 _CONTENT_STOP = set("图表的是在与和及为了中上下所示如见一二三四五六七八九十本文我们其这那有无不对从到由按个种条项".split())
@@ -509,6 +539,11 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
             if nxt is None:
                 break
             label2, subs2, end2 = nxt
+            if kind == "figure":
+                if text[end2:end2 + 1] in "%％":
+                    break              # “Fig. 2, 17.9%”：逗号后是百分比，不是另一张图
+                if re.match(r"[-–—][A-Za-z]{2,}", text[end2:]):
+                    break              # “Figure 4, 4E-BP1”：逗号后是蛋白名/化学名，不是子图 E
             if chinese and _is_quantifier(text, end2):
                 break
             out.append(_ParsedMention(kind, canonical_label(label2), subs2, text[prefix.start():end2]))
@@ -687,6 +722,20 @@ def _drop_footnote_mark(m: _Mention, known: set[str]) -> str:
     i = text.find(m.raw)
     after = text[i + len(m.raw):] if i >= 0 else ""
     return head if re.match(r"\s+[A-Z]", after) else label
+
+
+def _anchored_table_range(m: _Mention, known: dict[str, object]) -> set[str] | None:
+    """单数写法 “Table 14-25” 若区间端点中至少有一个确实存在，按表号区间处理，而不是单个表号。"""
+    if m.kind != "table" or "-" not in m.label:
+        return None
+    if not re.match(r"^(?:Table(?!s)|Tab\.?|表)\s", m.raw, re.I):
+        return None
+    a, b = m.label.split("-", 1)
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 60:
+        return None
+    if a not in known and b not in known:
+        return None
+    return {label for label in known if label.isdigit() and int(a) <= int(label) <= int(b)}
 
 
 def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:

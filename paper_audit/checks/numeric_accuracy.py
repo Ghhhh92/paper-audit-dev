@@ -102,6 +102,10 @@ SUM_TOTAL_PATTERNS = [
 ]
 # “of which …”“including …”“其中 …”
 SUM_PARTS_START_RE = re.compile(r"(?:of\s+which|including|among\s+(?:them|which)|其中|包括)", re.I)
+# “... includes 14 pathways, including A, B, and the number of related genes is 32, 31, …”：
+# “number of genes is …” 引导的是另一组数量（每个通路的基因数），不能当成前面总数 14 的组成部分
+SECONDARY_COUNT_RE = re.compile(
+    r"\b(?:the\s+)?(?:number|count|total)\s+of\b[^.;:]{0,80}?\b(?:is|are|was|were)\b", re.I)
 
 # 表格合计行：“Total”“合计”“总计”等
 TABLE_TOTAL_ROW_RE = re.compile(r"^\s*(?:total|sum|overall|all|合计|总计|总数|总和|共计|小计)\s*$", re.I)
@@ -316,6 +320,9 @@ class NumericAccuracyCheck(Check):
         unit = total_match.groupdict().get("unit")
         parts: list[tuple[str, Decimal]] = []
         parts_text = s.text[parts_start.end():]
+        secondary = SECONDARY_COUNT_RE.search(parts_text)
+        if secondary:
+            parts_text = parts_text[:secondary.start()]
         for m in re.finditer(rf"(?<![A-Za-z0-9./:])(?P<num>{INT_COMMA}(?:\.\d+)?)(?![A-Za-z0-9])", parts_text):
             raw = m.group(0)
             if len(raw) > 1 and raw.startswith("0") and not raw.startswith("0."):
