@@ -12,11 +12,15 @@
 
 已实现：
 - 列名/行名模糊匹配（空白、短横线、斜杠空格），列名支持去掉括号单位与 “MACE at 30 Days”→“30-day” 别名；
-- 单元格支持 “47 (27.98%)” 这类百分比（n;%）；
+- 单元格支持 “47 (27.98%)” 这类百分比（n;%）、表头带 % 的 “47 (27.98)” 以及 “1.39(0.18)” 这类系数（SE）；
+- 回归/关联表列名为 Coefficient/Beta/Estimate 等时，正文 “β = 1.39” 可按系数列比较；
 - 带符号小数（如回归系数 β = –0.223）按正负号比较；相对提升/增量/区间/诊断特异度等不会拿去和表格绝对值比较；
 - 同一行名在表里出现多次且值不同（如两行 CLIP）时放弃比较，避免误报；
 - 未被解析器识别的表格碎片行（数字很多、几乎没有逗号）不当作正文结果句；
-- 统计检验量（χ²值、t/F/Z/r 值、P 值等）不拿去和表格结果比较；正文百分比与“人数”类整数单元格不比较。
+- 统计检验量（χ²值、t/F/Z/r 值、P 值、显著性水平、DOI/URL 等）不拿去和表格结果比较；正文百分比与“人数”类整数单元格不比较；
+- 正文没点名列名时，只对唯一的 Frequency/Percentage/Percentage (%) 类比例列做保守隐式匹配，且排除 One/Two 等级行、Yes/No 真假行、范围/极值句、交互项/亚组/近似值句；
+- “57.2% of the total effect” 这类分母说法不把 “Total effect” 当方法行；“compared with B” 里的 B 不归属前面的数值，“X% in B” 则归属 B；
+- 句子内提到图（Fig/Figure）时即使上一句提过表格也不比对；解析合并进来的脚注/下一句按句界切开，不把脚注里的方法名套到前一句的数值上。
 """
 
 from __future__ import annotations
@@ -80,11 +84,13 @@ OURS_ROW_RE = re.compile(
     r"所提方法|我们的方法)$|[(（]\s*(?:ours|本文|本文方法)\s*[)）]",
     re.I,
 )
-CLAUSE_SPLIT_RE = re.compile(r"[,;，；]")
+CLAUSE_SPLIT_RE = re.compile(r"[,;，；]|(?<=[.!?。！？])\s+")
 RESPECTIVELY_RE = re.compile(r"分别|respectively", re.I)
 # 数值前后出现这些词时，它是提升量、差值或变化前的数值，不是表格中的结果
 DELTA_BEFORE_RE = re.compile(
     r"(?:\bby|\bfrom|improvement\s+of|gain\s+of|increase\s+of|decrease\s+of|margin\s+of|"
+    r"\b(?:less|more|greater|fewer|higher|lower|larger|smaller)\s+than|"
+    r"\b(?:at\s+least|at\s+most|up\s+to|no\s+more\s+than|no\s+less\s+than)\b|"
     r"提高了?|提升了?|增加了?|增长了?|降低了?|下降了?|减少了?|高出|低于|高于|领先|超出|超过|相差|差距为?|由|从)\s*$",
     re.I,
 )
@@ -110,6 +116,36 @@ INCREMENT_BEFORE_RE = re.compile(
 PERCENT_HEADER_RE = re.compile(
     r"%|％|率|比|占比|成分|percent|percentage|rate|ratio|proportion|share|fraction|"
     r"accuracy|precision|recall|score|f1|auc|sensitivity|specificity", re.I)
+# 回归/关联分析表里的系数列：正文通常写 “β = 1.39”，表头写 “Adjusted Coefficient (SE)”
+COEFFICIENT_HEADER_RE = re.compile(
+    r"\b(?:coefficients?|coef\.?|beta|estimates?|effect)\b|系数|β", re.I)
+COEFFICIENT_WORDS = {"β", "beta", "coefficient", "coefficients", "coef", "系数"}
+# “(95% UI)/(95% CI)”里的百分号是区间说明，不代表该列本身是百分比
+CI_NOTE_RE = re.compile(r"\s*[（(]\s*95\s*%\s*(?:UI|CI|confidence\s+interval)[^）)]*[）)]", re.I)
+# 仅用于“正文没点名列名”时的保守推断：只认 n (%)/Frequency (%)/Percentage 这种明显的比例列
+GENERIC_PERCENT_HEADER_RE = re.compile(r"frequency|percentage|percent|proportion|share|占比|频率|百分比", re.I)
+GENERIC_LEVEL_ROW_RE = re.compile(
+    r"^(?:one|two|three|four|five|six|seven|eight|nine|ten|first|second|third|fourth|fifth|none|nil)"
+    r"(?:\s+or\s+more)?$", re.I)
+
+
+def _is_percent_header(name: str) -> bool:
+    return bool(PERCENT_HEADER_RE.search(CI_NOTE_RE.sub("", name or "")))
+# 交互项、亚组/分层分析和近似值不是主表里的主效应单元格，跳过避免拿主效应行硬比
+INTERACTION_CLAIM_RE = re.compile(
+    r"\b(?:interactions?|interaction\s+terms?|subgroups?|stratified|moderat(?:or|ion)|"
+    r"approximately|roughly|about|around|"
+    r"for\s+(?:unmarried|married|males?|females?)|"
+    r"across\s+(?:all\s+)?(?:groups|subgroups)|among\s+(?:unmarried|married|males?|females?|boys?|girls?|adolescents?))\b|"
+    r"交互(?:作用|项)|亚组|分层|约|大约|左右|≈|∼|~", re.I)
+# 正文没点名列名、要靠“隐式列匹配”时，范围/极值类句子（常来自图或跨列比较）不参与，
+# 例如 “ranging from 9.08% in Mozambique to 61.49% in Comoros” 里的百分比是各国患病率，不是表格里的样本占比
+IMPLICIT_SKIP_RE = re.compile(
+    r"\b(?:ranging|ranged|ranges)\s+from\b|\bfrom\s+\d[^.;]{0,80}?\bto\s+\d|"
+    r"\b(?:highest|lowest|greatest|smallest|maximum|minimum)\b|"
+    r"最高|最低|最大|最小|范围|从.{0,30}?到", re.I)
+GENERIC_BOOLEAN_ROW_RE = re.compile(r"^(?:yes|no)$", re.I)
+DENOMINATOR_BEFORE_RE = re.compile(r"\b(?:of|out\s+of)\s+(?:the\s+)?$", re.I)
 
 
 @register
@@ -143,17 +179,33 @@ class ResultConsistencyCheck(Check):
         for index, s in enumerate(doc.sentences):
             if _looks_like_table_text(s.text):
                 continue                  # 没识别出来的表格内容被拼成了“句子”，不是正文表述
+            if INTERACTION_CLAIM_RE.search(s.text):
+                continue                  # 交互项/亚组/分层系数和主效应不是同一个单元格
+            if FIGURE_MENTION_RE.search(s.text):
+                continue                  # 句子本身说的是图里的数，即使上一句提过某张表也不拿来比
             named = _referenced_tables(doc.sentences, index, tables)
             if not named and _refers_to_figure(doc.sentences, index):
                 continue                  # 说的是图里的数（“In Figure 2, we plot … (0.15 vs 0.35 …)”），不与表格比
             scope = named or tables       # 句子（或上一句）点名了表格时只查那几张
-            for m, method, column, raw in _claims(s.text, claim_columns, methods, proposed):
+            raw_claims = list(_claims(s.text, claim_columns, methods, proposed))
+            claim_method_counts = {}
+            for _, method0, _, _ in raw_claims:
+                claim_method_counts[method0] = claim_method_counts.get(method0, 0) + 1
+            for m, method, column, raw in raw_claims:
                 shown = raw + ("%" if m.group(0).rstrip().endswith("%") else "")
                 percent = shown.endswith("%")
-                column = alias_map.get(column.lower(), column)
+                column = alias_map.get(column.lower(), column) if column else None
                 context_before = s.text[max(0, m.start() - 160):m.start()]
-                matches = _matching_cells(scope, method, column, proposed, percent=percent,
-                                          context_before=context_before)
+                if column is None:
+                    # 正文没点名列名但方法只出现一次：若该方法在表里只对应一个百分比/系数列，
+                    # 允许按“唯一匹配”的方式比对（如 “Males represented 75.6%” ↔ 表 “Frequency (%)”）
+                    if claim_method_counts.get(method) != 1 or IMPLICIT_SKIP_RE.search(s.text):
+                        continue
+                    matches = _implicit_matching_cells(scope, method, percent, proposed,
+                                                       context_before, s.text)
+                else:
+                    matches = _matching_cells(scope, method, column, proposed, percent=percent,
+                                              context_before=context_before)
                 if len(matches) != 1:
                     continue
                 claims += 1
@@ -425,7 +477,9 @@ def _method_names(tables, proposed=()) -> list[str]:
         ours = _ours_row(t, proposed)
         for row in range(1, len(t.rows)):
             label = _row_label(t.rows[row][0]) if t.rows[row] else ""
-            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label) and not AGGREGATE_ROW_RE.match(label):
+            if row != ours and len(label) >= 2 and not NUMBER_RE.fullmatch(label) \
+                    and not AGGREGATE_ROW_RE.match(label) and not GENERIC_LEVEL_ROW_RE.match(label) \
+                    and not GENERIC_BOOLEAN_ROW_RE.match(label):
                 names.add(label)
     return sorted(names, key=len, reverse=True)
 
@@ -433,6 +487,8 @@ def _method_names(tables, proposed=()) -> list[str]:
 def _name_pattern(name: str) -> str:
     """名称的模糊匹配：空白可有可无，短横线兼容 – —，斜杠两侧可有空格（“> 52 ng/L” ↔ “>52 ng/L”）。"""
     normalized = name.strip().replace("–", "-").replace("—", "-")
+    if re.fullmatch(r"[A-Za-z]{4,}", normalized) and not normalized.lower().endswith("s"):
+        return re.escape(normalized) + r"s?"      # 行名/列名单复数：Male ↔ males, Female ↔ females
     parts = []
     for piece in re.split(r"(\s+|-|/)", normalized):
         if not piece:
@@ -469,13 +525,22 @@ def _subject_is_other(text: str, position: int, methods: list[str], proposed=())
     return bool(before) and before[-1][2] != "ours"
 
 
+def _is_denominator_span(text: str, span: tuple[int, int, str]) -> bool:
+    """“57.2% of the total effect” 里的 “total effect” 是分母说法，不是该数值对应的方法行。"""
+    a, _, name = span
+    label = name.strip().lower()
+    return (label.startswith(("total", "overall", "net"))
+            and bool(DENOMINATOR_BEFORE_RE.search(text[max(0, a - 16):a])))
+
+
 def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
     """找出句子中可以与表格比较的结果数值：[(数值的匹配, 方法, 列名)]，方法为 "ours" 或对比方法的行名。
 
     数值是百分数，或至少两位小数的数（“检测概率为0.9870”）。
     """
     col_spans = _mentions(text, columns)
-    method_spans = _mentions(text, methods) + _ours_spans(text, proposed)
+    method_spans = [span for span in _mentions(text, methods) + _ours_spans(text, proposed)
+                    if not _is_denominator_span(text, span)]
     method_spans.sort()
     taken = [(a, b) for a, b, _ in col_spans + method_spans]
 
@@ -490,21 +555,23 @@ def _claims(text: str, columns: list[str], methods: list[str], proposed=()):
     out = []
     values = sorted(percents + decimals, key=lambda x: x.start())
     for m in values:
+        around = text[max(0, m.start() - 12):m.end() + 12]
+        if re.search(r"doi\.org|https?://|10\.\d{4,}/|journal\.", around, re.I):
+            continue                  # DOI/URL 里的 “10.1371” 不是实验结果
         if _is_delta(text, m) or _is_statistic(text, m):
             continue
         raw = m.group(1)
         if not m.group(0).rstrip().endswith("%"):
             raw = _signed_decimal(text, m)
-        method = _method_for(m, method_spans, clauses)
+        method = _method_for(m, method_spans, clauses, text)
         if method is None:
             continue
         column = _column_for(m, text, col_spans, numbers, values, clauses, cjk)
-        if column is not None:
-            before = text[max(0, m.start() - 48):m.start()]
-            metric = DIAGNOSTIC_METRIC_RE.search(before)
-            if metric and metric.group(0).lower() not in column.lower():
-                continue
-            out.append((m, method, column, raw))
+        before = text[max(0, m.start() - 48):m.start()]
+        metric = DIAGNOSTIC_METRIC_RE.search(before)
+        if metric and (column is None or metric.group(0).lower() not in column.lower()):
+            continue
+        out.append((m, method, column, raw))
     return out
 
 
@@ -536,9 +603,10 @@ STATISTIC_BEFORE_RE = re.compile(
 
 def _is_statistic(text: str, m) -> bool:
     """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“p < 0.05”“χ²=241.00”。"""
-    after, before = text[m.end():m.end() + 14], text[max(0, m.start() - 20):m.start()]
+    after, before = text[m.end():m.end() + 24], text[max(0, m.start() - 24):m.start()]
     return bool(re.match(r"\s*(?:confidence|CI\b|credible|置信|可信)", after, re.I)
-                or re.search(r"\b[pP]\s*[<>=≤≥]\s*$", before)
+                or re.match(r"\s*(?:significance\s+)?level\b|^\s*significance\b", after, re.I)
+                or re.search(r"\b(?:p|P)\s*[<>=≤≥]\s*$", before)
                 or STATISTIC_BEFORE_RE.search(before))
 
 
@@ -567,14 +635,36 @@ def _is_delta(text: str, m) -> bool:
     return bool(IMPROVEMENT_AFTER_RE.search(clause_tail) and COMPARISON_AFTER_RE.search(clause_tail))
 
 
-def _method_for(m, method_spans, clauses) -> str | None:
-    """数值前面最近提到的方法；前面没有时，取同一分句中数值后面第一个。"""
-    before = [name for a, b, name in method_spans if b <= m.start()]
-    if before:
-        return before[-1]
+COMPARISON_BEFORE_METHOD_RE = re.compile(
+    r"(?:compared\s+(?:with|to)|versus|\bvs\.?|\bthan|relative\s+to|against|"
+    r"与|相较于|相比(?:于)?|对比)[^.;，。；]{0,24}$", re.I)
+LABEL_PREPOSITION_RE = re.compile(r"\b(?:in|for|among|of)\s+$", re.I)
+
+
+def _method_for(m, method_spans, clauses, text: str = "") -> str | None:
+    """数值对应的方法名。
+
+    优先看同一分句：数值前最近的方法；若前面那个方法其实紧跟在另一个数值后面
+    （“177 (75.6%) were male and 57 (24.4%) female”里的 male 属于前一个数），
+    而同一分句数值后面还有方法名，则取后面的（female）。
+    同一分句没有方法时，再退回前面分句最近的方法。
+    “compared with B” 里 B 只修饰后面的数值，不能拿来归属前面的数值；
+    “X% in B” 则明确由 B 修饰 X%。
+    """
     a, b = clauses[_clause_index(m.start(), clauses)]
-    after = [name for s, e, name in method_spans if m.end() <= s <= b]
-    return after[0] if after else None
+    before_in = [span for span in method_spans if a <= span[0] and span[1] <= m.start()]
+    after_in = [span for span in method_spans if m.end() <= span[0] <= b
+                and not COMPARISON_BEFORE_METHOD_RE.search(text[max(0, span[0] - 40):span[0]])]
+    if after_in and LABEL_PREPOSITION_RE.search(text[max(0, after_in[0][0] - 16):after_in[0][0]]):
+        return after_in[0][2]
+    if before_in:
+        if after_in and re.search(r"\d", text[before_in[-1][1]:m.start()]):
+            return after_in[0][2]
+        return before_in[-1][2]
+    if after_in:
+        return after_in[0][2]
+    before = [name for _, e, name in method_spans if e <= m.start()]
+    return before[-1] if before else None
 
 
 def _column_for(m, text, col_spans, numbers, percents, clauses, cjk) -> str | None:
@@ -654,7 +744,8 @@ def _claim_columns(tables, columns: list[str]) -> tuple[list[str], dict[str, str
                 # 单词别名只给准确率、误差这类指标名（“Accuracy (%)” → “Accuracy”）；
                 # “Patients (n, %)”“MACE (n=82)” 去掉括号后成了常见词，会在正文里乱抢列对应。
                 metric_word = bool(METRIC_TERM_RE.search(core))
-                if (len(core.split()) >= 2 or metric_word) and not re.search(r"[<>≤≥]", core):
+                if (len(core.split()) >= 2 or metric_word or COEFFICIENT_HEADER_RE.search(core)) \
+                        and not re.search(r"[<>≤≥]", core):
                     add(core, display)
             m = re.match(r"(.+?)\s+at\s+(\d+)\s*(days?|months?|years?)$", core, re.I)
             if m:
@@ -662,22 +753,52 @@ def _claim_columns(tables, columns: list[str]) -> tuple[list[str], dict[str, str
                 if unit.endswith("s"):
                     unit = unit[:-1]
                 add(f"{m.group(2)}-{unit}", display)
+    if any(table.rows and any(COEFFICIENT_HEADER_RE.search(re.sub(r"\s*[（(][^）)]*[）)]", "", h))
+                                 for h in table.rows[0][1:])
+           for table in tables):
+        existing = {c.lower() for c in columns}
+        for alias in ("β", "beta", "coefficient", "coef", "系数"):
+            if alias not in existing:
+                alias_map.setdefault(alias, alias)
     claim_columns = list(columns) + sorted(alias_map, key=len, reverse=True)
     return claim_columns, alias_map
 
 
-def _cell_claim_value(cell: str, percent: bool) -> str | None:
-    """从表格单元格取可与正文比较的数值：支持纯数字，以及 “47 (27.98%)” 里的百分比。"""
+def _is_coefficient_column(name: str) -> bool:
+    core = re.sub(r"\s*[（(][^）)]*[）)]", "", name or "").strip()
+    return bool(COEFFICIENT_HEADER_RE.search(core))
+
+
+def _cell_claim_value(cell: str, percent: bool, header: str = "") -> str | None:
+    """从表格单元格取可与正文比较的数值：纯数字、“47 (27.98%)”的比例、“1.39 (0.18)”的系数。"""
     text = cell.strip()
-    if re.fullmatch(r"[-−–—]?\d+(?:\.\d+)?", text):
-        value = text.replace("−", "-")
+
+    def signed(raw: str) -> str:
+        value = raw.replace("−", "-")
         if value.startswith(("–", "—")):
             value = "-" + value[1:]
         return value
+
+    if re.fullmatch(r"[-−–—]?\d+(?:\.\d+)?", text):
+        return signed(text)
     if percent:
         m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*%", text)
         if m:
             return m.group(1)
+        # “n (%)”表里的单元格常只写 “47 (27.98)”（百分号在表头里）
+        m = re.match(r"^\s*\d[\d,]*\s*[（(]\s*(\d+(?:\.\d+)?)\s*[)）]", text)
+        if m:
+            return m.group(1)
+        # “Prevalence, % (95% UI)”这类列，单元格是 “0.31 (0.19–0.45)”，取括号前的估计值
+        if header and _is_percent_header(header):
+            m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:[（(]|$)", text)
+            if m:
+                return m.group(1)
+        return None
+    # 系数/均值常写成 “1.39(0.18)” 或 “1.39 (0.18)”（括号里是标准误/标准差）
+    m = re.match(r"^([-−–—]?\d+(?:\.\d+)?)\s*[（(]\s*[-−–—]?\d", text)
+    if m:
+        return signed(m.group(1))
     return None
 
 
@@ -756,18 +877,69 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
         if not rows:
             continue
         for col, name in enumerate(table.rows[0]):
-            if col == 0 or _column_key(name) != target:
+            if col == 0:
+                continue
+            if _column_key(name) != target and not (
+                    target in COEFFICIENT_WORDS and _is_coefficient_column(name)):
                 continue
             for row in rows:
                 cell = table.rows[row][col] if col < len(table.rows[row]) else ""
                 # 正文写的是百分比，而表头/单元格是人数这类整数（如 “男性 1750”）：不是同一类量，不比较
                 if percent and re.fullmatch(r"[-−–—]?\d+", cell.strip()) \
-                        and not PERCENT_HEADER_RE.search(name or ""):
+                        and not _is_percent_header(name or ""):
                     continue
-                value = _cell_claim_value(cell, percent)
+                value = _cell_claim_value(cell, percent, name or "")
                 if value is not None:
                     matches.append((table, row, col, cell.strip(), value))
     return matches
+
+
+HEADER_STOPWORDS = {
+    "total", "mean", "median", "average", "rate", "rates", "per", "age", "ages", "year", "years",
+    "and", "the", "for", "with", "from", "value", "values", "score", "scores", "index", "ratio",
+    "percent", "percentage", "proportion", "frequency", "number", "count", "counts", "cases", "case",
+    "sum", "time", "follow", "followup", "group", "groups", "level", "levels", "baseline", "change",
+    "study", "model", "data", "results", "result", "outcome", "outcomes", "variable", "variables",
+    "factor", "factors", "test", "tests", "category", "categories", "subgroup", "within", "between",
+    "over", "all", "any", "non", "more", "than", "less", "other", "others", "ci", "ui", "sd", "se",
+    "min", "max", "range", "iqi", "iqr", "pct", "n", "no", "of", "in", "on", "to", "by", "is", "are",
+}
+
+
+def _implicit_matching_cells(tables, method: str, percent: bool, proposed=(), context_before: str = "",
+                             sentence_text: str = ""):
+    """正文没点名表格列名时的保守推断：只处理明确写 Frequency/Percentage 的比例列，且只对该方法唯一命中。"""
+    if not percent:
+        return []
+    all_matches = []
+    for table in tables:
+        if not table.rows:
+            continue
+        rows = _method_rows(table, method, proposed)
+        if not rows:
+            continue
+        rows = _filter_by_subgroup(table, rows, context_before)
+        if not rows or len(rows) != 1:
+            continue
+        for col, name in enumerate(table.rows[0]):
+            if col == 0:
+                continue
+            core = CI_NOTE_RE.sub("", name or "")
+            if not re.search(r"[A-Za-z\u4e00-\u9fff]", core) \
+                    or not _is_percent_header(core) or not GENERIC_PERCENT_HEADER_RE.search(core):
+                continue
+            # 表头如果带具体的限定词（如 “Percentage of smokers”），正文得说到对应词
+            tokens = {w for w in re.findall(r"[a-z]{3,}|[\u4e00-\u9fff]{2,}", core.lower())
+                      if w not in HEADER_STOPWORDS and w not in ("frequency", "percentage", "percent")}
+            if tokens and sentence_text and not (tokens & set(
+                    re.findall(r"[a-z]{3,}|[\u4e00-\u9fff]{2,}", sentence_text.lower()))):
+                continue
+            for row in rows:
+                cell = table.rows[row][col] if col < len(table.rows[row]) else ""
+                value = _cell_claim_value(cell, True, name or "")
+                if value is not None:
+                    all_matches.append((table, row, col, cell.strip(), value))
+    return all_matches
 
 
 def _columns_in_text(table, text: str) -> bool:
