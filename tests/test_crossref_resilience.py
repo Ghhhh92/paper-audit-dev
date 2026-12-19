@@ -96,6 +96,29 @@ def test_title_search_reads_beyond_first_five_results():
     assert result.record and result.record.get("DOI") == "10.1109/CVPR.2016.90"
 
 
+def test_transient_network_error_is_retried(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(_crossref.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    class _FailThenOk:
+        def __init__(self):
+            self.attempts = 0
+            self.fake = FakeCrossref()
+
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise httpx.ConnectError("connection reset", request=request)
+            return self.fake(request)
+
+    flaky = _FailThenOk()
+    http = httpx.Client(transport=httpx.MockTransport(flaky))
+    result = _crossref.resolve(http, Reference(**DOI_REF))
+    assert result.status == "verified"
+    assert flaky.attempts >= 2
+    assert sleeps and sleeps[0] == 1.0
+
+
 def test_crossref_results_cached_across_clients(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SOURCE_CACHE", True)
     monkeypatch.setattr(config, "SOURCE_CACHE_PATH", tmp_path / "sources.sqlite")

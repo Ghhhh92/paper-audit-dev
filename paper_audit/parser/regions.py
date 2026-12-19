@@ -66,7 +66,7 @@ ABSTRACT_RE = re.compile(r"^(?:abstract(?=$|[\s:：.—-])|摘\s*要)\s*[:：.�
 KEYWORDS_RE = re.compile(r"^(?:关\s*键\s*[词字]|key\s*words?|index\s+terms)\s*[:：]?", re.I)
 # “7 | References”（PLOS 版式的竖线分隔）、“参考文献:”，以及西语/葡语/法语/德语/希腊语/芬兰语等常见写法
 REFERENCE_TERMS = (
-    r"references?|bibliography|"
+    r"references?(?:\s+(?:list|and\s+notes?|&\s*notes?))?|bibliography|"
     r"referencias?(?:\s+bibliogr[aá]ficas?)?|refer[eê]ncias?(?:\s+bibliogr[aá]ficas?)?|"
     r"r[eé]f[eé]rences?(?:\s+bibliographiques?)?|refer[eè]ncies?|"
     r"bibliograf[ií]as?|bibliografias?|bibliografi[eë]n?|"
@@ -76,7 +76,7 @@ REFERENCE_TERMS = (
     r"daftar\s+pustaka|kaynak[cç]a|piśmiennictwo"
 )
 REFERENCES_RE = re.compile(
-    rf"^(?:\d{{1,2}}\s*[.|｜]?\s*)?(?:{REFERENCE_TERMS})\s*[:：]?$", re.I)
+    rf"^(?:\d{{1,2}}\s*[.|｜]?\s*)?(?:{REFERENCE_TERMS})\s*[.:：]?$", re.I)
 # 参考文献之后可能还有附录、致谢等，遇到这些标题就离开参考文献区
 AFTER_REFERENCES_RE = re.compile(r"^(?:[\d.]+\s*)?(?:附录|致谢|作者简介|作者介绍|通讯作者简介|攻读|在学期间|个人简历|作者简历|"
                                  r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
@@ -89,6 +89,13 @@ AFTER_REFERENCES_RE = re.compile(r"^(?:[\d.]+\s*)?(?:附录|致谢|作者简介|
 BACK_MATTER_RE = re.compile(r"^(?:[\d.]+\s*)?(?:作者简介|作者介绍|通讯作者简介|个人简历|作者简历|攻读|在学期间|"
                             r"(?:学术|研究)?成果|发表(?:的)?(?:学术)?论文|"
                             r"about the authors?|authors?\s*biograph|biograph)", re.I)
+# 参考文献末尾常见的期刊声明/版权页脚，不是参考文献条目
+REFERENCE_END_MATTER_RE = re.compile(
+    r"^(?:Publisher['’]s\s+Note|Copyright\s*©|©\s*\d{4}|Creative\s+Commons|"
+    r"This\s+is\s+an\s+open[- ]access\s+article|"
+    r"(?:Conflict(?:s)?\s+of\s+Interests?|Competing\s+Interests?|Declaration\s+of\s+"
+    r"(?:Competing\s+)?Interests?|Data\s+Availability(?:\s+Statement)?|Author\s+Contributions?|"
+    r"Consent\s+for\s+Publication|Ethics\s+Approval|Funding(?:\s*:)))", re.I)
 # 没有标题的作者简介：“王 一，博士生，主要研究方向为…”“张三(1980-)，男，…”
 CN_BIO_RE = re.compile(rf"^[{CJK_CHARS}]{{1,2}}\s*[{CJK_CHARS}]{{1,3}}\s*(?:[(（]\d{{4}}[-–—]?\s*[)）])?\s*[，,]\s*"
                        r"(?:男|女|\d{4}\s*年生|博士|硕士|学士|教授|副教授|讲师|研究员|副研究员|助理研究员|"
@@ -110,7 +117,7 @@ META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识�
 # 图表注
 # ---------------------------------------------------------------------------
 
-LABEL = r"S?\d+(?:[.\-]\d+)*"
+LABEL = r"S?\d+(?:[.\-]\d+)*[A-Za-z]?"
 # 英文图注：“Fig. 3.”“Table 2:”，或中英双语期刊的 “Fig. 8 Amplitude image …”“Tab. 7 Detection …”（编号后直接接大写词）
 EN_CAPTION_RE = re.compile(rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
                            r"\s*(?:[.:|](?!\d)|$|\s+(?=[A-Z“\"])|\s+(?=[a-z][a-z0-9\-]*\d)|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”“Figure 1 | …”“Table 27 int8 …”；
@@ -123,11 +130,46 @@ CN_CAPTION_RE = re.compile(rf"^(?P<kind>[图表])\s*(?P<label>{LABEL})"
 # 编号后面接这些词时，是正文句子（“图2给出了…”“表1比较了…”），不是图注
 CN_SENTENCE_AFTER_LABEL_RE = re.compile(
     r"^(?:[(（][a-z][)）])?\s*(?:给出|展示|显示|表明|说明|列出|列举|比较|对比|描述|反映|呈现|为|是|中|和|与|及|所示|可见|可以|的|"
-    r"则|将|对|在|分别|即|也|还|都|均|从|由|以|来|进行|包含|包括)")
+    r"则|将|对|分别|即|也|还|都|均|从|由|以|来|进行|包含|包括)")
 
 
 # “图6(a)—图6(d)所示”“表2、表3”：编号后接连接号、顿号再接另一个编号，是正文中的提及
 CN_LABEL_RANGE_RE = re.compile(r"^(?:[(（][a-z][)）])?\s*(?:[—–~～\-至到、和与及]|以及)\s*(?:[图表]\s*)?[(（]?\d")
+# 个别期刊把表注写成句子：“Table 2 shows baseline clinical …”
+# 只在字号明显小于正文（表注通常比正文小一号）时才按表注处理，避免把正文里的
+# “Table 2 shows …”句子误判成表注
+TABLE_SENTENCE_CAPTION_RE = re.compile(
+    rf"^(?P<kind>Table|Tab\.|TABLE)\s*(?P<label>{LABEL})\s+"
+    r"(?:shows?|presents?|summari[sz]es?|lists?|displays?|reports?|describes?|details?|provides?)\b", re.I)
+
+
+# 个别 PDF 的西里尔字母和拉丁字母共用字形编码，提取出来是 “Таble 3” 而不是 “Table 3”
+_CYR_HOMOGLYPHS = str.maketrans({
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P",
+    "С": "C", "Т": "T", "У": "Y", "Х": "X", "І": "I", "Ј": "J", "Ѕ": "S",
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x",
+    "і": "i", "ј": "j", "ѕ": "s",
+})
+
+
+def _caption_match_text(text: str) -> str:
+    return text.translate(_CYR_HOMOGLYPHS) if re.search(r"[\u0400-\u04ff]", text) else text
+
+
+def _table_sentence_caption(text: str, line_size: float, body_size: float) -> Optional[tuple[str, str]]:
+    if not line_size or not body_size or line_size > body_size - 0.5:
+        return None
+    m = TABLE_SENTENCE_CAPTION_RE.match(_caption_match_text(text))
+    return ("table", m.group("label")) if m else None
+
+
+def _follows_sentence_end(lines: list[Line], ln: Line) -> bool:
+    """同一块里上一行以句末标点结束：下一行即使和图/表文字在同一块，也可能是新起的图注/表注。"""
+    same = [x for x in lines if x is not ln and x.page == ln.page and x.block == ln.block and x.bbox[1] < ln.bbox[1]]
+    if not same:
+        return False
+    prev = max(same, key=lambda x: x.bbox[1])
+    return prev.text.strip().endswith((".", "。", "！", "？", "!", "?"))
 # “地”后常见谓语动词：只有“状语 + 动词”才是正文（“图8直观地展示了…”）。
 # 只凭“1–4 个汉字 + 地”会把“表8六县驿铺地名保留率”里的“地名”当成状语，整条表注被当成正文。
 CN_ADVERB_VERB = (
@@ -151,6 +193,10 @@ def _cn_sentence_after_label(rest: str) -> bool:
     rest = rest.strip()
     if re.match(r"[图表]\s*\d", rest):          # “表2、表3分别列出”（顿号被当成了编号后的分隔符）
         return True
+    if rest.startswith("在"):                   # “图3在训练队列中对模型进行评价”是图注标题；
+        # 带句内标点或很长的“图3在……中显示……”才是正文句子
+        if len(rest) > 24 or re.search(r"[，,。；;！？!?]", rest):
+            return True
     if CN_SENTENCE_AFTER_LABEL_RE.match(rest) or CN_LABEL_RANGE_RE.match(rest) or CN_ADVERB_AFTER_LABEL_RE.match(rest):
         return True
     return bool(CN_VERB_NEAR_START_RE.match(rest)) and bool(re.search(r"[，,。；;]", rest))
@@ -170,9 +216,17 @@ def _strip_caption_line_number(text: str) -> str:
     return text.strip()
 
 
-def match_caption(text: str) -> Optional[tuple[str, str]]:
-    """判断一行是否为图注或表注的开头，返回 ("figure" | "table", 编号)。"""
-    text = _strip_caption_line_number(text)
+def match_caption(text: str, allow_sentence: bool = False) -> Optional[tuple[str, str]]:
+    """判断一行是否为图注或表注的开头，返回 ("figure" | "table", 编号)。
+
+    allow_sentence=True 时也接受 “Table 2 shows …” 这种句子式表注（调用方需已确认
+    该行属于 caption 区域，或已按字号确认它是表注）。
+    """
+    text = _caption_match_text(_strip_caption_line_number(text))
+    if allow_sentence:
+        m = TABLE_SENTENCE_CAPTION_RE.match(text)
+        if m:
+            return ("table", m.group("label"))
     m = PLOS_CAPTION_RE.match(text)
     if m:
         kind = "table" if m.group("kind").lower().startswith("tab") else "figure"
@@ -221,7 +275,8 @@ def is_heading(line: Line, body_size: float, in_body: bool = True) -> bool:
 
 
 def _is_references_heading(ln: Line, flat: str, body_size: float) -> bool:
-    if not REFERENCES_RE.match(flat):
+    normalized = flat.strip("【】[]［］〖〗「」")
+    if not REFERENCES_RE.match(normalized):
         return False
     # 正文句子换行后的 “literature:”（如 “…gaps in the research literature:”）不是文献标题
     if flat.lower().rstrip(":：") == "literature" and not (ln.bold or ln.size >= body_size + 0.8):
@@ -253,7 +308,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
         flat = compact(text)
         first_in_block = ln.block != previous_block
         previous_block = ln.block
-        if ln.kind == "figure":                # 图内文字（版面阶段已识别）
+        if ln.kind == "figure" and not _is_references_heading(ln, flat, body_size):  # 图内文字（版面阶段已识别）
             ln.section = section
             continue
 
@@ -277,8 +332,10 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
 
         size_break = previous_line is not None and previous_line.block == ln.block and previous_line.page == ln.page \
             and abs(previous_line.size - ln.size) >= 0.5          # 表注紧接表格文字、分在同一块，但字号不同
+        caption_match = match_caption(text) or _table_sentence_caption(text, ln.size, body_size)
         if ln.block == caption_block \
-                or (match_caption(text) and (first_in_block or size_break or _after_figure_text(lines, ln))) \
+                or (caption_match and (first_in_block or size_break or _after_figure_text(lines, ln)
+                                       or _follows_sentence_end(lines, ln))) \
                 or _centered_caption_tail(previous_line, ln) \
                 or _caption_continuation(previous_line, ln, page_heights) \
                 or _caption_column_continuation(ln, text, lines, caption_styles):
@@ -307,6 +364,9 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             elif leaving == "heading":
                 region, section = "body", text
                 ln.kind, ln.section = "heading", text
+            elif leaving == "body":
+                region = "body"
+                ln.kind, ln.section = "body", section
             else:
                 ln.kind, ln.section = "references", section
                 seen_references = True
@@ -340,12 +400,12 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             last_ref_page = ln.page
             refs_sizes.append(ln.size)
             continue
-        if region in ("body", "abstract") and _is_footnote(ln, body_size, page_heights):
-            ln.kind, ln.section = "footnote", section    # 脚注：不成正文句子，但其中的引用、图表提及要算
-            continue
         if _is_references_heading(ln, flat, body_size):
             region, section, seen_references = "references", text, True
             ln.kind, ln.section = "heading", text
+            continue
+        if region in ("body", "abstract") and _is_footnote(ln, body_size, page_heights):
+            ln.kind, ln.section = "footnote", section    # 脚注：不成正文句子，但其中的引用、图表提及要算
             continue
         if ABSTRACT_RE.match(flat) and not seen_heading:
             region, section = "abstract", "Abstract"
@@ -453,8 +513,11 @@ def _after_figure_text(lines: list[Line], ln: Line) -> bool:
 
 def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, body_size: float,
                        refs_sizes: list[float]) -> Optional[str]:
-    """参考文献区中的这一行是否已经离开参考文献：返回 "back"（作者简介等）、"heading"（附录等新章节）或 None。"""
+    """参考文献区中的这一行是否已经离开参考文献：返回 "back"（作者简介等）、"heading"（附录等新章节）、
+    "body"（双栏排版中参考文献被另一栏正文打断，如 Frontiers）或 None。"""
     if EDITOR_RE.match(flat) or CN_BIO_RE.match(flat) or EN_BIO_RE.match(text):
+        return "back"
+    if REFERENCE_END_MATTER_RE.match(flat):
         return "back"
     if not first_in_block or re.match(r"^\[\d{1,3}\]", text):
         return None
@@ -462,7 +525,15 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
         return "back" if BACK_MATTER_RE.match(flat) else "heading"
     if APPENDIX_CAPS_RE.match(text) and not re.search(r"(?:19|20)\d\d", text):
         return "heading"
+    if REF_START_RE.match(text):
+        # 参考文献条目本身可能因某段文字加粗/字号变化被误当成编号章节标题（如 “11. Worms PM: …”）
+        return None
     refs_size = sorted(refs_sizes)[len(refs_sizes) // 2] if len(refs_sizes) >= 3 else body_size
+    # 参考文献字号明显小于正文时，遇到与正文同字号的长散文行，说明另一栏的正文穿插进了
+    # 参考文献区（Frontiers 常见：左栏底部开始 REFERENCES，接着读右栏顶部正文，再接右栏底部文献）。
+    if (len(refs_sizes) >= 3 and ln.size >= refs_size + 1.0
+            and ln.size >= body_size - 0.8 and len(text) >= 25 and looks_like_prose(text)):
+        return "body"
     styled = ln.bold or ln.size >= refs_size + 1.0
     if styled and len(flat) <= 80 and (is_heading(ln, body_size) or ln.size >= refs_size + 2.0):
         return "heading"                      # 参考文献后的附录、补充材料（字号明显更大或加粗的标题）

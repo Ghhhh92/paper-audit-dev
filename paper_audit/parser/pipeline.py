@@ -73,6 +73,7 @@ def _parse_pdf(path: str | Path, filename: Optional[str], *, ocr: bool, tessdata
         _report(progress, "references", "正在解析参考文献", 0.86)
         refs = references.parse_references(lines)
         citations = sentences.drop_numeric_intervals(citations, refs)
+        citations.extend(sentences.extract_author_year_citations(sents, refs))
         timings["references"] = _elapsed(mark)
         mark = time.perf_counter()
         _report(progress, "objects", "正在提取图、表、公式", 0.94)

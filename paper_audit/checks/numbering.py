@@ -223,7 +223,8 @@ class NumberingCheck(Check):
         reported_sub: set[tuple[str, str]] = set()
         mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
-            if m.label not in figures:
+            matched = _matching_objects(m.label, figures)
+            if not matched:
                 if _numbered_children(m.label, figures) or _implausible(m.label, figures):
                     continue          # “Figure 1” 是按章编号 Figure 1.1–1.3 的统称，不算不存在
                 if m.label in reported_missing:
@@ -235,17 +236,26 @@ class NumberingCheck(Check):
                     status, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
                     severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
                 continue
-            fig = figures[m.label]
+            fig = matched[0]
+            available_sub = set(fig.subfigures)
+            for item in matched:
+                if item is not fig:
+                    available_sub |= set(item.subfigures)
+                suffix = _label_suffix(canonical_label(item.label))
+                if suffix:
+                    available_sub.add(suffix)
             for letter in m.subfigures:
-                if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
+                if available_sub and letter not in available_sub and (m.label, letter) not in reported_sub:
                     reported_sub.add((m.label, letter))
                     status = Status.CONFIRMED
                     if len(fig.subfigures) == 1:
                         listed = fig.subfigures[0]
-                    elif all(ord(b) - ord(a) == 1 for a, b in zip(fig.subfigures, fig.subfigures[1:])):
+                    elif fig.subfigures and all(ord(b) - ord(a) == 1 for a, b in zip(fig.subfigures, fig.subfigures[1:])):
                         listed = f"{fig.subfigures[0]}–{fig.subfigures[-1]}"
+                    elif available_sub:
+                        listed = "、".join(sorted(available_sub))
                     else:
-                        listed = "、".join(fig.subfigures)
+                        listed = "无"
                     message = f"图注中列出的子图为 {listed}。"
                     proof = evidence.subfigure_line(doc, fig.location.page, letter)
                     if proof is not None:
@@ -258,8 +268,9 @@ class NumberingCheck(Check):
 
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "figure"):
-            if m.label in figures:
-                mentioned.add(m.label)
+            matched = _matching_objects(m.label, figures)
+            if matched:
+                mentioned.update(canonical_label(item.label) for item in matched)
             else:
                 mentioned |= _numbered_children(m.label, figures)
         appendix = _appendix_start(doc)
@@ -296,7 +307,8 @@ class NumberingCheck(Check):
         range_mentioned: set[str] = set()
         mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
-            if m.label not in tables:
+            matched = _matching_objects(m.label, tables)
+            if not matched:
                 anchored = _anchored_table_range(m, tables)
                 if anchored is not None:
                     range_mentioned.update(anchored)
@@ -314,8 +326,9 @@ class NumberingCheck(Check):
 
         mentioned: set[str] = set(range_mentioned)
         for m in (x for x in mentions if x.kind == "table"):
-            if m.label in tables:
-                mentioned.add(m.label)
+            matched = _matching_objects(m.label, tables)
+            if matched:
+                mentioned.update(canonical_label(item.label) for item in matched)
             else:
                 mentioned |= _numbered_children(m.label, tables)
         appendix = _appendix_start(doc)
@@ -622,6 +635,38 @@ def _appendix_start(doc: PaperDoc) -> tuple[int, float] | None:
         return None
     last = max(doc.references, key=lambda r: (r.location.page, max((b[3] for b in r.location.bboxes), default=0)))
     return last.location.page, max((b[3] for b in last.location.bboxes), default=0)
+
+
+def _split_sub_label(label: str) -> tuple[str, str]:
+    """判断编号是不是带字母后缀的子编号：“6A”→("6","a")，“1b”→("1","b")。"""
+    low = canonical_label(label).lower()
+    m = re.fullmatch(r"(.*?\d)([a-z])", low)
+    return (m.group(1), m.group(2)) if m else (low, "")
+
+
+def _label_suffix(label: str) -> str:
+    return _split_sub_label(label)[1]
+
+
+def _matching_objects(label: str, known: dict) -> list:
+    """把正文的“图1”“表6”与图注“FIG. 1a/1b”“TABLE 6A/6B”对应起来。
+
+    有些期刊把子图/分表直接命名成主编号带字母（如 FIG. 1a、TABLE 6A），正文却写“图1”“表6”；
+    按基础编号匹配，避免把确实存在的图表误报成缺失。
+    """
+    low = canonical_label(label).lower()
+    exact = [v for k, v in known.items() if k.lower() == low]
+    if exact:
+        return exact
+    base, suffix = _split_sub_label(label)
+    matched = []
+    for key, value in known.items():
+        key_base, key_suffix = _split_sub_label(key)
+        if key_base == low:              # 正文说“图1”，图注是 FIG. 1a/1b
+            matched.append(value)
+        elif suffix and key_base == base and not key_suffix:   # 正文说“图1a”，图注只有图1
+            matched.append(value)
+    return matched
 
 
 def _numbered_children(label: str, known: set[str]) -> set[str]:

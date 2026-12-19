@@ -20,6 +20,9 @@ from .text import ABBREVIATIONS, TextStream, has_cjk
 # “1.” 后面接作者名：拉丁字母（含 Ø、Ł、É 等带符号字母，以及 van、de 等小写姓氏前缀）、汉字或引号；
 # 不接数字（续行开头的 “2. 2019” 不是新条目）。是否真的切分还要看编号是否接续、行首是否对齐（_split_entries）
 REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.?\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
+# 双栏参考文献行被版面合并时，上一条末尾与下一条开头会在同一行：“…acidic[10] Chen, G…. ”
+# 只在行中（前面是非空白字符）且 “[n]” 后紧跟作者名时拆分，避免拆到正文里的引用标记
+INLINE_REF_START_RE = re.compile(r"(?<=\S)(?=\[\d{1,3}\]\s+[A-Z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
 # GPT-3 等使用字母数字标签：“[ADG+16]”“[BCV13]”“[RWC+19]”。必须带数字，避免把 “[J]” 当标签
 ALNUM_REF_RE = re.compile(r"^\[([A-Za-z][A-Za-z0-9+.\-]*\d[A-Za-z0-9+.\-]*)\]\s+")
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s,;，；]+", re.I)
@@ -68,8 +71,30 @@ SURNAME_PARTICLES = {"de", "van", "von", "der", "den", "del", "della", "di", "du
                      "dos", "das", "da", "al", "el", "bin", "ibn", "ter", "ben"}
 
 
+def _split_inline_reference_lines(lines: list[Line]) -> list[Line]:
+    """把同一行里被粘连的下一条编号文献拆成新行（双栏参考文献被版面横向合并时出现）。"""
+    out: list[Line] = []
+    for ln in lines:
+        cuts = [m.start() for m in INLINE_REF_START_RE.finditer(ln.text)]
+        if not cuts:
+            out.append(ln)
+            continue
+        bounds = [0, *cuts, len(ln.text)]
+        x0, y0, x1, y1 = ln.bbox
+        total = max(len(ln.text), 1)
+        for a, b in zip(bounds, bounds[1:]):
+            piece = ln.text[a:b].strip()
+            if not piece:
+                continue
+            bx0 = x0 + (x1 - x0) * a / total
+            bx1 = x0 + (x1 - x0) * b / total
+            out.append(ln.model_copy(update={"text": piece, "bbox": (bx0, y0, bx1, y1)}))
+    return out
+
+
 def parse_references(lines: list[Line]) -> list[Reference]:
-    entries, numbered = _split_entries([ln for ln in lines if ln.kind == "references"])
+    ref_lines = _split_inline_reference_lines([ln for ln in lines if ln.kind == "references"])
+    entries, numbered = _split_entries(ref_lines)
     refs = []
     for i, entry in enumerate(entries, start=1):
         stream = TextStream.from_lines(entry)

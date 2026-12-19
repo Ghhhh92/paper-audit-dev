@@ -110,25 +110,42 @@ def resolve(http, ref, adjudicator=None) -> Resolution:
     return result
 
 
-def resolve_all(http, refs, workers: int = 4, adjudicator=None) -> dict[str, Resolution]:
+def resolve_all(http, refs, workers: int = 2, adjudicator=None) -> dict[str, Resolution]:
     """并发核验一组文献，返回 {ref.label: Resolution}；后续 resolve 会命中缓存。"""
     if not refs:
         return {}
-    workers = max(1, min(int(workers or 1), 8))
+    workers = max(1, min(int(workers or 1), 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda ref: resolve(http, ref, adjudicator), refs))
     return {ref.label: result for ref, result in zip(refs, results)}
 
 
+def _retryable_network_error(exc: Exception) -> bool:
+    """连接重置、读取超时、SSL/代理错误等瞬时网络异常可以退避重试；4xx/解析错误不重试。"""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    return any(key in name for key in ("timeout", "connect", "proxy", "ssl", "network", "remotedisconnect",
+                                       "readerror", "protoclerror", "protocolerror"))
+
+
 def _get(http, url: str, params: Optional[dict] = None):
-    """所有 Crossref / doi.org 请求都走这里；429 和 5xx 最多重试 4 次，
+    """所有 Crossref / doi.org 请求都走这里；429、5xx 和瞬时网络异常最多重试 4 次，
     收到 429 时按 Retry-After（没有则指数退避）等待，并让同客户端的并发线程一起放缓。"""
     delay = 1.0
     for attempt in range(MAX_RETRIES + 1):
         if attempt:
             _wait_cooldown(http)
         kwargs = {"params": params} if params is not None else {}
-        resp = http.get(url, **kwargs)
+        try:
+            resp = http.get(url, **kwargs)
+        except Exception as exc:
+            if attempt >= MAX_RETRIES or not _retryable_network_error(exc):
+                raise
+            pause = max(0.0, min(delay, MAX_RETRY_WAIT))
+            time.sleep(pause)
+            delay = min(delay * 2, 16)
+            continue
         if resp.status_code not in RETRY_STATUSES:
             return resp
         if attempt >= MAX_RETRIES:
@@ -213,10 +230,11 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
             if score >= REJECT_SCORE:
                 return Resolution("verified", record=arxiv_record, score=score)
 
-    # 中文图书在 Crossref 的覆盖率低，且 Crossref 限流不应阻止豆瓣补查。
+    # 图书（中文图书/方志以及带 M/G/Z 类型标识的专著）在 Crossref 的覆盖率低，
+    # 且 Crossref 限流不应阻止图书源补查。
     # 先查图书源；未达到严格阈值时仍走原 Crossref 流程，不改变其他类型文献的行为。
     book_candidates: list[tuple[float, dict[str, Any]]] = []
-    if _is_chinese_book(ref):
+    if _is_book(ref):
         book_ref = _book_query_ref(ref)
         book_candidates = search_books(http, book_ref, lambda cited, record: _score_book(book_ref, record),
                                         ACCEPT_SCORE)
@@ -260,6 +278,16 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
 
     return Resolution("not_found", doi_not_found=doi_not_found, doi_record=doi_record,
                       doi_points_elsewhere=bool(doi_record), candidates=candidates)
+
+
+def _is_book(ref) -> bool:
+    """图书补查范围：显式 M/G/Z 类型（不限语言）加中文图书/方志识别规则。"""
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type in NON_BOOK_DOC_TYPES:
+        return False
+    if doc_type in BOOK_DOC_TYPES:
+        return True
+    return _is_chinese_book(ref)
 
 
 def _is_chinese_book(ref) -> bool:

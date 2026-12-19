@@ -74,7 +74,7 @@ class CitationMetadataCheck(Check):
     name = "引用信息准确性"
     description = "核对题名、作者、年份、发表来源、页码和 DOI 是否与外部记录一致。"
     order = 20
-    default_config = {"workers": 4}
+    default_config = {"workers": 2}
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         refs = ctx.doc.references
@@ -84,7 +84,7 @@ class CitationMetadataCheck(Check):
             return self.not_assessable("offline", "离线模式，未核对引用信息")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
         resolvable = [ref for ref in refs if ref.confidence >= 0.5]
-        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
+        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 2), adjudicator=adjudicator)
 
         findings = []
         compared = 0

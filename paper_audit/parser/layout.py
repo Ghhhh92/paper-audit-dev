@@ -481,10 +481,21 @@ def _belongs_to(frag: _Frag, row: _Row, gutters: list[float] | float) -> bool:
         right_text = frag.text if frag.bbox[0] >= rb[2] else min(row.frags, key=lambda f: f.bbox[0]).text
         if _CAPTION_START_RE.match(right_text):
             return False
+    if len(frag.text.strip()) > 25 and len(main.text.strip()) > 25:
+        # 两行很长的独立文字（行距很紧导致外框上下重叠）不能并成一行；
+        # 上标/下标只会是短碎片，不受影响
+        f_center = (frag.bbox[1] + frag.bbox[3]) / 2
+        m_center = (rb[1] + rb[3]) / 2
+        h = min(max(frag.height, 1), max(rb[3] - rb[1], 1))
+        if abs(f_center - m_center) > 0.35 * h:
+            return False
     if _overlap_ratio(frag.bbox, rb) >= 0.5:
         return True
     # 上标、下标：字号明显小，中心落在本行高度范围内（向上放宽）
+    # 但整行长文字（如紧挨标题的下一行小字号参考文献）不是上标/下标
     if frag.size <= 0.8 * main.size:
+        if len(frag.text.strip()) > 20:
+            return False
         center = (frag.bbox[1] + frag.bbox[3]) / 2
         h = rb[3] - rb[1]
         return rb[1] - 0.4 * h <= center <= rb[3] + 0.2 * h
