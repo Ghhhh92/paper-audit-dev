@@ -32,6 +32,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   checks: () => request<CheckInfo[]>("/api/checks"),
   reviews: () => request<ReviewSummary[]>("/api/reviews"),
+  clearReviews: () => request<{ deleted: number; skipped: number }>("/api/reviews", { method: "DELETE" }),
   review: (id: string) => request<Result>(`/api/reviews/${id}`),
   doc: (id: string) => request<ReviewDoc>(`/api/reviews/${id}/doc`),
   references: (id: string) =>
@@ -79,9 +80,13 @@ export const api = {
   figureUrl: (reviewId: string, index: number) => `/api/reviews/${reviewId}/figures/${index}.png`,
 };
 
-export function subscribeEvents(reviewId: string, onEvent: (event: ReviewEvent) => void): () => void {
-  const source = new EventSource(`/api/reviews/${reviewId}/events`);
-  const kinds = ["status", "parsed", "check_done", "check_failed", "done", "failed"];
+export function subscribeEvents(
+  reviewId: string,
+  onEvent: (event: ReviewEvent) => void,
+  since = 0,
+): () => void {
+  const source = new EventSource(`/api/reviews/${reviewId}/events?since=${since}`);
+  const kinds = ["progress", "status", "parsed", "check_start", "check_done", "check_failed", "stage", "done", "failed"];
   for (const kind of kinds) {
     source.addEventListener(kind, (event) => {
       try {

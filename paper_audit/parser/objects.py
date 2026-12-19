@@ -21,14 +21,21 @@ from .table_structure import PageChar, read_page_chars, rebuild_table_grid
 from .text import has_cjk, join_texts, looks_like_prose, normalize_text, tighten_cjk_spaces
 
 SUBFIGURE_RE = re.compile(r"[(（]\s*([a-zA-Z])\s*[)）]")
-# 分组子图：“(H, I)”“(G, H)”
-SUBFIGURE_GROUP_RE = re.compile(r"[(（]\s*([a-zA-Z](?:\s*,\s*[a-zA-Z])+)\s*[)）]")
-# 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”
-SUBFIGURE_RANGE_RE = re.compile(r"[(（]\s*([a-zA-Z])\s*[)）]?\s*[-–—~～至]\s*[(（]?\s*([a-zA-Z])\s*[)）]")
+# 分组子图：“(H, I)”“(G, H)”“(C and D)”“(A & B)”
+SUBFIGURE_GROUP_RE = re.compile(r"[(（]\s*([a-zA-Z](?:\s*(?:,|and|&)\s*[a-zA-Z])+)\s*[)）]", re.I)
+# 子图区间：“(a-e)”“(a)–(e)”“(a)~(d)”“a–c”“From a–h”（不要求括号和第二个字母用括号括起来）
+SUBFIGURE_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])[（(]?\s*([a-zA-Z])\s*[)）]?\s*[-–—~～至]\s*[（(]?\s*([a-zA-Z])\s*[)）]?(?![A-Za-z0-9])"
+)
 # PLOS 图注写法：“a, c Immunofluorescence…” “b, d Immune cells…”（分句开头、逗号分隔的一组子图标签）
-SUBFIGURE_LIST_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z](?:\s*,\s*[a-z])+)\s+(?=[A-Z0-9])")
-# PLOS 单子图写法：“a Kaplan-Meier curve…”“g GSEA enrichment plots…”（分句开头的小写字母 + 大写说明）
-SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z][A-Za-z\-])")
+SUBFIGURE_LIST_RE = re.compile(
+    r"(?:^|[.;:！？。；：]\s*)([a-z](?:\s*,\s*[a-z])+)\s*\.?\s+(?=[A-Z0-9])")
+# PLOS/Nature 单子图写法：“a Kaplan-Meier curve…”“g GSEA enrichment plots…”“b A summary…”（分句开头的小写字母 + 大写说明）
+SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z0-9])")
+# 大写句首写法：“C. Measured doubling times. D. Cell cycle distribution…”
+SUBFIGURE_UPPER_PERIOD_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([A-Z])\.\s+(?=[A-Z0-9])")
+# 提取丢左括号的子图标签：“VLDL B) triglyceride…”“C) 8305C” → B / C
+SUBFIGURE_CLOSE_PAREN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z])\)\s+(?=[A-Za-z0-9])")
 EQUATION_LABEL_RE = re.compile(r"[(（]\s*(\d{1,3}(?:[.\-]\d{1,3})?)\s*[)）]\s*$")
 
 class PageTables(dict):
@@ -82,7 +89,7 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
     再按文字对齐方式在表注下方（或上方）找无线表格。
     dense_drawings：版面阶段已经读出的密集页矢量图形（页码 → 图形列表），避免重复读取。
     """
-    captions = [ln for ln in lines if ln.kind == "caption" and (match_caption(ln.text) or ("", ""))[0] == "table"]
+    captions = [ln for ln in lines if ln.kind == "caption" and (match_caption(ln.text, allow_sentence=True) or ("", ""))[0] == "table"]
     found = PageTables()
     prepared = {}
     for page_no in sorted({ln.page for ln in captions}):
@@ -97,7 +104,7 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
         page_caps: list[Line] = []
         labels_done: set[str] = set()        # 中英双语表注（“表 1”“Tab. 1”）只处理一次
         for cap in [c for c in captions if c.page == page_no]:
-            label = (match_caption(cap.text) or ("", ""))[1]
+            label = (match_caption(cap.text, allow_sentence=True) or ("", ""))[1]
             if label and label in labels_done:
                 continue
             labels_done.add(label)
@@ -133,7 +140,7 @@ def detect_tables(pdf: pymupdf.Document, lines: list[Line],
         found[page_no] = raw
         for k, ln in enumerate(page_lines):
             if ln.kind in ("body", "abstract", "front", "footnote", "caption") and any(_inside(ln.bbox, t.bbox) for t in raw):
-                if not (ln.kind == "caption" and match_caption(ln.text)):
+                if not (ln.kind == "caption" and match_caption(ln.text, allow_sentence=True)):
                     ln.kind = "table"
         _mark_table_notes(page_lines, raw)
     return found
@@ -168,9 +175,9 @@ def _caption_block_lines(page_lines: list[Line], caption: Line, words: Optional[
     for ln in page_lines[i + 1:]:
         if ln.kind != "caption" or ln.bbox[1] - block[-1].bbox[3] > 1.5 * max(ln.bbox[3] - ln.bbox[1], 1):
             break
-        if words is not None and not match_caption(ln.text) and _cell_count(ln, words) >= 2:
+        if words is not None and not match_caption(ln.text, allow_sentence=True) and _cell_count(ln, words) >= 2:
             break
-        if not match_caption(ln.text) and re.search(r"[.。]\s*$", block[-1].text) and not ln.text[:1].islower():
+        if not match_caption(ln.text, allow_sentence=True) and re.search(r"[.。]\s*$", block[-1].text) and not ln.text[:1].islower():
             break                          # 表注已经以句号结束，下一行（表格第一行）不再是表注
         block.append(ln)
     return block
@@ -201,7 +208,7 @@ def _borderless_table(page: pymupdf.Page, page_lines: list[Line], caption: Line,
                 if gap > 2.5 * max(ln.bbox[3] - ln.bbox[1], 1):
                     break
             cells = _cell_count(ln, words)
-            if ln.kind not in ("body", "caption", "front", "footnote", "abstract") or match_caption(ln.text) \
+            if ln.kind not in ("body", "caption", "front", "footnote", "abstract") or match_caption(ln.text, allow_sentence=True) \
                     or (looks_like_prose(ln.text) and cells < 3) or cells < 2 \
                     or any(_inside(ln.bbox, box) for box in taken):
                 break
@@ -253,7 +260,7 @@ def _ruled_table(page: pymupdf.Page, page_lines: list[Line], caption: Line, word
     # 横线与表注横向重叠超过较窄一方的一半（并排的两张表，左表横线伸进右栏 1 pt 不算）
     all_rules = [r for r in _horizontal_rules(page, drawings)
                  if min(r[2], cap_box[2]) - max(r[1], cap_box[0]) > 0.5 * min(r[2] - r[1], cap_box[2] - cap_box[0])]
-    other_captions = [ln.bbox for ln in page_lines if ln.kind == "caption" and ln not in block and match_caption(ln.text)]
+    other_captions = [ln.bbox for ln in page_lines if ln.kind == "caption" and ln not in block and match_caption(ln.text, allow_sentence=True)]
 
     def between(y0: float, y1: float, rule) -> bool:
         lo, hi = min(y0, y1), max(y0, y1)
@@ -305,7 +312,7 @@ def _extend_caption_box(page_lines: list[Line], box: BBox, block: list[Line], wo
             break
         if abs(ln.bbox[0] - x0) > 3 or ln.bbox[2] > x1 + 5:
             continue
-        if match_caption(ln.text) or _cell_count(ln, words) >= 2:
+        if match_caption(ln.text, allow_sentence=True) or _cell_count(ln, words) >= 2:
             break
         y1 = ln.bbox[3]
     return (x0, y0, x1, y1)
@@ -336,6 +343,27 @@ def _inside(box: BBox, region: BBox, tolerance: float = 2.0) -> bool:
 # 图、表、公式对象
 # ---------------------------------------------------------------------------
 
+def _same_column(a: Line, b: Line) -> bool:
+    return min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0]) > 20
+
+
+def _attach_orphan_caption(groups: list[list[Line]], ln: Line, allow_single_fallback: bool = True) -> bool:
+    """把没有图注开头的续行接回同页同一排的图注组（双栏排版的长图注常跨到另一栏顶部）。"""
+    candidates = [g for g in groups if g and g[0].page == ln.page and match_caption(g[0].text, allow_sentence=True)]
+    if not candidates:
+        return False
+    # 优先：横向与续行分属两栏，且组里有一行与续行在同一高度（图注起始行）
+    for group in reversed(candidates):
+        if any(not _same_column(other, ln) and abs(other.bbox[1] - ln.bbox[1]) <= 20 for other in group):
+            group.append(ln)
+            return True
+    # 同页只有一个图注组时直接接上（单栏跨块续行）
+    if allow_single_fallback and len(candidates) == 1:
+        candidates[0].append(ln)
+        return True
+    return False
+
+
 def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Equation]]:
     figures: list[Figure] = []
     tables: list[Table] = []
@@ -349,16 +377,27 @@ def build_objects(lines: list[Line]) -> tuple[list[Figure], list[Table], list[Eq
                 groups.append(current)
                 current = []
             continue
-        hit = match_caption(ln.text)
-        if current and hit and hit != match_caption(current[0].text):
+        hit = match_caption(ln.text, allow_sentence=True)
+        if current and hit and hit != match_caption(current[0].text, allow_sentence=True):
             # 并排的两个图注会分进同一块，或紧挨着出现：遇到新的图注开头就拆开
             groups.append(current)
             current = []
+        if not hit:
+            # 跨栏图注续行可能被栏间正文/其他图注隔开：按同页、同一排高度接回对应图注组
+            if current and _same_column(current[0], ln):
+                current.append(ln)
+            elif _attach_orphan_caption(groups, ln, allow_single_fallback=False):
+                continue
+            elif current:
+                current.append(ln)
+            else:
+                _attach_orphan_caption(groups, ln, allow_single_fallback=True)
+            continue
         current.append(ln)
     if current:
         groups.append(current)
     for group in groups:
-        hit = match_caption(group[0].text)
+        hit = match_caption(group[0].text, allow_sentence=True)
         if not hit:
             continue
         kind, label = hit
@@ -383,7 +422,8 @@ def _subfigure_labels(caption: str) -> list[str]:
     """从图注里读取子图标签，只保留从 a 开始的连续字母。"""
     letters = {m.group(1).lower() for m in SUBFIGURE_RE.finditer(caption)}
     for m in SUBFIGURE_GROUP_RE.finditer(caption):
-        letters |= {part.strip().lower() for part in m.group(1).split(",") if part.strip()}
+        letters |= {part.strip().lower() for part in re.split(r"\s*(?:,|and|&)\s*", m.group(1), flags=re.I)
+                    if part.strip()}
     for m in SUBFIGURE_RANGE_RE.finditer(caption):
         a, b = m.group(1).lower(), m.group(2).lower()
         if a < b and ord(b) - ord(a) <= 12:
@@ -391,6 +431,10 @@ def _subfigure_labels(caption: str) -> list[str]:
     for m in SUBFIGURE_LIST_RE.finditer(caption):
         letters |= {part.strip().lower() for part in m.group(1).split(",") if part.strip()}
     for m in SUBFIGURE_SINGLE_RE.finditer(caption):
+        letters.add(m.group(1).lower())
+    for m in SUBFIGURE_UPPER_PERIOD_RE.finditer(caption):
+        letters.add(m.group(1).lower())
+    for m in SUBFIGURE_CLOSE_PAREN_RE.finditer(caption):
         letters.add(m.group(1).lower())
     letters = sorted(letters)
     result: list[str] = []

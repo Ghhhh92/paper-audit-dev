@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, subscribeEvents } from "../api";
 import type { BBox, CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
 import { DECISION_LABEL, SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
@@ -21,7 +21,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const [review, setReview] = useState<ReviewResult | null>(null);
   const [doc, setDoc] = useState<ReviewDoc | null>(null);
   const [error, setError] = useState("");
-  const [progress, setProgress] = useState("正在读取审查结果……");
+  const [progressMessage, setProgressMessage] = useState("正在读取审查结果……");
+  const [progressPercent, setProgressPercent] = useState(0);
+  const eventsSinceRef = useRef(0);
+  const initialCursorSetRef = useRef(false);
   const [tab, setTab] = useState<"findings" | "pdf" | "figures" | "references" | "info">("findings");
   const [statusFilter, setStatusFilter] = useState<Set<Status>>(new Set(STATUS_ORDER));
   const [checkFilter, setCheckFilter] = useState<string | null>(null);
@@ -37,7 +40,15 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
   const load = useCallback(async () => {
     try {
       const result = await api.review(reviewId);
+      if (!initialCursorSetRef.current) {
+        eventsSinceRef.current = result.events_seq ?? 0;
+        initialCursorSetRef.current = true;
+      }
       setReview(result);
+      if (typeof result.progress === "number") setProgressPercent(result.progress);
+      else if (result.status === "done") setProgressPercent(100);
+      if (result.progress_message) setProgressMessage(result.progress_message);
+      else if (result.status === "done") setProgressMessage("审查完成");
       if (result.status === "done" || result.status === "failed") {
         api.doc(reviewId).then(setDoc).catch(() => undefined);
       }
@@ -51,37 +62,99 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     setDoc(null);
     setSelectedId(null);
     setError("");
+    setProgressMessage("正在读取审查结果……");
+    setProgressPercent(0);
+    eventsSinceRef.current = 0;
+    initialCursorSetRef.current = false;
     setRerunOpen(false);
     setRerunBusy(false);
     setRerunError("");
     load();
   }, [load]);
 
+  const activeReview = !!review && review.status !== "done" && review.status !== "failed";
+
   useEffect(() => {
-    if (!review || review.status === "done" || review.status === "failed") return;
-    setProgress("正在连接审查任务……");
+    if (!activeReview) return;
+    setProgressMessage("正在连接审查任务……");
     return subscribeEvents(reviewId, (event) => {
-      if (event.type === "status") setProgress(String(event.message ?? event.status ?? ""));
+      if (typeof event.seq === "number") {
+        // 浏览器自动重连或刷新后可能重放旧事件：只处理游标之后的新事件，避免进度倒退
+        if (event.seq < eventsSinceRef.current) return;
+        eventsSinceRef.current = event.seq + 1;
+      }
+      const syncProgress = () => {
+        if (typeof event.message === "string" && event.message) setProgressMessage(event.message);
+        if (typeof event.progress === "number") setProgressPercent(event.progress);
+        if (typeof event.status !== "string" && typeof event.progress !== "number"
+          && typeof event.message !== "string" && typeof event.completed_checks !== "number"
+          && typeof event.total_checks !== "number") return;
+        setReview((previous) => {
+          if (!previous) return previous;
+          return {
+            ...previous,
+            status: typeof event.status === "string" ? event.status : previous.status,
+            progress: typeof event.progress === "number" ? event.progress : previous.progress,
+            progress_message: typeof event.message === "string" ? event.message : previous.progress_message,
+            stage: typeof event.stage === "string" ? event.stage : previous.stage,
+            completed_checks: typeof event.completed_checks === "number"
+              ? event.completed_checks : previous.completed_checks,
+            total_checks: typeof event.total_checks === "number" ? event.total_checks : previous.total_checks,
+          };
+        });
+      };
+      if (event.type === "progress") syncProgress();
+      if (event.type === "status") {
+        if (typeof event.message === "string" && event.message) setProgressMessage(event.message);
+        if (typeof event.progress === "number") setProgressPercent(event.progress);
+        syncProgress();
+      }
       if (event.type === "parsed") {
-        setProgress(`已解析 ${event.pages} 页、${event.references} 条参考文献、${event.figures} 张图、${event.tables} 张表，正在核查……`);
+        setProgressMessage(`已解析 ${event.pages} 页、${event.references} 条参考文献、${event.figures} 张图、${event.tables} 张表，正在核查……`);
+      }
+      if (event.type === "check_start") {
+        syncProgress();
       }
       if (event.type === "check_done") {
         const check = event.check as CheckRun;
-        setProgress(`已完成：${check.name}`);
+        if (typeof event.message === "string" && event.message) setProgressMessage(event.message);
+        else setProgressMessage(`已完成：${check.name}`);
+        if (typeof event.progress === "number") setProgressPercent(event.progress);
+        const updateMeta = (previous: ReviewResult | null) => previous ? {
+          ...previous,
+          completed_checks: typeof event.completed_checks === "number"
+            ? event.completed_checks : previous.completed_checks,
+          total_checks: typeof event.total_checks === "number" ? event.total_checks : previous.total_checks,
+        } : previous;
+        setReview(updateMeta);
         load();
       }
       if (event.type === "check_failed") {
         const check = event.check as CheckRun;
-        setProgress(`核查项「${check.name}」出错，继续执行其他项……`);
+        if (typeof event.message === "string" && event.message) setProgressMessage(event.message);
+        else setProgressMessage(`核查项「${check.name}」出错，继续执行其他项……`);
+        if (typeof event.progress === "number") setProgressPercent(event.progress);
+        const updateMeta = (previous: ReviewResult | null) => previous ? {
+          ...previous,
+          completed_checks: typeof event.completed_checks === "number"
+            ? event.completed_checks : previous.completed_checks,
+          total_checks: typeof event.total_checks === "number" ? event.total_checks : previous.total_checks,
+        } : previous;
+        setReview(updateMeta);
         load();
       }
-      if (event.type === "done") load();
+      if (event.type === "stage") syncProgress();
+      if (event.type === "done") {
+        setProgressPercent(100);
+        setProgressMessage("审查完成");
+        load();
+      }
       if (event.type === "failed") {
-        setProgress(`审查失败：${String(event.error ?? "未知错误")}`);
+        setProgressMessage(`审查失败：${String(event.error ?? "未知错误")}`);
         load();
       }
-    });
-  }, [reviewId, review?.status, load]);
+    }, eventsSinceRef.current);
+  }, [reviewId, activeReview, load]);
 
   const ordered = useMemo(() => {
     if (!review) return [];
@@ -228,9 +301,26 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
 
       {!finished ? (
         <section className="progress">
-          <div className="progress-bar"><span /></div>
-          <p>{progress}</p>
-          <p className="muted">{review.checks.length} 个核查项已完成</p>
+          <div className="progress-head">
+            <span className="progress-action">{progressMessage || review.progress_message || "正在处理……"}</span>
+            <strong className="progress-percent">
+              {Math.max(0, Math.min(100, progressPercent))}%
+            </strong>
+          </div>
+          <div
+            className="progress-bar"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.max(0, Math.min(100, progressPercent))}
+          >
+            <span style={{ width: `${Math.max(0, Math.min(100, progressPercent))}%` }} />
+          </div>
+          <p className="muted progress-count">
+            {review.total_checks
+              ? `已完成 ${review.completed_checks ?? review.checks.length} / ${review.total_checks} 个核查项`
+              : `已完成 ${review.completed_checks ?? review.checks.length} 个核查项`}
+          </p>
         </section>
       ) : review.status === "failed" ? (
         <section className="panel error-panel">

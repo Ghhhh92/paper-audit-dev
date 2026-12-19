@@ -236,6 +236,11 @@ class ReviewResult(BaseModel):
     checks: list[CheckRun] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
     status: str = "done"                  # parsing / checking / done / failed；旧结果没有该字段时视为 done
+    progress: int = 0                     # 0–100 的总体进度；旧结果没有该字段时为 0
+    progress_message: str = ""            # 当前实际执行的动作，如“PyMuPDF 调用中（读取第 2/10 页）”
+    stage: str = ""                       # 当前阶段代码，如 parsing / checking / llm_review / done
+    completed_checks: int = 0             # 已完成（含失败）的核查项数
+    total_checks: int = 0                 # 本次应运行的核查项总数
     error: str = ""
     verdicts: list[Verdict] = Field(default_factory=list)
     verdict_revision: int = 0

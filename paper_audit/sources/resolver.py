@@ -4,7 +4,9 @@
 - 外部请求都通过调用方的 httpx.Client（ctx.services.http），不新建客户端；
 - Crossref 查不到 DOI 时先问 DataCite（arXiv 等等），仍查不到再由 checks/_crossref.py 问 doi.org；
 - 额外的题名检索来源默认关闭，由 PA_EXTRA_SOURCES 控制，避免每次审查都请求多个限速接口；
-- 中文文献在配置 PA_SERPAPI_KEY 时用 Google Scholar 补查；未配置时只给知网/万方等人工核验链接。
+- 中文文献在配置 PA_SERPAPI_KEY 时用 Google Scholar 补查；PA_EXTRA_SOURCES=web_search 用维普
+  检索网页兜底，web_cn 用 360 搜索网页兜底，bocha 用博查 Web Search API；图书可配置
+  douban/google_books/open_library；都没有时只给知网/万方等人工核验链接。
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ from .. import config
 from ..parser.references import author_surname
 from .base import DEFAULT_RATES, BibRecord, Cache, HttpClient, SourceError
 from .landing import parse_landing_page
-from .providers import Arxiv, DataCite, Dblp, DoubanBooks, OpenAlex, SemanticScholar, SerpApiScholar
+from .providers import (Arxiv, BochaWeb, CqvipWeb, DataCite, Dblp, DoubanBooks, GoogleBooks,
+                        OpenAlex, OpenLibrary, SemanticScholar, SerpApiScholar, SoWeb)
 
 SOURCE_ALIASES = {
     "openalex": "openalex",
@@ -30,7 +33,23 @@ SOURCE_ALIASES = {
     "dblp": "dblp",
     "douban": "douban_books",
     "douban_books": "douban_books",
+    "web_search": "web_search",
+    "cqvip": "web_search",
+    "vip": "web_search",
+    "bocha": "bocha",
+    "bocha_web": "bocha",
+    "web_cn": "web_cn",
+    "so": "web_cn",
+    "360": "web_cn",
+    "google_books": "google_books",
+    "googlebooks": "google_books",
+    "open_library": "open_library",
+    "openlibrary": "open_library",
 }
+SOURCE_ORDER = ("web_search", "web_cn", "bocha", "openalex", "semantic_scholar",
+                "arxiv", "dblp", "google_scholar", "douban_books", "google_books", "open_library")
+BOOK_SOURCES = ("douban_books", "google_books", "open_library")
+WEB_VENUE_SOURCES = {"web_search", "web_cn", "bocha"}
 
 # 每个 httpx.Client 一份适配器，复用限速器和持久缓存
 _ADAPTERS: "weakref.WeakKeyDictionary[Any, HttpClient]" = weakref.WeakKeyDictionary()
@@ -68,18 +87,18 @@ def _http(client: Any) -> HttpClient:
 
 
 def enabled_source_names(*, include_books: bool = False) -> list[str]:
-    """PA_EXTRA_SOURCES 中配置且支持的来源，保持去重后的顺序。
+    """PA_EXTRA_SOURCES 中配置且支持的来源，按 SOURCE_ORDER 的优先级返回。
 
-    豆瓣有独立的图书匹配阈值，默认不进入通用题名检索，避免绕过同名保护。
+    图书源单独走 search_books 的严格图书匹配，默认不进入通用题名检索，避免绕过同名保护。
     """
-    out: list[str] = []
-    for raw in sorted(getattr(config, "EXTRA_SOURCES", set())):
+    enabled = set()
+    for raw in getattr(config, "EXTRA_SOURCES", set()):
         name = SOURCE_ALIASES.get(str(raw).strip().lower())
-        if name == "douban_books" and not include_books:
-            continue
-        if name and name not in out:
-            out.append(name)
-    return out
+        if name:
+            enabled.add(name)
+    if not include_books:
+        enabled -= set(BOOK_SOURCES)
+    return [name for name in SOURCE_ORDER if name in enabled]
 
 
 def datacite_lookup(client: Any, doi: str) -> Optional[dict[str, Any]]:
@@ -138,7 +157,11 @@ def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85,
         if provider is None or not getattr(provider, "enabled", True):
             continue
         try:
-            records = provider.search(ref.title, author, ref.year)
+            if name in WEB_VENUE_SOURCES:
+                records = provider.search(ref.title, author, ref.year,
+                                          venue=getattr(ref, "venue", None))
+            else:
+                records = provider.search(ref.title, author, ref.year)
         except SourceError:
             continue       # 单个来源失败不影响其他来源
         scored = []
@@ -154,10 +177,12 @@ def search_extra(client: Any, ref, scorer: Scorer, accept_score: float = 0.85,
 
 def search_books(client: Any, ref, scorer: Scorer, accept_score: float = 0.85
                  ) -> list[tuple[float, dict[str, Any]]]:
-    """中文图书/方志的豆瓣补查；仅在 PA_EXTRA_SOURCES 包含 douban 时启用。"""
-    if "douban_books" not in enabled_source_names(include_books=True):
+    """图书专用补查：按配置启用豆瓣、Google Books、Open Library，使用严格图书打分。"""
+    enabled = set(enabled_source_names(include_books=True))
+    names = [name for name in BOOK_SOURCES if name in enabled]
+    if not names:
         return []
-    return search_extra(client, ref, scorer, accept_score, names=["douban_books"])
+    return search_extra(client, ref, scorer, accept_score, names=names)
 
 
 def _provider(name: str, http: HttpClient):
@@ -173,6 +198,16 @@ def _provider(name: str, http: HttpClient):
         return SerpApiScholar(http, getattr(config, "SERPAPI_KEY", ""))
     if name == "douban_books":
         return DoubanBooks(http)
+    if name == "web_search":
+        return CqvipWeb(http)
+    if name == "web_cn":
+        return SoWeb(http)
+    if name == "bocha":
+        return BochaWeb(http, getattr(config, "BOCHA_API_KEY", ""))
+    if name == "google_books":
+        return GoogleBooks(http, getattr(config, "GOOGLE_BOOKS_API_KEY", ""))
+    if name == "open_library":
+        return OpenLibrary(http)
     return None
 
 

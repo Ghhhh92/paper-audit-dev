@@ -149,6 +149,18 @@ class HttpClient:
     def get(self, url: str, *, params: Optional[dict] = None, headers: Optional[dict] = None,
             cache_key: Optional[str] = None, as_json: bool = True) -> Optional[Any]:
         """GET 请求。404 返回 None；网络错误重试后抛出 SourceError。"""
+        return self._request("GET", url, params=params, headers=headers,
+                             cache_key=cache_key, as_json=as_json)
+
+    def post(self, url: str, *, json_body: Optional[dict] = None, headers: Optional[dict] = None,
+             cache_key: Optional[str] = None, as_json: bool = True) -> Optional[Any]:
+        """POST 请求（如博查 Web Search API）。缓存、限速和重试规则与 GET 一致。"""
+        return self._request("POST", url, json_body=json_body, headers=headers,
+                             cache_key=cache_key, as_json=as_json)
+
+    def _request(self, method: str, url: str, *, params: Optional[dict] = None,
+                 json_body: Optional[dict] = None, headers: Optional[dict] = None,
+                 cache_key: Optional[str] = None, as_json: bool = True) -> Optional[Any]:
         if cache_key:
             cached = self.cache.get(cache_key)
             if cached is not None:
@@ -160,7 +172,10 @@ class HttpClient:
                 time.sleep(min(8.0, 1.5 * (2 ** (attempt - 1))))
             self._limiter(host).wait()
             try:
-                resp = self.client.get(url, params=params, headers=headers)
+                if method == "POST":
+                    resp = self.client.post(url, params=params, json=json_body, headers=headers)
+                else:
+                    resp = self.client.get(url, params=params, headers=headers)
             except httpx.HTTPError as exc:          # 网络错误：重试
                 last_exc = exc
                 continue
@@ -192,5 +207,10 @@ DEFAULT_RATES = {
     "export.arxiv.org": 0.34,     # arXiv 要求约 3 秒一次
     "dblp.org": 1.0,
     "serpapi.com": 1.0,
+    "api.bochaai.com": 1.0,
+    "www.googleapis.com": 2.0,
+    "openlibrary.org": 2.0,
+    "www.so.com": 0.5,       # 网页搜索兜底，保守限速避免触发安全验证
     "book.douban.com": 0.5,   # 网页搜索而非公开 API，保守限速，避免给站点造成压力
+    "www.cqvip.com": 2.0,     # 维普检索网页兜底，保守限速避免触发安全验证
 }

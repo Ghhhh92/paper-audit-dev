@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 
-from ..models import Citation, Line, Sentence
+from ..models import Citation, Line, Location, Sentence
+from .references import author_surname
 from .regions import ABSTRACT_RE
 from .text import TextStream, expand_citation, looks_like_prose, split_sentences
 
@@ -54,7 +55,11 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
             blocks.setdefault(ln.block, []).append(ln)
     for block_lines in blocks.values():
         stream = TextStream.from_lines(block_lines)
+        table_block = all(ln.kind == "table" for ln in block_lines)
         for m in CITATION_RE.finditer(stream.text):
+            if table_block and _looks_like_range_only(m.group(0)):
+                # 表格单元格里的“[14–25]”“[8–25]”是数值区间/四分位距，不是文献引用区间
+                continue
             labels = [] if _latex_option(stream.text, m.start()) else _citation_labels(m.group(1))
             if labels:
                 citations.append(Citation(raw=m.group(0), labels=labels, sentence_id="",
@@ -62,9 +67,18 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
     return sentences, citations
 
 
+_RANGE_INTERVAL_RE = re.compile(r"\[\s*(\d{1,3})\s*[,，;；–—~～-]\s*(\d{1,3})\s*\]")
+
+
+def _looks_like_range_only(raw: str) -> bool:
+    return bool(re.fullmatch(r"\[\s*\d{1,3}\s*[–—~～-]\s*\d{1,3}\s*\]", raw))
+
+
 def drop_numeric_intervals(citations: list[Citation], refs: list) -> list[Citation]:
-    """去掉数值区间：“shorter side randomly sampled in [256, 480]”“scale jittering [256; 512]”。
-    只有两个编号、用逗号或分号隔开、都超出参考文献表的编号，而且第一个远大于（1.5 倍以上）最大编号时才去掉。
+    """去掉数值区间：“shorter side randomly sampled in [256, 480]”“scale jittering [256; 512]”
+    以及表格中的范围值 “[64–95]”。
+
+    只有两个编号、用逗号/分号/连接号隔开，且两个端点都超出参考文献表最大编号时才去掉。
     单个超出范围的编号仍保留——那正是“引用了不存在的文献”。"""
     numbered = [int(r.label) for r in refs if getattr(r, "numbered", False) and str(r.label).isdigit()]
     top = max(numbered) if numbered else len(refs)
@@ -72,11 +86,83 @@ def drop_numeric_intervals(citations: list[Citation], refs: list) -> list[Citati
         return citations
 
     def interval(c: Citation) -> bool:
-        if len(c.labels) != 2 or not re.fullmatch(r"\[\s*\d+\s*[,，;；]\s*\d+\s*\]", c.raw):
+        m = _RANGE_INTERVAL_RE.fullmatch(c.raw.strip())
+        if not m:
             return False
-        a, b = (int(x) for x in c.labels)
-        return a > top and b > top and a > 1.5 * top
+        a, b = int(m.group(1)), int(m.group(2))
+        return a > top and b > top
     return [c for c in citations if not interval(c)]
+
+
+_AUTHOR_YEAR_TOKEN_RE = re.compile(r"\b((?:19|20)\d{2})[a-z]?\b")
+# 姓氏和年份之间允许的连接词：et al.、and/& 第二作者、逗号/括号等
+_AUTHOR_YEAR_TAIL_RE = re.compile(
+    r"^(?:\s|[,，;；]|\(|（)*"
+    r"(?:(?:et\s+al\.?|等)\s*)?"
+    r"(?:(?:and|&|和)\s*(?:[A-Z][A-Za-z\u00c0-\u024f'’\-]+(?:\s+[A-Z][A-Za-z\u00c0-\u024f'’\-]+)?|[\u4e00-\u9fff]{1,4})\s*)?"
+    r"(?:\s|[,，;；]|\(|（)*$"
+)
+
+
+def extract_author_year_citations(sentences: list[Sentence], references: list) -> list[Citation]:
+    """为著者-出版年制参考文献提取正文引用，如 “(Smith et al., 2020)”“Smith and Lee (2019)”。
+
+    仅处理整张参考文献表都不是顺序编码制的情况；按第一作者姓氏 + 年份匹配，
+    定位沿用所在句子的位置。年份没写或姓氏解析不出的条目不强行匹配。
+    """
+    if not references or any(getattr(ref, "numbered", True) for ref in references):
+        return []
+    by_year: dict[str, list[tuple[str, str, re.Pattern]]] = {}
+    for ref in references:
+        if not ref.authors:
+            continue
+        surname = author_surname(ref.authors[0]).strip()
+        year_match = re.search(r"(?:19|20)\d{2}", ref.year or "")
+        if len(surname) < 2 or not year_match:
+            continue
+        year = year_match.group(0)
+        if re.search(r"[\u4e00-\u9fff]", surname):
+            pattern = re.compile(re.escape(surname), re.I)
+        else:
+            parts = [re.escape(part) for part in surname.split() if part]
+            if not parts:
+                continue
+            pattern = re.compile(rf"(?<![A-Za-z\u00c0-\u024f])" + r"\s+".join(parts) + r"(?![A-Za-z\u00c0-\u024f])", re.I)
+        by_year.setdefault(year, []).append((ref.label, surname, pattern))
+
+    citations: list[Citation] = []
+    seen: set[tuple[str, str, str]] = set()
+    for sentence in sentences:
+        text = sentence.text
+        for year_match in _AUTHOR_YEAR_TOKEN_RE.finditer(text):
+            candidates = by_year.get(year_match.group(1))
+            if not candidates:
+                continue
+            window_start = max(0, year_match.start() - 90)
+            before = text[window_start:year_match.start()]
+            for label, _surname, pattern in candidates:
+                for found in pattern.finditer(before):
+                    gap = before[found.end():]
+                    if not _AUTHOR_YEAR_TAIL_RE.fullmatch(gap):
+                        continue
+                    raw_start = window_start + found.start()
+                    if raw_start > 0 and text[raw_start - 1] in "(（":
+                        raw_start -= 1
+                    raw_end = year_match.end()
+                    if raw_end < len(text) and text[raw_end] in "))":
+                        raw_end += 1
+                    raw = text[raw_start:raw_end]
+                    key = (sentence.id, raw, label)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    citations.append(Citation(
+                        raw=raw, labels=[label], sentence_id=sentence.id,
+                        location=Location(page=sentence.location.page,
+                                          bboxes=list(sentence.location.bboxes), quote=raw[:80]),
+                    ))
+                    break
+    return citations
 
 
 def _citation_labels(inner: str) -> list[str]:

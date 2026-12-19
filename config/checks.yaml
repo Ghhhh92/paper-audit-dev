@@ -4,7 +4,7 @@ checks:
   ai_image:
     suspect_threshold: 0.7
   reference_existence:
-    workers: 4
+    workers: 2
     check_retraction: true      # 被引文献已撤稿时给出提示
   citation_metadata:
-    workers: 4
+    workers: 2

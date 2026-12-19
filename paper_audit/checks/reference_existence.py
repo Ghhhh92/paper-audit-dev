@@ -4,8 +4,10 @@
 DOI 在 doi.org 有效但不是 Crossref/DataCite 登记的（中文期刊常见）时，继续抓 DOI 落地页上的
 标准元数据（citation_* 标签或中文 DOI 多重解析页字段）来比对题名、作者和年份，可在 citation_metadata 中继续比对。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
-（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
-额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。
+（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban /
+google_books / open_library 时额外用豆瓣读书、Google Books、Open Library 补查图书（只确认书目存在）；
+PA_EXTRA_SOURCES=web_search / web_cn / bocha 时再用维普、360 搜索网页或博查 Web Search API 补查
+中文期刊（只确认题名+作者/期刊同时出现，不核对卷期页码）。
 查不到可靠记录的标为“待核实”，不判定为编造，并附万方/必应网页/知网/Google Scholar/百度学术/豆瓣读书的人工核验链接。
 “待核实”项会带 `details.fabrication_risk`（high / medium / low）帮助人工排优先级：DOI 查不到、
 原文残留大模型对话文字、或英文期刊格式但 Crossref 无相近记录为 high；图书、报告、中文文献等
@@ -24,7 +26,7 @@ DOI 在 doi.org 也查不到时，无论中英文都标“待核实”：这是�
     doi_mismatch                确认/疑似   重要      DOI 指向了另一篇文献（题名、作者都对不上）
     doi_not_found               待核实      重要      DOI 在 Crossref 和 doi.org 都查不到，但文献本身已核实存在
     not_found / weak_match      待核实      重要/一般  题名检索没有可靠匹配
-    book_record_found           提示        信息      豆瓣找到书目，仅确认可能存在，版本仍需人工核对
+    book_record_found           提示        信息      图书源找到书目，仅确认可能存在，版本仍需人工核对
     reference_parse_incomplete  无法评估    信息      文献字段解析不完整（《》有书名时仍尝试图书补查）
     cjk_not_supported           无法评估    信息      中文文献，Crossref 覆盖不到
     type_not_supported          无法评估    信息      专著、学位论文等 Crossref 收录很少的类型
@@ -43,9 +45,13 @@ from difflib import SequenceMatcher
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
+from ..sources.resolver import BOOK_SOURCES
 from ._crossref import (_book_base_title, _has_cjk, _is_chinese_book, _normalize, _record_authors,
                         _same_surname, _same_work, _title, _title_similarity, _titles, _year,
                         resolve, resolve_all, retraction_note)
+
+BOOK_SOURCE_LABELS = {"douban_books": "豆瓣读书", "google_books": "Google Books",
+                      "open_library": "Open Library"}
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
 UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
@@ -80,7 +86,7 @@ class ReferenceExistenceCheck(Check):
     name = "参考文献真实性"
     description = "按 DOI 或题名、作者核实文献是否存在，并检查 DOI 是否指向另一篇文献。"
     order = 10
-    default_config = {"workers": 4, "check_retraction": True}
+    default_config = {"workers": 2, "check_retraction": True}
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         refs = ctx.doc.references
@@ -90,7 +96,7 @@ class ReferenceExistenceCheck(Check):
             return self.not_assessable("offline", "离线模式，未核验参考文献")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
         resolvable = [ref for ref in refs if _can_resolve(ref)]
-        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
+        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 2), adjudicator=adjudicator)
 
         findings = []
         verified = to_verify = errors = uncovered = mismatched = retracted = 0
@@ -122,14 +128,15 @@ class ReferenceExistenceCheck(Check):
 
             if result.status == "verified":
                 verified += 1
-                if result.record and result.record.get("_source") == "douban_books":
-                    # 豆瓣搜索页只能证明有同名/相关书目，不能确认具体版本、卷次或引文内容
+                if result.record and result.record.get("_source") in BOOK_SOURCES:
+                    # 图书搜索页只能证明有同名/相关书目，不能确认具体版本、卷次或引文内容
+                    source_label = BOOK_SOURCE_LABELS.get(result.record.get("_source"), "图书来源")
                     findings.append(self.finding(
                         Status.ADVISORY, "book_record_found", f"参考文献 [{ref.label}] 找到书目记录",
                         severity=Severity.INFO, location=ref.location,
-                        message="已在豆瓣读书找到高度匹配的书目记录，仅说明该书可能存在；"
+                        message=f"已在{source_label}找到高度匹配的书目记录，仅说明该书可能存在；"
                                 "搜索页不能确认本条引用的具体版本、卷次、页码或观点，请结合版权页与原文核对。",
-                        evidence=[Evidence(label="豆瓣读书书目", text=_record_title(result.record),
+                        evidence=[Evidence(label=f"{source_label}书目", text=_record_title(result.record),
                                            url=_record_url(result.record))],
                         ref_label=ref.label,
                         details={"existence_verified": True, "metadata_available": False}))
@@ -168,14 +175,16 @@ class ReferenceExistenceCheck(Check):
             if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
                 uncovered += 1
                 reason_code, reason_message = _uncovered_reason(ref)  # type: ignore[misc]
-                if result.candidates and any(r.get("_source") == "douban_books"
+                kind = _reference_kind(ref)
+                if result.candidates and any(r.get("_source") in BOOK_SOURCES
                                              for _, r in result.candidates):
-                    reason_message += " 豆瓣读书未返回同时满足书名与作者/年份条件的可靠匹配，" \
+                    reason_message += " 图书来源未返回同时满足书名与作者/年份条件的可靠匹配，" \
                                       "这不代表文献不存在。"
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, reason_code, f"参考文献 [{ref.label}] 无法自动核验",
                     severity=Severity.INFO, location=ref.location, message=reason_message,
-                    evidence=_search_links(ref), ref_label=ref.label))
+                    evidence=_search_links(ref), ref_label=ref.label,
+                    details={"reference_kind": kind} if kind else None))
                 continue
             if result.status == "error":
                 errors += 1
@@ -387,12 +396,45 @@ def _can_resolve(ref) -> bool:
     return bool((ref.title or "").strip())
 
 
+def _reference_kind(ref) -> str:
+    """把覆盖不到的中文文献再分成学位论文/图书/会议/网页，便于给出更准确的提示。"""
+    raw = f"{getattr(ref, 'raw', '') or ''} {getattr(ref, 'title', '') or ''}"
+    venue = getattr(ref, "venue", "") or ""
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type == "D" or re.search(
+            r"硕士|博士|学位论文|dissertation|doctoral\s+thesis|master['’]?s\s+thesis|ph\.?d\.?\s+(?:thesis|dissertation)",
+            raw, re.I):
+        return "thesis"
+    if doc_type == "C" or re.search(r"会议|conference|symposium|workshop|文摘选集|会刊", raw, re.I):
+        return "conference"
+    if re.search(r"取自\s*https?://|新华网|人民网|光明网|中国新闻网|央视网|新浪网|搜狐网|网易网", raw, re.I):
+        return "news"
+    if doc_type in ("M", "G", "Z", "R") or "出版社" in (raw + venue) or re.search(
+            r"\b(?:University Press|Press|Publishing|Publishers|Books)\b|\(pp\.", raw + venue, re.I):
+        return "book"
+    return ""
+
+
 def _uncovered_reason(ref) -> tuple[str, str] | None:
     """Crossref 覆盖不到这条文献的原因：(原因代码, 说明)；能覆盖时返回 None。"""
     query_title = _book_base_title(ref.raw or "") or ref.title
-    if _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1]):
-        return ("cjk_not_supported", "中文文献大多没有在 Crossref 登记，系统暂时无法自动核验。"
-                "这不代表文献有问题，请在中国知网、万方等数据库核对。")
+    has_cjk = _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1])
+    kind = _reference_kind(ref)
+    kind_messages = {
+        "thesis": "该文献是学位论文，期刊数据库和 Crossref 通常不收录学位论文，系统无法自动核验；"
+                  "请到知网/万方学位论文库或学校图书馆人工核对。",
+        "book": "该文献是图书/专著（含章节），期刊数据库覆盖有限，系统无法自动核验；"
+                "请结合豆瓣读书、图书馆目录或出版社页面人工核对。",
+        "conference": "该文献是会议论文/会议文摘，公开期刊库检索不稳定，系统无法自动核验；"
+                      "请到会议论文集或万方/知网人工核对。",
+        "news": "该文献是新闻/网页来源，不属于学术期刊数据库核验范围；"
+                "请直接打开原文链接核对。",
+    }
+    if kind:
+        return ("cjk_not_supported" if has_cjk else "type_not_supported", kind_messages[kind])
+    if has_cjk:
+        return ("cjk_not_supported", "中文期刊文献在 Crossref/维普未找到可靠记录，系统暂时无法自动核验。"
+                "这不代表文献有问题，请点击下方链接到知网、万方等数据库核对。")
     if ref.doc_type in UNCOVERED_TYPES:
         kind = UNCOVERED_TYPES[ref.doc_type]
         return ("type_not_supported", f"该文献是{kind}，Crossref 对这类文献收录很少，系统无法自动核验，请人工核对。")

@@ -223,7 +223,8 @@ class NumberingCheck(Check):
         reported_sub: set[tuple[str, str]] = set()
         mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
-            if m.label not in figures:
+            matched = _matching_objects(m.label, figures)
+            if not matched:
                 if _numbered_children(m.label, figures) or _implausible(m.label, figures):
                     continue          # “Figure 1” 是按章编号 Figure 1.1–1.3 的统称，不算不存在
                 if m.label in reported_missing:
@@ -235,12 +236,27 @@ class NumberingCheck(Check):
                     status, "figure_number_missing", f"正文提到的图 {m.label} 不存在",
                     severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
                 continue
-            fig = figures[m.label]
+            fig = matched[0]
+            available_sub = set(fig.subfigures)
+            for item in matched:
+                if item is not fig:
+                    available_sub |= set(item.subfigures)
+                suffix = _label_suffix(canonical_label(item.label))
+                if suffix:
+                    available_sub.add(suffix)
             for letter in m.subfigures:
-                if fig.subfigures and letter not in fig.subfigures and (m.label, letter) not in reported_sub:
+                if available_sub and letter not in available_sub and (m.label, letter) not in reported_sub:
                     reported_sub.add((m.label, letter))
                     status = Status.CONFIRMED
-                    message = f"图注中列出的子图为 {fig.subfigures[0]}–{fig.subfigures[-1]}。"
+                    if len(fig.subfigures) == 1:
+                        listed = fig.subfigures[0]
+                    elif fig.subfigures and all(ord(b) - ord(a) == 1 for a, b in zip(fig.subfigures, fig.subfigures[1:])):
+                        listed = f"{fig.subfigures[0]}–{fig.subfigures[-1]}"
+                    elif available_sub:
+                        listed = "、".join(sorted(available_sub))
+                    else:
+                        listed = "无"
+                    message = f"图注中列出的子图为 {listed}。"
                     proof = evidence.subfigure_line(doc, fig.location.page, letter)
                     if proof is not None:
                         status = Status.NOT_ASSESSABLE
@@ -252,8 +268,9 @@ class NumberingCheck(Check):
 
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "figure"):
-            if m.label in figures:
-                mentioned.add(m.label)
+            matched = _matching_objects(m.label, figures)
+            if matched:
+                mentioned.update(canonical_label(item.label) for item in matched)
             else:
                 mentioned |= _numbered_children(m.label, figures)
         appendix = _appendix_start(doc)
@@ -287,9 +304,15 @@ class NumberingCheck(Check):
             return []
         findings: list[Finding] = []
         reported_missing: set[str] = set()
+        range_mentioned: set[str] = set()
         mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
-            if m.label not in tables:
+            matched = _matching_objects(m.label, tables)
+            if not matched:
+                anchored = _anchored_table_range(m, tables)
+                if anchored is not None:
+                    range_mentioned.update(anchored)
+                    continue          # “Table 14-25” 是表号区间（至少一个端点存在），不能把 “14-25” 当成单个表号
                 if _numbered_children(m.label, tables) or _implausible(m.label, tables):
                     continue          # 按章编号的“表 3”同理
                 if m.label in reported_missing:
@@ -301,10 +324,11 @@ class NumberingCheck(Check):
                     status, "table_number_missing", f"正文提到的表 {m.label} 不存在",
                     severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
 
-        mentioned: set[str] = set()
+        mentioned: set[str] = set(range_mentioned)
         for m in (x for x in mentions if x.kind == "table"):
-            if m.label in tables:
-                mentioned.add(m.label)
+            matched = _matching_objects(m.label, tables)
+            if matched:
+                mentioned.update(canonical_label(item.label) for item in matched)
             else:
                 mentioned |= _numbered_children(m.label, tables)
         appendix = _appendix_start(doc)
@@ -339,6 +363,8 @@ class NumberingCheck(Check):
         reported: set[str] = set()
         for m in (x for x in mentions if x.kind == "equation"):
             if m.label not in equations and m.label not in reported:
+                if _equation_mention_is_reference(doc, m):
+                    continue          # “using the Institute of Medicine equations (28)”：括号数字是参考文献 28，不是公式号
                 reported.add(m.label)
                 status = Status.CONFIRMED
                 message = f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。"
@@ -353,6 +379,29 @@ class NumberingCheck(Check):
     @staticmethod
     def _locate(doc: PaperDoc, mention: _Mention):
         return locate_text(doc, mention.raw, page=mention.sentence.location.page) or mention.sentence.location
+
+
+def _equation_mention_is_reference(doc: PaperDoc, mention: _Mention) -> bool:
+    """括号式参考文献编号有时紧跟在 “equations” 后，如 “... Institute of Medicine equations (28)”。"""
+    ref = next((r for r in doc.references if canonical_label(r.label) == mention.label), None)
+    if ref is None:
+        return False
+    text = mention.sentence.text
+    idx = text.find(mention.raw)
+    if idx < 0:
+        return False
+    before = text[max(0, idx - 160):idx]
+    if not before:
+        return False
+    names = []
+    if ref.authors:
+        first_author = ref.authors[0]
+        names.extend(piece.strip() for piece in re.split(r"\.\s+", first_author) if piece.strip())
+        surname = author_surname(first_author)
+        if surname:
+            names.append(surname)
+    return any(len(name) >= 4 and re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", before, re.I)
+               for name in names)
 
 
 _CONTENT_STOP = set("图表的是在与和及为了中上下所示如见一二三四五六七八九十本文我们其这那有无不对从到由按个种条项".split())
@@ -457,6 +506,13 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
         if _refers_to_other_source(text, end):
             pos = end                  # “Fig. 7 in [17]”：引用的是另一篇文献里的图，不是本文的图
             continue
+        if prefix.start() == 0 and text[end:end + 1] == ")":
+            pos = end                  # 页首页尾被截断的“Fig. 25).”残句，前缀“Supplementary (”在上一页/上一栏丢失
+            continue
+        if re.match(r"\s*\)[.,;]?\s*$", text[end:]) \
+                and re.search(r"(?<!\w)\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?){2,}", text[max(0, prefix.start() - 80):prefix.start()]):
+            pos = end                  # 图内坐标/刻度的数字串和正文残行粘连成句（“generations 0 100 100 220 0 … Fig. 25).”）
+            continue
         if re.match(r"(?:\s+[-+]?\d+(?:\.\d+)?%?){2,}", text[end:end + 40]):
             pos = end                     # “Table 81.4 51.3 73.68 …”：表格数据行（类别名 Table 后面是数值），不是提及
             continue
@@ -496,6 +552,11 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
             if nxt is None:
                 break
             label2, subs2, end2 = nxt
+            if kind == "figure":
+                if text[end2:end2 + 1] in "%％":
+                    break              # “Fig. 2, 17.9%”：逗号后是百分比，不是另一张图
+                if re.match(r"[-–—][A-Za-z]{2,}", text[end2:]):
+                    break              # “Figure 4, 4E-BP1”：逗号后是蛋白名/化学名，不是子图 E
             if chinese and _is_quantifier(text, end2):
                 break
             out.append(_ParsedMention(kind, canonical_label(label2), subs2, text[prefix.start():end2]))
@@ -576,6 +637,38 @@ def _appendix_start(doc: PaperDoc) -> tuple[int, float] | None:
     return last.location.page, max((b[3] for b in last.location.bboxes), default=0)
 
 
+def _split_sub_label(label: str) -> tuple[str, str]:
+    """判断编号是不是带字母后缀的子编号：“6A”→("6","a")，“1b”→("1","b")。"""
+    low = canonical_label(label).lower()
+    m = re.fullmatch(r"(.*?\d)([a-z])", low)
+    return (m.group(1), m.group(2)) if m else (low, "")
+
+
+def _label_suffix(label: str) -> str:
+    return _split_sub_label(label)[1]
+
+
+def _matching_objects(label: str, known: dict) -> list:
+    """把正文的“图1”“表6”与图注“FIG. 1a/1b”“TABLE 6A/6B”对应起来。
+
+    有些期刊把子图/分表直接命名成主编号带字母（如 FIG. 1a、TABLE 6A），正文却写“图1”“表6”；
+    按基础编号匹配，避免把确实存在的图表误报成缺失。
+    """
+    low = canonical_label(label).lower()
+    exact = [v for k, v in known.items() if k.lower() == low]
+    if exact:
+        return exact
+    base, suffix = _split_sub_label(label)
+    matched = []
+    for key, value in known.items():
+        key_base, key_suffix = _split_sub_label(key)
+        if key_base == low:              # 正文说“图1”，图注是 FIG. 1a/1b
+            matched.append(value)
+        elif suffix and key_base == base and not key_suffix:   # 正文说“图1a”，图注只有图1
+            matched.append(value)
+    return matched
+
+
 def _numbered_children(label: str, known: set[str]) -> set[str]:
     """按章编号的父编号：“1” → {“1-1”, “1-2”, …}。"""
     prefix = label + "-"
@@ -609,8 +702,11 @@ SUPPLEMENT_BEFORE_RE = re.compile(r"(?:Supplementa(?:ry|l)|Suppl\.|Supporting(?:
 
 
 def _refers_to_other_source(text: str, end: int) -> bool:
-    """“Fig. 7 in [17]”“Table 2 in 17”：正文说这是被引文献里的图/表，不是本文图表。"""
-    return bool(re.match(r"\s+(?:in|of)\s+\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", text[end:]))
+    """“Fig. 7 in [17]”“Table 2 in 17”“following Fig. 8(c) in ref. 23”：正文说这是被引文献里的图/表，不是本文图表。"""
+    tail = text[end:end + 120]
+    if re.match(r"\s+(?:in|of)\s+\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", tail):
+        return True
+    return bool(re.search(r"\b(?:in|of)\s+(?:ref(?:erence)?\.?)\s*\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", tail, re.I))
 
 
 def _in_citation(text: str, pos: int) -> bool:
@@ -673,6 +769,20 @@ def _drop_footnote_mark(m: _Mention, known: set[str]) -> str:
     return head if re.match(r"\s+[A-Z]", after) else label
 
 
+def _anchored_table_range(m: _Mention, known: dict[str, object]) -> set[str] | None:
+    """单数写法 “Table 14-25” 若区间端点中至少有一个确实存在，按表号区间处理，而不是单个表号。"""
+    if m.kind != "table" or "-" not in m.label:
+        return None
+    if not re.match(r"^(?:Table(?!s)|Tab\.?|表)\s", m.raw, re.I):
+        return None
+    a, b = m.label.split("-", 1)
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 60:
+        return None
+    if a not in known and b not in known:
+        return None
+    return {label for label in known if label.isdigit() and int(a) <= int(label) <= int(b)}
+
+
 def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
     """“Figs. 2-4” 在按章编号的论文里是图 2-4，在普通论文里是图 2 到图 4。
 
@@ -681,8 +791,10 @@ def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
     if "-" not in m.label or m.label in known or any("-" in k for k in known):
         return [m]
     a, b = m.label.split("-", 1)
-    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?)\s", m.raw)       # “Tables 6-30 exhibit …”
-    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= (60 if plural else 20):
+    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?|图|表)\s", m.raw)       # “Tables 6-30 exhibit …”
+    if not plural:
+        return [m]          # 单数 “Table 14-25” 更像一个异常编号/排版错误，不展开成十几个不存在的表
+    if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 60:
         return [m]
     return [_Mention(m.kind, str(n), [], m.raw, m.sentence) for n in range(int(a), int(b) + 1)]
 

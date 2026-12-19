@@ -6,6 +6,7 @@
     POST /api/papers/{id}/reviews            在同一篇论文上发起审查（可只跑指定核查项）
     POST /api/reviews                        上传 PDF 并审查（同步执行，返回结果）
     GET  /api/reviews                        历史审查
+    DELETE /api/reviews                      清除历史审查记录（进行中的任务保留）
     POST /api/reviews/async                  上传 PDF 后立即返回，审查在后台执行
     GET  /api/reviews/{review_id}            审查结果（进行中也可查询）
     GET  /api/reviews/{review_id}/events     SSE 实时进度
@@ -262,15 +263,43 @@ def list_reviews() -> list[dict]:
     return items
 
 
+@app.delete("/api/reviews")
+def clear_reviews() -> dict:
+    """清除历史记录：删除已结束（含服务重启后残留）的审查目录，进行中的任务跳过。"""
+    root = config.DATA_DIR / "reviews"
+    if not root.exists():
+        return {"deleted": 0, "skipped": 0}
+    active = jobs.active_ids()
+    deleted_ids: list[str] = []
+    skipped = 0
+    for path in list(root.iterdir()):
+        if not path.is_dir() or path.is_symlink() or not re.fullmatch(r"[0-9a-f]{12}", path.name):
+            continue
+        if path.name in active:
+            skipped += 1
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            skipped += 1
+            continue
+        deleted_ids.append(path.name)
+    jobs.forget(deleted_ids)
+    return {"deleted": len(deleted_ids), "skipped": skipped}
+
+
 @app.get("/api/reviews/{review_id}")
 def get_review(review_id: str) -> dict:
-    data = storage.read_json(review_dir(review_id) / "result.json")
-    return _with_counts(data)
+    data = _with_counts(storage.read_json(review_dir(review_id) / "result.json"))
+    if jobs.known(review_id):
+        # 当前已产生的事件数：前端从该位置继续订阅 SSE，刷新页面时不会重放旧进度
+        data["events_seq"] = jobs.event_cursor(review_id)
+    return data
 
 
 @app.get("/api/reviews/{review_id}/events")
 def review_events(review_id: str, since: int = 0) -> StreamingResponse:
-    """SSE 进度：status、parsed、check_done、check_failed、done、failed。"""
+    """SSE 进度：progress、status、parsed、check_start、check_done、check_failed、stage、done、failed。"""
     folder = review_dir(review_id)
     data = storage.read_json(folder / "result.json")
 
