@@ -221,6 +221,7 @@ class CheckRun(BaseModel):
     status: Literal["done", "failed", "not_implemented"]
     summary: str = ""
     error: str = ""
+    details: dict = Field(default_factory=dict)   # 结构化覆盖统计等；旧结果没有该字段时为空
 
 
 def now_iso() -> str:

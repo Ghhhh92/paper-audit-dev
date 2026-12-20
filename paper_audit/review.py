@@ -73,6 +73,7 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
         try:
             outcome = cls().run(CheckContext(doc=doc, services=services, config=cfg))
             run.summary = outcome.summary
+            run.details = outcome.details
             findings.extend(outcome.findings)
         except NotImplementedError as exc:
             run.status, run.summary = "not_implemented", str(exc) or "尚未实现"
