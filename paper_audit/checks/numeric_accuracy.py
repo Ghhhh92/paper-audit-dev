@@ -41,23 +41,27 @@ INT_COMMA = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # “45/120 (37.5%)”“409,031/5,100,000 (8.0%)”
 EXPLICIT_RATIO_RE = re.compile(
     rf"(?<![\d.,])(?P<n>{INT_COMMA})\s*/\s*(?P<N>{INT_COMMA})\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]")
+# “2 of 40 (5.0%)”“3 of 11 (27.3%)”：of 明确给出分母的占比写法
+OF_RATIO_RE = re.compile(
+    rf"(?<![\d.,])(?P<n>{INT_COMMA})\s+of\s+(?:the\s+|all\s+|these\s+)?(?P<N>{INT_COMMA})\s*"
+    rf"[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]", re.I)
 # “45 (37.5%)”，n 只取整数；前面是 “/” 的属于上一种写法；前面是逗号时不能把 “409,031” 拆成 “031”
 COUNT_PERCENT_RE = re.compile(
     rf"(?<![\d.,/])(?P<n>{INT_COMMA})\s*(?:[人名例个张份只篇所家次项位])?\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]"
 )
 # 句中的总数（分母）
 TOTAL_PATTERNS = [
-    # “rate of 785 (65.4%)” 里的 785 是占比的分子，不是总数
-    re.compile(rf"\bof (?:the |all |these )?(?P<N>{INT_COMMA})\b"
+    # “rate of 785 (65.4%)” 里的 785 是占比的分子，不是总数；“of 36.7–38.7%”不能截出 36
+    re.compile(rf"\bof (?:the |all |these )?(?P<N>{INT_COMMA})(?![\d.]|,\d)\b"
                rf"(?!\s*[(（]\s*{NUM}\s*[%％])", re.I),
     # “438,835 cases (8.6%)” 里的 438,835 是这一类的计数，不是总数：紧跟百分比时排除
-    re.compile(rf"\b(?P<N>{INT_COMMA}) (?:participants|patients|subjects|respondents|samples|images|cases)\b"
+    re.compile(rf"\b(?P<N>{INT_COMMA})(?![\d.]|,\d) (?:participants|patients|subjects|respondents|samples|images|cases)\b"
                rf"(?!\s*[(（]\s*{NUM}\s*[%％])", re.I),
     re.compile(rf"在[^，。；]{{0,20}}?(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)[^，。；]{{0,10}}?中"),
     re.compile(rf"共[^，。；]{{0,8}}?(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)"),
     re.compile(rf"(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)[^，。；]{{0,8}}?中"),
     # “受试者（n=120）中”是总数；“N = 1000 (55.8%)”里的 N 是实验参数，不是比例分母
-    re.compile(rf"\b[nN]\s*=\s*(?P<N>{INT_COMMA})\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
+    re.compile(rf"\b[nN]\s*=\s*(?P<N>{INT_COMMA})(?![\d.]|,\d)\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
                r"participants?|patients?|subjects?|samples?|cases?|images?)", re.I),
 ]
 
@@ -143,34 +147,59 @@ class NumericAccuracyCheck(Check):
 
     def _detect_explicit_ratio(self, doc: PaperDoc, s: Sentence) -> tuple[list[Finding], int]:
         findings, checked = [], 0
-        for m in EXPLICIT_RATIO_RE.finditer(s.text):
-            n, total, reported = to_decimal(m.group("n")), to_decimal(m.group("N")), m.group("p")
-            if total == 0:
-                continue
-            checked += 1
-            computed = n / total * 100
-            if not within_rounding(computed, reported, allow_truncation=True):
-                findings.append(self._ratio_finding(doc, s, m.group(0), Status.CONFIRMED, m.group("n"),
-                                                    m.group("N"), computed, reported))
+        seen: set[tuple[int, int]] = set()
+        for regex in (EXPLICIT_RATIO_RE, OF_RATIO_RE):
+            for m in regex.finditer(s.text):
+                if any(a <= m.start() < b for a, b in seen):
+                    continue
+                seen.add(m.span())
+                n, total, reported = to_decimal(m.group("n")), to_decimal(m.group("N")), m.group("p")
+                if total == 0:
+                    continue
+                checked += 1
+                computed = n / total * 100
+                if not within_rounding(computed, reported, allow_truncation=True):
+                    findings.append(self._ratio_finding(doc, s, m.group(0), Status.CONFIRMED, m.group("n"),
+                                                        m.group("N"), computed, reported))
         return findings, checked
 
     def _detect_count_percent(self, doc: PaperDoc, s: Sentence) -> tuple[list[Finding], int]:
         pairs = list(COUNT_PERCENT_RE.finditer(s.text))
-        total_raw = self._find_total(s.text)
+        explicit_spans = [m.span() for m in EXPLICIT_RATIO_RE.finditer(s.text)] + \
+                         [m.span() for m in OF_RATIO_RE.finditer(s.text)]
+        pairs = [m for m in pairs if not any(a <= m.start() and m.end() <= b for a, b in explicit_spans)]
+        masked = list(s.text)
+        for a, b in explicit_spans:
+            for i in range(a, b):
+                masked[i] = " "
+        total_raw = self._find_total("".join(masked))
         if not pairs or total_raw is None or to_decimal(total_raw) == 0:
             return [], 0
         total = to_decimal(total_raw)
-        results = []      # (匹配, 重算结果, 是否一致)
+        results = []      # (匹配, 重算结果, 是否一致, 是否被同句前文基数解释)
+        prior_bases: list[Decimal] = []
         for m in pairs:
             n = to_decimal(m.group("n"))
-            if n > total:
-                continue  # 部分大于总数，说明找到的“总数”不是这个比例的分母
             computed = n / total * 100
-            results.append((m, computed, within_rounding(computed, m.group("p"), allow_truncation=True)))
-        consistent = sum(1 for *_, ok in results if ok)
+            ok = n <= total and within_rounding(computed, m.group("p"), allow_truncation=True)
+            explained_by_prior = False
+            if not ok:
+                for base in prior_bases:
+                    if base >= n and within_rounding(n / base * 100, m.group("p"), allow_truncation=True):
+                        explained_by_prior = True
+                        break
+            if n <= total:
+                results.append((m, computed, ok, explained_by_prior))
+            # “20 (16.5%) ... including 4 patients (20%) ... 8 (40%)”：前面的分组计数可作后文隐含分母
+            if n > 0:
+                prior_bases.append(n)
+        consistent = sum(1 for _, _, ok, explained in results if ok or explained)
+        if consistent == 0:
+            # 句中找到的总数一个比例都解释不了，说明分母候选不对；宁可跳过，不拿它报确认/疑似
+            return [], len(results)
         findings = []
-        for m, computed, ok in results:
-            if ok:
+        for m, computed, ok, explained in results:
+            if ok or explained:
                 continue
             status = Status.CONFIRMED if consistent >= 1 else Status.SUSPECTED
             findings.append(self._ratio_finding(doc, s, m.group(0), status, m.group("n"), total_raw, computed,
@@ -331,6 +360,14 @@ class NumericAccuracyCheck(Check):
                 continue  # 小数不是计数
             if re.match(r"\s*[%％]", parts_text[m.end():]):
                 continue  # 百分比不是计数
+            # “stage 3”“grade 2”“week 4”里的数字是分期/分级/时间标签，不是样本数
+            if re.search(r"\b(?:stage|phase|step|grade|class|level|group|type|arm|line|week|day|month|year|visit|cycle|"
+                         r"figure|fig\.?|table|section|chapter|appendix|supplement(?:ary)?)\s*$",
+                         parts_text[max(0, m.start() - 22):m.start()], re.I):
+                continue
+            if re.search(r"\b(?:stage|phase|step|grade|class|level)\s*$",
+                         parts_text[max(0, m.start() - 22):m.start()], re.I):
+                continue
             if unit and not re.match(rf"\s*{re.escape(unit)}", parts_text[m.end():]):
                 continue  # 总数带单位时，只取同单位的部分
             value = to_decimal(raw)
@@ -407,24 +444,36 @@ class NumericAccuracyCheck(Check):
             for total_row in total_rows:
                 total_cells = table.rows[total_row]
                 for col in range(1, min(len(header), len(total_cells))):
+                    if re.search(r"\b(?:year|years|date|timepoint|月份|年份|年度)\b", header[col], re.I) \
+                            or re.search(r"年份|年度|日期", header[col]):
+                        continue
                     total_text = total_cells[col].strip()
                     if not re.fullmatch(r"\d[\d,]*", total_text):
                         continue
                     data_texts: list[str] = []
+                    data_rows: list[int] = []
                     for r in range(1, total_row):
-                        if col >= len(table.rows[r]):
-                            data_texts = []
-                            break
-                        text = table.rows[r][col].strip()
+                        row = table.rows[r]
+                        if not row or col >= len(row):
+                            continue
+                        first = row[0].strip()
+                        if not first or TABLE_TOTAL_ROW_RE.match(first):
+                            continue
+                        if re.match(r"^(?:year|year\s*\(|年份|年度)", first, re.I):
+                            continue
+                        text = row[col].strip()
                         if not re.fullmatch(r"\d[\d,]*", text):
-                            data_texts = []
-                            break
+                            continue
                         data_texts.append(text)
+                        data_rows.append(r)
                     if len(data_texts) < 2:
                         continue
                     computed = sum((to_decimal(text) for text in data_texts), Decimal(0))
                     total = to_decimal(total_text)
                     if computed == total:
+                        continue
+                    # LSS 表等首行被并入子表头/分组行：去掉第一行数据后恰好等于合计，按解析问题跳过，不报 finding
+                    if len(data_texts) >= 3 and sum((to_decimal(t) for t in data_texts[1:]), Decimal(0)) == total:
                         continue
                     bbox = None
                     if total_row < len(table.cell_bboxes) and col < len(table.cell_bboxes[total_row]):
@@ -460,6 +509,8 @@ class NumericAccuracyCheck(Check):
             header = table.rows[0]
             caption_metric = vocab.metric_in(table.caption or "")
             for col in range(1, len(header)):
+                if re.search(r"年份|年度|日期", header[col]) or re.fullmatch(r"\s*(?:year|years|date|timepoint)\s*", header[col], re.I):
+                    continue
                 metric = vocab.metric_in(header[col])
                 if metric is None and caption_metric and len(header) == 2:
                     metric = caption_metric
@@ -471,6 +522,8 @@ class NumericAccuracyCheck(Check):
                         continue
                     if not table.rows[row][0].strip() and any(cell.strip() for cell in table.rows[row][1:]):
                         # 首列为空的分组/续行（如 2^10 序列长度组头），不是数据行
+                        continue
+                    if TABLE_TOTAL_ROW_RE.match(table.rows[row][0].strip()):
                         continue
                     previous = table.rows[row][col - 1].strip() if col > 0 else ""
                     if previous in {"·", "×"} or previous.endswith(("·", "×")):

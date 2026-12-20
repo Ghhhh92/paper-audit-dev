@@ -105,7 +105,7 @@ EN_BIO_RE = re.compile(r"^[A-Z][a-zA-Z\-']+(?:\s+[A-Z]\.)*(?:\s+[A-Z][a-zA-Z\-']
                        r"(?:\((?:S|M|SM|F|LS|GS)[^)]{0,30}\)\s*)?"
                        r"(?:received|is currently|is a|is an|was born|is with|has been|is pursuing|is working)\b")
 EDITOR_RE = re.compile(r"^[(（]?\s*责任编辑")
-REF_START_RE = re.compile(r"^\[(\d{1,3})\]|^(\d{1,3})\.?\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
+REF_START_RE = re.compile(r"^\[(\d{1,3})\]|^(\d{1,3})(?:\.(?!\d)\s*|\s+)(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
 # 首页著录信息、页脚注释（不进入句子）
 META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识码|文献标志码|文章编号|DOI\s*[:：]|引用格式|引文格式|"
                           r"收稿日期|修回日期|改回日期|录用日期|网络出版|通信作者|通讯作者|\*\s*通信作者|基金项目|"
@@ -119,8 +119,10 @@ META_LINE_RE = re.compile(r"^(?:中图分类号|中图法分类号|文献标识�
 
 LABEL = r"S?\d+(?:[.\-]\d+)*[A-Za-z]?"
 # 英文图注：“Fig. 3.”“Table 2:”，或中英双语期刊的 “Fig. 8 Amplitude image …”“Tab. 7 Detection …”（编号后直接接大写词）
-EN_CAPTION_RE = re.compile(rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
-                           r"\s*(?:[.:|](?!\d)|$|\s+(?=[A-Z“\"])|\s+(?=[a-z][a-z0-9\-]*\d)|(?=[A-Z][a-z]))")  # 也接受 “Table 1Site …”“Figure 1 | …”“Table 27 int8 …”；
+EN_CAPTION_RE = re.compile(
+    rf"^(?P<kind>Fig\.?|Figure|FIGURE|FIG\.?|Table|TABLE|Tab\.)\s*(?P<label>{LABEL}|[IVX]{{1,6}})"
+    r"(?:\s*[.:|](?!\d)|$|\s+(?=[A-Z\u00c0-\u024f\u0370-\u03ff“\"'])|\s+(?=[a-z][a-z0-9\-]*\d)|"
+    r"(?=[A-Z][a-z])|\s+[a-z]\s+(?=[A-Z0-9\u00c0-\u024f\u0370-\u03ff“\"']))")  # 也接受 “Fig. 1 a Growth…”“Fig. 8 β-catenin …” 等；
                                                                                     # “Table 5.3, surpassing…” 是正文
 # PLOS 补充材料图注：“S1 Fig. …”“S2 Table. …”（编号写在 Fig/Table 前面）
 PLOS_CAPTION_RE = re.compile(r"^(?P<label>S\d+)\s+(?P<kind>Figs?\.?|Figures?|Tables?|Tab\.)\s*(?:[.:|]|$|\s+)", re.I)
@@ -152,7 +154,11 @@ _CYR_HOMOGLYPHS = str.maketrans({
 })
 
 
+_CAPTION_SPACE_RE = re.compile(r"[\u00a0\u1680\u2000-\u200b\u202f\u205f\u3000]")
+
+
 def _caption_match_text(text: str) -> str:
+    text = _CAPTION_SPACE_RE.sub(" ", text)
     return text.translate(_CYR_HOMOGLYPHS) if re.search(r"[\u0400-\u04ff]", text) else text
 
 
@@ -193,6 +199,9 @@ def _cn_sentence_after_label(rest: str) -> bool:
     rest = rest.strip()
     if re.match(r"[图表]\s*\d", rest):          # “表2、表3分别列出”（顿号被当成了编号后的分隔符）
         return True
+    # “图3由矩张量快速反演得到的芦山地震矩张量解”：无句内标点的名词短语图注
+    if rest.startswith("由") and len(rest) <= 60 and not re.search(r"[，,。；;！？!?]", rest):
+        return False
     if rest.startswith("在"):                   # “图3在训练队列中对模型进行评价”是图注标题；
         # 带句内标点或很长的“图3在……中显示……”才是正文句子
         if len(rest) > 24 or re.search(r"[，,。；;！？!?]", rest):
@@ -518,7 +527,9 @@ def _leaves_references(ln: Line, text: str, flat: str, first_in_block: bool, bod
     if EDITOR_RE.match(flat) or CN_BIO_RE.match(flat) or EN_BIO_RE.match(text):
         return "back"
     if REFERENCE_END_MATTER_RE.match(flat):
-        return "back"
+        # 版权行常是叠在参考文献栏上的页脚（“Copyright© 2015 by477.”），不能据此结束整个参考文献区
+        if not re.match(r"^(?:Copyright|©)", flat, re.I):
+            return "back"
     if not first_in_block or re.match(r"^\[\d{1,3}\]", text):
         return None
     if AFTER_REFERENCES_RE.match(flat) and (is_heading(ln, body_size) or len(flat) <= 12):

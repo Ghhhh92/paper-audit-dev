@@ -15,7 +15,7 @@ CITATION_RE = re.compile(
     r"\[(\d{1,3}(?:\s*[,，;；–—~～-]\s*\d{1,3})*)"
     r"(?:\s*[,;]\s*(?:Sections?|Secs?\.?|Sect\.?|Chapters?|Ch\.?|Propositions?|Prop\.?|Theorems?|Thm\.?|"
     r"Lemmas?|Corollary|Cor\.?|Definitions?|Def\.?|Remarks?|Examples?|Appendix|App\.?|Tables?|Tab\.?|"
-    r"Figures?|Figs?\.?|Equations?|Eqs?\.?|Parts?|Volumes?|Vol\.?|pp?\.?|§)\s*[^\[\]]{0,80})?\]",
+    r"Figures?|Figs?\.?|Equations?|Eqs?\.?|Parts?|Volumes?|Vol\.?|pp?\.?|§)\s*[^\[\]()]{0,80})?\]",
     re.I,
 )
 

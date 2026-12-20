@@ -533,7 +533,10 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
 
 
 def _normalize(text: str) -> str:
-    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())
+    value = (text or "").lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", value)
 
 
 def _surname(name: str) -> str:
@@ -551,7 +554,12 @@ def _fold(text: str) -> str:
 
 
 def _surname_tokens(name: str) -> list[str]:
-    tokens = _fold(_surname(name)).split()
+    # 入参可能已经是提取出的姓氏（如 “HE”“Xu”），也可能是“Abdul Manan, H.”这样的整段作者名；
+    # 不能再走 author_surname，否则两字母全大写姓氏会被当成名缩写清空。
+    text = (name or "").strip()
+    if "," in text:
+        text = text.split(",", 1)[0]
+    tokens = _fold(text).split()
     meaningful = [t for t in tokens if t not in SURNAME_PARTICLES]
     return meaningful or tokens
 

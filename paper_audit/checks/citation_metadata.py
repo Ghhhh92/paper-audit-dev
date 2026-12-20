@@ -21,9 +21,9 @@ import re
 from difflib import SequenceMatcher
 
 from ..models import Evidence, Severity, Status
-from ._crossref import (_has_cjk, _min_year_gap, _normalize, _record_authors, _record_years, _same_surname,
+from ._crossref import (_cross_language_match, _has_cjk, _min_year_gap, _normalize, _record_authors, _record_years, _same_surname,
                         _same_work, _surname, _surnames_equivalent, _title, _title_similarity, _titles, _year,
-                        _year_matches, resolve, resolve_all)
+                        _year_matches, resolve_all, resolve)
 from .base import Check, CheckContext, CheckOutcome, register
 
 PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—−]+\s*(\d+)", re.I)
@@ -92,6 +92,8 @@ class CitationMetadataCheck(Check):
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
             if result.status != "verified" or not result.record:
                 continue
+            if not self._strong_verification(ref, result):
+                continue          # 题名/DOI 都没有强匹配：不拿弱候选的外部记录做字段级比对，避免张冠李戴
             if self._ambiguous_version(ref, result):
                 continue          # 会议版/期刊版同题名，无法确定是哪一版：宁可漏报，不误报
             if result.record.get("_metadata_available") is False:
@@ -116,6 +118,27 @@ class CitationMetadataCheck(Check):
 
         summary = f"比对了 {compared} 条已核实文献，发现 {len(findings)} 条引用信息不一致。"
         return CheckOutcome(findings=findings, summary=summary)
+
+    def _strong_verification(self, ref, result) -> bool:
+        """只有 DOI 精确一致、题名高度一致，或 raw 中能看到完整题名时才允许做字段级比对。
+
+        题名检索在解析不完整/同题记录较多时会选出“已验证”的弱候选；此时拿它比作者/年份/页码
+        会产生大量张冠李戴误报，宁可跳过比对。
+        """
+        record = result.record or {}
+        cited_doi = _normalize_doi(ref.doi)
+        record_doi = _normalize_doi(str(record.get("DOI") or ""))
+        if cited_doi and record_doi and cited_doi == record_doi:
+            return True
+        if ref.title:
+            best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
+            if best_title >= 0.9 or _cross_language_match(ref, record) or _raw_supports_title(ref, record):
+                return True
+        # 题名略短/副标题差异：同 work 且题名相似度足够高
+        if ref.title and _same_work(ref, record) and \
+                max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0) >= 0.82:
+            return True
+        return False
 
     def _ambiguous_version(self, ref, result) -> bool:
         """题名检索返回多个同题名、不同 DOI 的版本，且最佳记录来源与文中不符：
@@ -143,6 +166,11 @@ class CitationMetadataCheck(Check):
         diffs: list[tuple[str, str, str, str]] = []
 
         rec_title = _title(record)
+        rec_venue = _container_title(record)
+        # 文中引用的是预印本、外部匹配到正式期刊版：作者列表扩写、年份/卷期页码不同是版本差异，不逐字段比对
+        ref_preprint = (_is_preprint_venue(ref.venue) or bool(getattr(ref, "arxiv_id", ""))
+                        or bool(re.search(r"\barxiv\b|biorxiv|medrxiv|preprint", ref.raw or "", re.I)))
+        version_shift = ref_preprint and not _is_preprint_venue(rec_venue)
         cross_language = _has_cjk(ref.title) and not any(_has_cjk(t) for t in _titles(record))
         best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
         if ref.title and rec_title and not cross_language and best_title < 0.85 \
@@ -150,14 +178,13 @@ class CitationMetadataCheck(Check):
             # 同一篇文献的副标题/英文译名会让整串相似度变低，不能据此报题名不一致
             diffs.append(("题名", ref.title, rec_title, "major"))
 
-        diffs += self._compare_authors(ref, record)
-
-        rec_venue = _container_title(record)
+        if not ref_preprint:
+            diffs += self._compare_authors(ref, record)   # 预印本被更新/正式发表后作者列表常扩写，不报人数差异
         venue_compatible = bool(ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue)
                                 and _venue_compatible(ref, record, rec_venue))
         rec_year = _year(record)
         record_years = _record_years(record)
-        if ref.year and rec_year and not _year_matches(ref.year, record) \
+        if ref.year and rec_year and not version_shift and not _year_matches(ref.year, record) \
                 and not _is_web_reference(ref):
             gap = _min_year_gap(ref.year, record_years)
             gap = 99 if gap is None else gap
@@ -167,7 +194,7 @@ class CitationMetadataCheck(Check):
                     _is_preprint_venue(ref.venue) or _is_preprint_venue(rec_venue))):
                 diffs.append(("年份", ref.year, rec_display, "minor" if gap <= 2 else "major"))
 
-        if ref.venue and rec_venue and _has_cjk(ref.venue) == _has_cjk(rec_venue) \
+        if ref.venue and rec_venue and not version_shift and _has_cjk(ref.venue) == _has_cjk(rec_venue) \
                 and not _is_web_reference(ref):
             if not venue_compatible:
                 diffs.append(("发表来源", ref.venue, rec_venue, "minor"))
@@ -176,7 +203,7 @@ class CitationMetadataCheck(Check):
         rec_pages = str(record.get("page") or "").strip()
         # IEEE 早期访问记录常写 “1–5”“1–11”，论文正式发表后是文章编号（4023405）
         # 或正式页码（1505–1509），两者不可比，不能据此报引用错误
-        if cited_pages and rec_pages and not _early_access_pages(rec_pages) \
+        if cited_pages and rec_pages and not version_shift and not _early_access_pages(rec_pages) \
                 and not _is_web_reference(ref):
             cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)
             if cited_start is not None and rec_start is not None:
@@ -337,7 +364,12 @@ def _early_access_pages(pages: str) -> bool:
 
 def _normalize_pages(text: str) -> str:
     value = re.sub(r"\s+", "", text or "").replace("–", "-").replace("—", "-").replace("−", "-")
-    return re.sub(r"^Article", "", value, flags=re.I)
+    value = re.sub(r"^Article", "", value, flags=re.I)
+    # 页码缩写：“781-93” → “781-793”，“160-8” → “160-168”
+    m = re.fullmatch(r"([A-Za-z]?)(\d+)-(\d+)", value)
+    if m and len(m.group(3)) < len(m.group(2)):
+        value = f"{m.group(1)}{m.group(2)}-{m.group(2)[:len(m.group(2)) - len(m.group(3))]}{m.group(3)}"
+    return value
 
 
 def _normalize_doi(doi: str) -> str:

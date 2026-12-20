@@ -19,7 +19,20 @@ from .text import ABBREVIATIONS, TextStream, has_cjk
 
 # “1.” 后面接作者名：拉丁字母（含 Ø、Ł、É 等带符号字母，以及 van、de 等小写姓氏前缀）、汉字或引号；
 # 不接数字（续行开头的 “2. 2019” 不是新条目）。是否真的切分还要看编号是否接续、行首是否对齐（_split_entries）
-REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})\.?\s+(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
+REF_START_RE = re.compile(r"^\[(\d{1,3})\]\s*|^(\d{1,3})(?:\.(?!\d)\s*|\s+)(?=[A-Za-z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
+# 参考文献条目尾/单独的页脚污染：期刊下载页脚、“Cite this article as”、版权行、Scientific Reports 页眉等
+REFERENCE_FOOTER_LINE_RE = re.compile(
+    r"^(?:Cite this article as|Please cite this article as|Downloaded from|This article is protected by copyright|"
+    r"Copyright\s*[©(]?|©\s*\d|Creative Commons|Publisher['’]s Note|Scientific Reports\s*\||Nature\s*\||"
+    r"Journal\s*\|\s*www\.)", re.I)
+REFERENCE_FOOTER_INLINE_RE = re.compile(
+    r"\s+(?:Cite this article as:|Please cite this article as:|Downloaded from\s+|"
+    r"This article is protected by copyright|Scientific Reports\s*\|\s*\(?\d{4}|Nature\s*\|\s*\(?\d{4})", re.I)
+# APA 逗号-首字母作者对：“Klein, J.”“Holleitner, A. W.”
+APA_AUTHOR_PAIR_RE = re.compile(
+    r"(?P<surname>[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+"
+    r"(?:\s+(?:van|von|de|der|den|del|della|di|du|la|le|dos|das)\s+[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+)?)"
+    r",\s*(?P<initials>(?:[A-Z](?:\.|-)?\s*){1,4})")
 # 双栏参考文献行被版面合并时，上一条末尾与下一条开头会在同一行：“…acidic[10] Chen, G…. ”
 # 只在行中（前面是非空白字符）且 “[n]” 后紧跟作者名时拆分，避免拆到正文里的引用标记
 INLINE_REF_START_RE = re.compile(r"(?<=\S)(?=\[\d{1,3}\]\s+[A-Z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
@@ -92,8 +105,83 @@ def _split_inline_reference_lines(lines: list[Line]) -> list[Line]:
     return out
 
 
+def _cut_reference_footer(raw: str) -> str:
+    """截断同一条 raw 里的期刊页脚；若 Cite this article as 前紧贴本文 DOI，也一并去掉。"""
+    m = REFERENCE_FOOTER_INLINE_RE.search(raw or "")
+    if not m:
+        return raw or ""
+    prefix = raw[:m.start()].rstrip()
+    if re.match(r"(?:Cite this article as|Please cite this article as)", raw[m.start():].lstrip(), re.I):
+        prefix = re.sub(r"\s*(?:doi:\s*)?10\.\d{4,9}/\S+\.?$", "", prefix, flags=re.I).rstrip()
+    return prefix
+
+
+def _strip_reference_furniture(lines: list[Line]) -> list[Line]:
+    out: list[Line] = []
+    in_comment = False
+    for ln in lines:
+        text = ln.text.strip()
+        if in_comment:
+            if re.search(r"\(accessed\b|accessed\s+[A-Z]", text, re.I) or text.endswith(")."):
+                in_comment = False
+            continue
+        if re.match(r"^\d{1,3}\.\s*Comment\s+by\b", text, re.I):
+            in_comment = True                 # 首页 PubPeer 评论被误归入参考文献区，不是参考文献条目
+            continue
+        if REFERENCE_FOOTER_LINE_RE.match(text):
+            if re.match(r"Cite this article as", text, re.I) and out \
+                    and re.fullmatch(r"(?:doi:\s*)?10\.\S+\.?", out[-1].text.strip(), re.I):
+                out.pop()                      # footer 的 DOI 单独一行紧贴在 Cite this article as 前
+            continue
+        out.append(ln)
+    return out
+
+
+_REF_NOISE_PATTERNS = [
+    re.compile(r"\b(?:Received|Revised|Accepted|Published online)\s*:?\s*(?:A\s*00,\s*)?\d{4}(?=\d{1,3}\.\s*[A-Z]|\b)", re.I),
+    re.compile(r"\b(?:Received|Revised|Accepted|Published online)\s*:\s*", re.I),
+    re.compile(r"\bFirst\s+published\s+online\b", re.I),
+    re.compile(r"\bA\s*00,\s*\d{4}", re.I),
+    re.compile(r"\*Corresponding\s+author\b", re.I),
+    re.compile(r"\b(?:Phone|Fax|Tel|E-?mail)\s*:\s*\+?\s*;?", re.I),
+    re.compile(r"\bS?\s*upplementary\s+data\s+for\s+this\b", re.I),
+    re.compile(r"\bpaper\s+are\s+available\s+on-?line\s+only\s+at\b", re.I),
+    re.compile(r"https?://jmb\.or\.kr\.\S*", re.I),
+    re.compile(r"\bpISSN\s*\d[\d\-]*\s*,?\s*eISSN\s*[\d\-]+", re.I),
+]
+_REF_NOISE_LINE_RE = re.compile(
+    r"^(?:\*?Corresponding author|Phone\s*:|Fax\s*:|E-?mail\s*:|A\s*00,\s*\d{4}|Copyright\b|©|"
+    r"and\s+Biotechnology\b|S\s*upplementary\s+data\s+for\s+this|"
+    r"paper\s+are\s+available\s+on-?line\s+only\s+at|pISSN\b)", re.I)
+
+
+def _clean_reference_lines(lines: list[Line]) -> list[Line]:
+    """清除和参考文献同栏/重叠印刷的投稿日期、通讯作者、期刊页眉等噪声。"""
+    out: list[Line] = []
+    for ln in lines:
+        text = ln.text
+        if _REF_NOISE_LINE_RE.match(text.strip()):
+            continue
+        cleaned = text
+        for pat in _REF_NOISE_PATTERNS:
+            cleaned = pat.sub("", cleaned)
+        # 与期刊页脚重叠印刷的参考文献行：“The Korean Society for Microbiology8. Kim …”“Introduction9. Kim …”
+        if cleaned and not re.match(r"^\s*\d", cleaned):
+            m = re.search(r"\d{1,3}\.\s*[A-Z]", cleaned)
+            if m and 0 < m.start() <= 70 and re.fullmatch(r"[A-Za-z&©\s.,;:'’\-]+", cleaned[:m.start()]):
+                cleaned = cleaned[m.start():]
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        if cleaned != text:
+            ln = ln.model_copy(update={"text": cleaned})
+        out.append(ln)
+    return out
+
+
 def parse_references(lines: list[Line]) -> list[Reference]:
-    ref_lines = _split_inline_reference_lines([ln for ln in lines if ln.kind == "references"])
+    ref_lines = _split_inline_reference_lines(
+        _clean_reference_lines(_strip_reference_furniture([ln for ln in lines if ln.kind == "references"])))
     entries, numbered = _split_entries(ref_lines)
     refs = []
     for i, entry in enumerate(entries, start=1):
@@ -272,6 +360,7 @@ def _looks_numbered(labels: list[int]) -> bool:
 def parse_reference(raw: str, label: str, location: Location, first_year: bool = False) -> Reference:
     """解析一条参考文献。first_year：著者-出版年制（年份紧跟著者，如 “达尔文. 1896. …译. 1996.”）取第一个年份，
     顺序编码制（年份在出处中，如 “期刊, 2020, 36(12)”）取最后一个。"""
+    raw = _cut_reference_footer(raw)
     body = ALNUM_REF_RE.sub("", REF_START_RE.sub("", raw)).strip()
     # PDF 常在 DOI 中间插入空格：“10. 1109/TAP.2005.861541”“10.1038/ nature14539”
     body = re.sub(r"\b(10\.)\s*(\d{4,9})\s*/\s*", r"\1\2/", body)
@@ -281,6 +370,8 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     body = re.sub(r"\b(10\.\d{4,9}/[^\s]+?)\s+(?=\d{1,4}[.\-](?:\d|e\d)|\.\d|\d{5,})", r"\1", body)
     # 中文 DOI 的分段空格：“10.16386/j.cjpccd. issn.1004-6194.2024.04.017”
     body = re.sub(r"(10\.\d{4,9}/[^\s]+?\.)\s+(?=[A-Za-z][\w\-]*[./]\S*\d)", r"\1", body)
+    # 跨行断开的 DOI 尾号：“10.7759/cureus.848 86.” → “10.7759/cureus.84886.”
+    body = re.sub(r"(?P<pre>10\.\d{4,9}/[^\s]+?)\s+(?P<tail>\d{1,3})(?=[.,;]|$)", r"\g<pre>\g<tail>", body)
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
     arxiv_m = ARXIV_RE.search(body)
@@ -508,6 +599,13 @@ def _split_title_venue(text: str) -> tuple[str, str]:
         return _join_segments(segments[:venue_idx]) if venue_idx else "", segments[venue_idx]
     if len(segments) == 1:
         return segments[0].strip(), ""
+    # 带点期刊缩写（Annu. Rev. Biochem. / Morb. Mortal. Wkly. Rep.）会被切成多个首字母大写单词段，
+    # 末尾连续 2 段以上这样的词应合并回出处，而不是把前面的缩写词留进题名。
+    k = len(segments)
+    while k > 1 and re.fullmatch(r"[A-Z][A-Za-z]{1,20}\.?", segments[k - 1].strip()):
+        k -= 1
+    if 0 < k < len(segments) - 1:
+        return _join_segments(segments[:k]), " ".join(s.strip(" .,") for s in segments[k:])
     return _join_segments(segments[:-1]), segments[-1].strip()
 
 
@@ -688,6 +786,13 @@ def _parse_vancouver_dot(text: str) -> dict | None:
     if not split:
         return None
     authors_text, rest = split
+    # 前几位作者以逗号分隔、最后一位作者用句点分隔：“Coulombe J, Sawan M. Gervais JF. Title…”
+    while True:
+        extra = re.match(r"^([A-Z][A-Za-z'’\-]+(?:\s+[A-Z]{1,3}){1,3})\.\s+(?=[A-Z])", rest)
+        if not extra or not _looks_like_vancouver_authors(extra.group(1)):
+            break
+        authors_text = authors_text + ", " + extra.group(1)
+        rest = rest[extra.end():].strip()
     parsed = _parse_vancouver_rest(rest)
     if not parsed:
         return None
@@ -706,7 +811,87 @@ def _parse_vancouver_dot(text: str) -> dict | None:
     }
 
 
+def _looks_like_author_segment(seg: str) -> bool:
+    """判断 _split_segments 切出的一段是否是作者块（Klein, J., Lorke, M. / & Holleitner, A. W. / Chin A, Paw M）。"""
+    s = seg.strip(" ,;&")
+    if not s or len(s) > 220:
+        return False
+    if re.search(r"\bet\s+al\.?$", s, re.I):
+        return True
+    parts = [p.strip() for p in re.split(r",|\s+&\s+|\s+and\s+", s) if p.strip()]
+    if not parts or re.search(r"[a-z]{4,}\s+[a-z]{4,}", s):
+        return False
+    particles = {"van", "von", "de", "der", "den", "del", "della", "di", "da", "du", "la", "le", "dos", "das"}
+    for p in parts:
+        if re.fullmatch(r"et\s+al\.?", p, re.I):
+            continue
+        toks = p.split()
+        if not (1 <= len(toks) <= 6):
+            return False
+        if not all(re.fullmatch(r"[A-Za-z\u00c0-\u024f'’\-\.]+", t) for t in toks):
+            return False
+        if any(t[:1].islower() and t.lower().strip(".") not in particles for t in toks):
+            return False
+    return True
+
+
+ACS_REF_RE = re.compile(
+    r"^(?P<authors>(?:[A-Z][A-Za-z'’\-]+,\s*(?:[A-Z]\.\s*){1,4})(?:\s*;\s*[A-Z][A-Za-z'’\-]+,\s*(?:[A-Z]\.\s*){1,4})*)"
+    r"\s+(?P<venue>[A-Z][^;]*?)\.\s+(?P<year>(?:19|20)\d{2}),\s*(?P<vol>\d+)"
+    r"(?:\s*\((?P<issue>[^)]+)\))?(?:,\s*(?P<pages>\d+(?:\s*[–\-]\s*\d+)?))?", re.I)
+
+
+def _parse_acs_style(text: str) -> dict | None:
+    """ACS 化学期刊风格：“Marks, P. A.; Breslow, R. Nat. Biotechnol. 2007, 25, 84–90.”（常无文章题名）。"""
+    m = ACS_REF_RE.match(text.strip())
+    if not m:
+        return None
+    venue = _clean_venue(m.group("venue"))
+    if not venue:
+        return None
+    return {
+        "authors": split_authors(m.group("authors")),
+        "title": "",
+        "venue": venue,
+        "volume": m.group("vol") or "",
+        "issue": m.group("issue") or "",
+        "pages": _normalize_page_range(m.group("pages")) if m.group("pages") else "",
+        "doc_type": _infer_doc_type(text),
+    }
+
+
+def _parse_author_year_dot(text: str) -> dict | None:
+    """“Akai H. 1999. Title. Journal 34: 45-47.”（J. Microbiol. Biotechnol. 等期刊格式）。"""
+    m = re.match(r"^(?P<authors>[^.!?]{2,160}?)\.\s+(?P<year>(?:19|20)\d{2})\.\s+(?P<rest>.+)$", text.strip())
+    if not m:
+        return None
+    authors = m.group("authors").strip()
+    if not re.match(r"^[A-Z\u00c0-\u024f]", authors) or not re.search(r"[A-Za-z\u00c0-\u024f]", authors):
+        return None
+    rest = m.group("rest").strip()
+    tail = re.match(
+        r"^(?P<title>.+?)\.\s+(?P<venue>.+?)\s+(?P<vol>\d+)(?:\s*\((?P<issue>[^)]+)\))?\s*:\s*"
+        r"(?P<pages>\d+(?:\s*[–\-]\s*\d+)?)\.?\s*$", rest)
+    if not tail:
+        return None
+    return {
+        "authors": split_authors(authors),
+        "title": tail.group("title").strip(),
+        "venue": _clean_venue(tail.group("venue")),
+        "volume": tail.group("vol") or "",
+        "issue": tail.group("issue") or "",
+        "pages": _normalize_page_range(tail.group("pages")),
+        "doc_type": _infer_doc_type(text),
+    }
+
+
 def _parse_other(text: str) -> dict:
+    ayd = _parse_author_year_dot(text)
+    if ayd:
+        return ayd
+    acs = _parse_acs_style(text)
+    if acs:
+        return acs
     vancouver = _parse_vancouver_colon(text)
     if vancouver:
         return vancouver
@@ -718,9 +903,9 @@ def _parse_other(text: str) -> dict:
         return vancouver_dot
     apa = re.search(r"\((?:19|20)\d{2}[a-z]?\)\.?", text)
     volume = issue = pages = ""
-    if apa and apa.start() < 200:                            # 著者-出版年：作者 (年). 题名. 出处
+    after = _remove_urls(text[apa.end():]).strip(" .;,") if apa else ""
+    if apa and apa.start() < 200 and after:                 # 著者-出版年：作者 (年). 题名. 出处；年份后必须有题名内容
         authors_text = text[:apa.start()]
-        after = _remove_urls(text[apa.end():]).strip()
         tail = _match_apa_tail(after)
         if tail:
             before = after[:tail.start()].strip(" ,;.")
@@ -735,22 +920,31 @@ def _parse_other(text: str) -> dict:
                 pages = _normalize_page_range(page_match.group("pages"))
     else:
         segments = _split_segments(text)
-        authors_text = segments[0] if len(segments) > 1 else ""
-        if len(segments) > 2 and YEAR_ONLY_RE.match(segments[1].strip()):
+        # 作者块可能被 “Surname, J., Surname, K. & Surname, L. W.” 里的逗号/与号切成多段
+        author_end = 0
+        while author_end < len(segments) - 1 and _looks_like_author_segment(segments[author_end]):
+            author_end += 1
+        if author_end:
+            authors_text = ", ".join(segments[:author_end])
+            rest = segments[author_end:]
+        else:
+            authors_text = segments[0] if len(segments) > 1 else ""
+            rest = segments[1:]
+        if len(rest) > 1 and YEAR_ONLY_RE.match(rest[0].strip()):
             # ACL Anthology：“作者. 2018. 题名. In 会议, pages ...” 年份被切成独立一段
-            rest = segments[2:]
             venue_idx = next((i for i, seg in enumerate(rest) if re.match(r"^In\s+", seg)), None)
             if venue_idx is not None:
-                title = _join_segments(rest[:venue_idx])
+                title = _join_segments(rest[1:venue_idx]) if venue_idx > 1 else ""
                 venue_raw = rest[venue_idx]
             elif len(rest) >= 2:
-                title, venue_raw = rest[0], rest[1]
+                title = rest[1] if len(rest) > 1 else ""
+                venue_raw = rest[2] if len(rest) > 2 else ""
             else:
                 title = rest[0] if rest else ""
                 venue_raw = ""
         else:
-            title = segments[1] if len(segments) > 1 else ""
-            venue_raw = segments[2] if len(segments) > 2 else ""
+            title = rest[0] if len(rest) > 0 else ""
+            venue_raw = rest[1] if len(rest) > 1 else ""
             editor_venue = _editor_book_venue(text)
             if editor_venue:
                 venue_raw = editor_venue
@@ -955,6 +1149,19 @@ def split_authors(text: str) -> list[str]:
             if value:
                 out.append(value)
         return out
+    # “Surname, A. B., Surname, C. & Surname, D. E.”：按 (姓, 名缩写) 对切，避免把每个逗号都当作者分隔
+    pair_names: list[str] = []
+    pair_gaps: list[str] = []
+    pair_pos = 0
+    for m in APA_AUTHOR_PAIR_RE.finditer(text):
+        pair_gaps.append(text[pair_pos:m.start()])
+        pair_names.append(f"{m.group('surname')}, {m.group('initials').strip()}")
+        pair_pos = m.end()
+    pair_gaps.append(text[pair_pos:])
+    if pair_names:
+        leftover = re.sub(r"\bet\s+al\.?|\band\b|[ ,，;&]", "", "".join(pair_gaps), flags=re.I)
+        if not leftover:
+            return pair_names
     if has_cjk(text):
         parts = re.split(r"[,，、;；]", text)
         return [_strip_terminal_dot(p.strip()) for p in parts if p.strip()]
@@ -982,7 +1189,7 @@ def author_surname(name: str) -> str:
         "张三"                      → 张三       （中文姓名整体比较）
     """
     name = (name or "").strip().strip(",.")
-    name = re.sub(r"[,\s]+(?:Jr|Sr|II|III|IV)\.?$", "", name)       # “Peebles P Z Jr”“Smith, J., Jr.”
+    name = re.sub(r"[,\s]+(?:Jr|Sr|2nd|3rd|4th|II|III|IV)\.?$", "", name, flags=re.I)   # “Peebles P Z Jr”“Rizzo JF 3rd”“Smith, J., Jr.”
     name = re.split(r"\.\s+[“\"'‘]", name)[0]                       # “Guy E Blelloch. “Prefix Sums…”：去掉误并进来的题名
     if not name:
         return ""
@@ -991,6 +1198,9 @@ def author_surname(name: str) -> str:
     if "," in name:
         return name.split(",")[0].strip()
     tokens = name.replace(".", ". ").split()
+    if len(tokens) == 1 and re.fullmatch(r"(?:[A-Z]{2,3}|[A-Z]-[A-Z])\.?", tokens[0]) \
+            and not re.search(r"[AEIOU]", tokens[0]):
+        return ""                                             # “Y-L”“BN”“ML” 只有名缩写，没有姓氏；HE/XU 是姓氏
     if len(tokens) >= 2:
         caps_word = re.fullmatch(r"[A-Z][A-Z'’\-]+", tokens[0]) is not None
         if caps_word and all(_is_initials(t) for t in tokens[1:]):

@@ -262,6 +262,10 @@ class NumberingCheck(Check):
                         status = Status.NOT_ASSESSABLE
                         message = (f"{message}但图所在的第 {proof.page} 页有“{evidence.quote(proof)}”，"
                                    f"子图标签可能只标在子图下方，不作为论文的问题报告，请人工确认。")
+                    else:
+                        status = Status.ADVISORY
+                        message = (f"{message}子图标签也可能只标在子图图像上而未被文字层识别，"
+                                   f"该条降为提示，请人工核对图注或原图。")
                     findings.append(self.finding(
                         status, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
                         severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
@@ -473,8 +477,31 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
         if chinese and marker and _is_compound(text, prefix.start(), marker):
             pos = prefix.end()
             continue
-        if _in_citation(text, prefix.start()):
-            pos = prefix.end()            # “[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”：被引文献里的图表
+        external_before = _refers_to_other_source_before(text, prefix.start())
+        if _in_citation(text, prefix.start()) or external_before:
+            pos = prefix.end()            # “[9, Table 6b]”“(Smith et al., 2020, Fig. 3)”“见文献[6]中的图10”：被引文献里的图表
+            if external_before:
+                # 同一来源的并列编号：“见文献[6]中的图4和图10”里的“图10”也要跳过
+                first_parsed = _parse_label(text, prefix.end(), kind) if kind in ("figure", "table") else None
+                if first_parsed is not None:
+                    pos = first_parsed[2]
+                while True:
+                    sep = SEPARATOR_RE.match(text, pos)
+                    if not sep:
+                        break
+                    nxt_pos = sep.end()
+                    nxt_prefix = PREFIX_RE.match(text, nxt_pos)
+                    if nxt_prefix:
+                        kind3, _, _ = _prefix_info(nxt_prefix)
+                        parsed = _parse_label(text, nxt_prefix.end(), kind3) if kind3 in ("figure", "table") else None
+                        if parsed is not None:
+                            pos = parsed[2]
+                            continue
+                    parsed = _parse_label(text, nxt_pos, kind)
+                    if parsed is not None:
+                        pos = parsed[2]
+                        continue
+                    break
             continue
         if SUPPLEMENT_BEFORE_RE.search((before + " " + text[:prefix.start()])[-30:]):
             pos = prefix.end()            # “Supplementary Fig. 10”“Extended Data Table 2”“补充材料图 3”：另附的材料
@@ -533,7 +560,7 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
             if next_plos:
                 kind2 = "table" if next_plos.group("marker").lower().startswith("tab") else "figure"
                 out.append(_ParsedMention(kind2, canonical_label(next_plos.group("label")), [],
-                                          text[prefix.start():next_plos.end()]))
+                                          text[next_pos:next_plos.end()]))
                 end = next_plos.end()
                 continue
             next_prefix = PREFIX_RE.match(text, next_pos)
@@ -545,7 +572,7 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
                 if first2 is None:
                     break
                 label2, subs2, end2 = first2
-                out.append(_ParsedMention(kind2, canonical_label(label2), subs2, text[prefix.start():end2]))
+                out.append(_ParsedMention(kind2, canonical_label(label2), subs2, text[next_pos:end2]))
                 end = end2
                 continue
             nxt = _parse_label(text, next_pos, kind)
@@ -557,14 +584,13 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
                     break              # “Fig. 2, 17.9%”：逗号后是百分比，不是另一张图
                 if re.match(r"[-–—][A-Za-z]{2,}", text[end2:]):
                     break              # “Figure 4, 4E-BP1”：逗号后是蛋白名/化学名，不是子图 E
+            if not chinese and _is_quantifier(text, end2):
+                break
             if chinese and _is_quantifier(text, end2):
                 break
-            out.append(_ParsedMention(kind, canonical_label(label2), subs2, text[prefix.start():end2]))
+            out.append(_ParsedMention(kind, canonical_label(label2), subs2, text[next_pos:end2]))
             end = end2
 
-        raw = text[prefix.start():end]
-        for mention in out[run_start:]:
-            mention.raw = raw
         pos = end
     return out
 
@@ -590,7 +616,16 @@ def _is_compound(text: str, start: int, marker: str) -> bool:
 
 def _is_quantifier(text: str, end: int) -> bool:
     m = re.match(r"\s*([个种类项篇张例人名年月日次组倍])", text[end:])
-    return bool(m)
+    if m:
+        return True
+    return bool(re.match(
+        r"\s+(?:kinds?|types?|classes?|categories|items?|entries|papers?|articles?|examples?|persons?|people|"
+        r"patients?|subjects?|participants?|years?|months?|days?|times?|groups?|studies|trials?|strains?|"
+        r"species|samples?|sites?|cases?|genes?|proteins?|methods?|steps?|stages?|levels?|domains?|segments?|"
+        r"regions?|sections?|chapters?|parts?|rows?|columns?|variables?|factors?|models?|datasets?|cohorts?|"
+        r"centers?|countries?|schools?|hospitals?|clinics?|wards?|aspects?|features?|components?|parameters?|"
+        r"indicators?|dimensions?|patterns?|clusters?|subtypes?|variants?|alleles?|mutations?|diseases?)\b",
+        text[end:], re.I))
 
 
 def _implausible(label: str, known: dict) -> bool:
@@ -613,14 +648,37 @@ def _without_footnote_marker(doc: PaperDoc, m: "_Mention", known: dict) -> "_Men
 
 def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: str) -> tuple[Status, str]:
     """“图/表 N 不存在”的结论：原文中有这个图注、表注时是解析遗漏（无法评估）；
-    带 S 的编号（补充材料中的图表）而论文里没有任何 S 编号时降为提示。"""
+    带 S 的编号（补充材料中的图表）一律降为提示/待核实，避免把补充材料差异报成正文错误。"""
     proof = evidence.caption_line(doc, kind, label)
     if proof is not None:
         return Status.NOT_ASSESSABLE, _parse_miss(message, proof)
-    if label.startswith("S") and not any(k.startswith("S") for k in known):
+    if label.startswith("S"):
         name = "图" if kind == "figure" else "表"
-        return Status.ADVISORY, (f"{name} {label} 的编号带 S，通常指补充材料中的{name}；本文件中没有补充材料，"
-                                 f"请确认补充材料随论文一并提交。")
+        return Status.ADVISORY, (f"{name} {label} 的编号带 S，通常指补充材料中的{name}；当前解析到的编号为"
+                                 f"{_label_text(name, [v.label for v in known.values()]) if known else '无'}，"
+                                 f"请确认补充材料是否随论文一并提交以及编号是否只在补充材料中定义。")
+    # 扫描件由 review.run_checks 统一把“确认”降为“疑似”并附扫描件说明，这里保持原结论。
+    if evidence.is_scanned(doc):
+        return Status.CONFIRMED, message
+    # 题注解析自检门槛：缺失编号落在已解析编号范围内或紧邻最大值时，很可能是图注/表注没识别出来；
+    # 证据不足时不再报 confirmed，降为 suspected 提示人工核对原文。
+    if kind in ("figure", "table") and known:
+        name = "图" if kind == "figure" else "表"
+        nums = []
+        for v in known.values():
+            m = re.match(r"^(\d+)(?:[.\-]\d+)?", str(v.label))
+            if m:
+                nums.append(int(m.group(1)))
+        try:
+            missing = int(re.match(r"^(\d+)", label).group(1))
+        except Exception:
+            missing = None
+        near_existing = bool(nums) and missing is not None and (
+            missing <= max(nums) or (max(nums) >= 3 and missing <= max(nums) + 3))
+        if near_existing:
+            return Status.SUSPECTED, (
+                f"{message}但当前{name}注解析到的编号为{_label_text(name, [v.label for v in known.values()])}，"
+                f"缺失编号位于已有编号范围内或紧邻最大值，可能是{name}注未被识别，也可能是正文编号引用有误，请人工核对原文。")
     return Status.CONFIRMED, message
 
 
@@ -702,11 +760,25 @@ SUPPLEMENT_BEFORE_RE = re.compile(r"(?:Supplementa(?:ry|l)|Suppl\.|Supporting(?:
 
 
 def _refers_to_other_source(text: str, end: int) -> bool:
-    """“Fig. 7 in [17]”“Table 2 in 17”“following Fig. 8(c) in ref. 23”：正文说这是被引文献里的图/表，不是本文图表。"""
+    """“Fig. 7 in [17]”“Table 2 in 17”“Figure 3 of Vermeesch, 2018a”“Figures 3 and 5 of Vermeesch, 2006”：引用的是被引文献里的图/表。"""
     tail = text[end:end + 120]
+    author_year = (r"[A-Z][A-Za-z'’\-]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][A-Za-z'’\-]+))?"
+                   r",?\s*\(?(?:19|20)\d{2}[a-z]?\)?")
     if re.match(r"\s+(?:in|of)\s+\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", tail):
         return True
+    if re.match(rf"\s+(?:in|of)\s+(?:ref(?:erence)?\.?\s*)?{author_year}", tail):
+        return True
+    # “Figures 3 and 5 of Vermeesch, 2006”：并列编号共享外部来源后缀
+    if re.match(rf"\s*(?:,|and|&)\s*\d{{1,3}}(?:\s*,\s*\d{{1,3}})*\s+(?:in|of)\s+(?:ref(?:erence)?\.?\s*)?{author_year}", tail):
+        return True
     return bool(re.search(r"\b(?:in|of)\s+(?:ref(?:erence)?\.?)\s*\[?\d{1,3}\]?(?=\s|[,.;:)]|$)", tail, re.I))
+
+
+def _refers_to_other_source_before(text: str, start: int) -> bool:
+    """中文“见文献[6]中的图10”“摘引自文献[6]的图10”“文献[6]原图10”：被引文献里的图，不是本文图。"""
+    before = text[max(0, start - 40):start]
+    return bool(re.search(r"(?:文献|reference|ref\.?)\s*\[?\d{1,3}(?:\s*[-–,，]\s*\d{1,3})*\]?"
+                          r"\s*(?:中|原)?(?:的)?\s*$", before, re.I))
 
 
 def _in_citation(text: str, pos: int) -> bool:

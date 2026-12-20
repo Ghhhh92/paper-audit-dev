@@ -31,7 +31,7 @@ SUBFIGURE_RANGE_RE = re.compile(
 SUBFIGURE_LIST_RE = re.compile(
     r"(?:^|[.;:！？。；：]\s*)([a-z](?:\s*,\s*[a-z])+)\s*\.?\s+(?=[A-Z0-9])")
 # PLOS/Nature 单子图写法：“a Kaplan-Meier curve…”“g GSEA enrichment plots…”“b A summary…”（分句开头的小写字母 + 大写说明）
-SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z0-9])")
+SUBFIGURE_SINGLE_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([a-z])\s+(?=[A-Z0-9]|[a-z][A-Z0-9])")
 # 大写句首写法：“C. Measured doubling times. D. Cell cycle distribution…”
 SUBFIGURE_UPPER_PERIOD_RE = re.compile(r"(?:^|[.;:！？。；：]\s*)([A-Z])\.\s+(?=[A-Z0-9])")
 # 提取丢左括号的子图标签：“VLDL B) triglyceride…”“C) 8305C” → B / C

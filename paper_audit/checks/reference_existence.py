@@ -255,7 +255,7 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     返回 None 表示不报：DOI 记录与文中题名相符、中英文无法比较、或版本歧义。
     """
     record = result.doi_record
-    if not record or not ref.title:
+    if not record or not ref.title or not _title_sufficient(ref):
         return None
 
     record_titles = [t for t in _titles(record) if t]
@@ -300,7 +300,9 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     # 第 2 层：四个条件全满足才给确认问题，否则一律疑似。
     # 条件 4 只看第一作者：预印本转正式发表时作者相同、年份差 > 1 很常见，
     # 用年份判会把 arXiv 论文误报成确认问题。
-    located_elsewhere = bool(result.record and result.record is not record)
+    # 同时要求按题名检索到的 result.record 与 ref 的题名强匹配，避免拿弱候选当“另一篇”。
+    located_elsewhere = bool(result.record and result.record is not record
+                             and _record_matches_ref(ref, result.record))
     if located_elsewhere and author_differs:
         status = Status.CONFIRMED
         message = ("文中所写的 DOI 指向了另一篇文献：题名和第一作者都对不上，"
@@ -318,6 +320,29 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
         # 年份差只作为辅助证据写进计算过程，不参与 confirmed 判定
         parts.append(f"年份：文中 {ref.year}，DOI 记录 {rec_year}（仅作参考：预印本转正式发表时年份常不同）")
     return _DoiMismatch(status, message, "\n".join(parts), evidence)
+
+
+def _title_sufficient(ref) -> bool:
+    """题名足以判断 DOI 张冠李戴：排除只解析到期刊名、缩写或过短的题名。"""
+    title = re.sub(r"\s+", " ", (getattr(ref, "title", "") or "").strip(" .;,"))
+    if not title:
+        return False
+    if _has_cjk(title):
+        return len(re.findall(r"[\u4e00-\u9fff]", title)) >= 4
+    if len(re.findall(r"[A-Za-z]{2,}", title)) < 3:
+        return False
+    if len(title) < 10 or re.fullmatch(r"[A-Z][A-Za-z.\s]{0,30}", title) and len(title.split()) <= 3:
+        return False
+    return True
+
+
+def _record_matches_ref(ref, record) -> bool:
+    title = max((_title_similarity(ref.title, t) for t in _titles(record) if t), default=0.0)
+    if title >= 0.9 or _same_work(ref, record):
+        return True
+    ref_doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", (ref.doi or "").strip().lower())
+    rec_doi = str(record.get("DOI") or "").strip().lower()
+    return bool(ref_doi and rec_doi and ref_doi == rec_doi)
 
 
 def _journal_like(ref) -> bool:
