@@ -18,6 +18,7 @@ DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
 
 from __future__ import annotations
 
+import html
 import re
 import threading
 import time
@@ -120,6 +121,21 @@ def resolve_all(http, refs, workers: int = 2, adjudicator=None) -> dict[str, Res
     return {ref.label: result for ref, result in zip(refs, results)}
 
 
+# 进程级重试统计；核查项运行前后取差，写入 CheckOutcome.details，便于报告/UI 观察限流与网络抖动。
+RETRY_STATS = {"retry_count": 0, "retry_success": 0, "retry_exhausted": 0}
+_RETRY_STATS_LOCK = threading.Lock()
+
+
+def retry_stats_snapshot() -> dict[str, int]:
+    with _RETRY_STATS_LOCK:
+        return dict(RETRY_STATS)
+
+
+def _retry_stats_incr(key: str) -> None:
+    with _RETRY_STATS_LOCK:
+        RETRY_STATS[key] = RETRY_STATS.get(key, 0) + 1
+
+
 def _retryable_network_error(exc: Exception) -> bool:
     """连接重置、读取超时、SSL/代理错误等瞬时网络异常可以退避重试；4xx/解析错误不重试。"""
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
@@ -135,20 +151,26 @@ def _get(http, url: str, params: Optional[dict] = None):
     delay = 1.0
     for attempt in range(MAX_RETRIES + 1):
         if attempt:
+            _retry_stats_incr("retry_count")
             _wait_cooldown(http)
         kwargs = {"params": params} if params is not None else {}
         try:
             resp = http.get(url, **kwargs)
         except Exception as exc:
             if attempt >= MAX_RETRIES or not _retryable_network_error(exc):
+                if attempt:
+                    _retry_stats_incr("retry_exhausted")
                 raise
             pause = max(0.0, min(delay, MAX_RETRY_WAIT))
             time.sleep(pause)
             delay = min(delay * 2, 16)
             continue
         if resp.status_code not in RETRY_STATUSES:
+            if attempt:
+                _retry_stats_incr("retry_success")
             return resp
         if attempt >= MAX_RETRIES:
+            _retry_stats_incr("retry_exhausted")
             raise RuntimeError(f"HTTP {resp.status_code}")
         wait = _retry_after(resp)
         pause = wait if wait is not None else delay
@@ -533,7 +555,7 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
 
 
 def _normalize(text: str) -> str:
-    value = (text or "").lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
+    value = html.unescape(text or "").lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", value)
@@ -571,11 +593,42 @@ def _surnames_equivalent(cited: str, recorded: str) -> bool:
         return False
     if a_tokens == b_tokens:
         return True
+    if _mojibake_equivalent(cited, recorded):
+        return True
     if all(re.search(r"[\u4e00-\u9fff]", t) for t in (a_tokens[0], b_tokens[0])):
         return a_tokens[0].startswith(b_tokens[0]) or b_tokens[0].startswith(a_tokens[0])
     shorter, longer = sorted((a_tokens, b_tokens), key=len)
     # “Abdul Manan” vs “Manan”、“Sutirta Yasa” vs “Yasa”：记录只保留最后一段姓
-    return len(shorter) == 1 and len(longer) <= 3 and longer[-1] == shorter[-1]
+    if len(shorter) == 1 and len(longer) <= 3 and longer[-1] == shorter[-1]:
+        return True
+    # “Sousa Vde” vs “Sousa”：姓氏后粘了名字缩写残片（Vde、Jr 等短后缀）
+    return bool(len(shorter) == 1 and len(longer) == 2 and longer[0] == shorter[0]
+                and 1 <= len(longer[1]) <= 3)
+
+
+def _mojibake_equivalent(a: str, b: str) -> bool:
+    """外部记录偶发把带变音字母登记成 “??”（Nore??a）；把问号当单字符通配比较。"""
+    if not any(ch in (a or "") + (b or "") for ch in "?\ufffd"):
+        return False
+    def canon(value: str) -> str:
+        text = (value or "").strip().lower().split(",", 1)[0]
+        text = unicodedata.normalize("NFKD", text)
+        text = "".join(ch for ch in text if not unicodedata.combining(ch))
+        text = re.sub(r"[\u00a8\u00b4\u00b8\u02c6\u02dc]", "", text)
+        text = re.sub(r"\?+|\ufffd+", ".", text)
+        return re.sub(r"\s+", "", text)
+    x, y = canon(a), canon(b)
+    if x == y:
+        return True
+    # 两边长度差不超过 1 时，用通配模式互相匹配
+    try:
+        if "." in x and re.fullmatch(x, y):
+            return True
+        if "." in y and re.fullmatch(y, x):
+            return True
+    except re.error:
+        return False
+    return False
 
 
 def _same_surname(cited: str, record_authors: list[str]) -> bool:

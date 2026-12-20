@@ -23,7 +23,7 @@ from difflib import SequenceMatcher
 from ..models import Evidence, Severity, Status
 from ._crossref import (_cross_language_match, _has_cjk, _min_year_gap, _normalize, _record_authors, _record_years, _same_surname,
                         _same_work, _surname, _surnames_equivalent, _title, _title_similarity, _titles, _year,
-                        _year_matches, resolve_all, resolve)
+                        _year_matches, resolve_all, resolve, retry_stats_snapshot)
 from .base import Check, CheckContext, CheckOutcome, register
 
 PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—−]+\s*(\d+)", re.I)
@@ -68,6 +68,33 @@ def _is_org_author(name: str) -> bool:
     return bool(ORG_AUTHOR_RE.search(name or ""))
 
 
+def _first_author_compatible(ref, record: dict) -> bool:
+    ref_authors = getattr(ref, "authors", None) or []
+    rec_authors = _record_authors(record)
+    if not ref_authors or not rec_authors:
+        return True
+    cited = _surname(ref_authors[0])
+    recorded = _surname(rec_authors[0])
+    if not cited or not recorded:
+        return True
+    if _is_org_author(ref_authors[0]) or _is_org_author(rec_authors[0]):
+        return True
+    if _has_cjk(cited) != _has_cjk(recorded):
+        return True
+    return _surnames_equivalent(cited, rec_authors[0])
+
+
+def _looks_like_book(ref) -> bool:
+    if str(getattr(ref, "doc_type", "") or "").upper() in ("M", "D", "R", "S", "P"):
+        return True
+    venue = getattr(ref, "venue", "") or ""
+    if re.match(r"^(?:New York|London|Oxford|Cambridge|Berlin|Heidelberg|Boston|Amsterdam|"
+                r"Philadelphia|Hoboken|Chichester|Weinheim|Tokyo|Beijing|上海|北京)\b", venue, re.I):
+        return True
+    return bool(re.search(r"\b(?:Press|Publishing|Publisher|Springer|Elsevier|Wiley|Routledge|"
+                          r"Harper|Row|Verlag|Books)\b", venue, re.I))
+
+
 @register
 class CitationMetadataCheck(Check):
     id = "citation_metadata"
@@ -84,16 +111,24 @@ class CitationMetadataCheck(Check):
             return self.not_assessable("offline", "离线模式，未核对引用信息")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
         resolvable = [ref for ref in refs if ref.confidence >= 0.5]
+        retry_before = retry_stats_snapshot()
         resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 2), adjudicator=adjudicator)
 
         findings = []
         compared = 0
+        verified = 0
+        suspected = 0
+        advisory = 0
         for ref in resolvable:
             result = resolve(ctx.services.http, ref, adjudicator=adjudicator)
+            if result.status == "verified" and result.record:
+                verified += 1
             if result.status != "verified" or not result.record:
                 continue
             if not self._strong_verification(ref, result):
                 continue          # 题名/DOI 都没有强匹配：不拿弱候选的外部记录做字段级比对，避免张冠李戴
+            if _looks_like_book(ref):
+                continue          # 专著/报告没有稳定的期刊卷期页元数据，外部同名记录常是书评或另一个版本
             if self._ambiguous_version(ref, result):
                 continue          # 会议版/期刊版同题名，无法确定是哪一版：宁可漏报，不误报
             if result.record.get("_metadata_available") is False:
@@ -103,6 +138,10 @@ class CitationMetadataCheck(Check):
             if not diffs:
                 continue
             major = any(level == "major" for _, _, _, level in diffs)
+            if major:
+                suspected += 1
+            else:
+                advisory += 1
             findings.append(self.finding(
                 Status.SUSPECTED if major else Status.ADVISORY, "metadata_mismatch",
                 f"参考文献 [{ref.label}] 的引用信息与外部记录不一致",
@@ -116,8 +155,17 @@ class CitationMetadataCheck(Check):
                 ref_label=ref.label,
             ))
 
+        retry_after = retry_stats_snapshot()
         summary = f"比对了 {compared} 条已核实文献，发现 {len(findings)} 条引用信息不一致。"
-        return CheckOutcome(findings=findings, summary=summary)
+        return CheckOutcome(findings=findings, summary=summary, details={
+            "total_references": len(refs),
+            "resolvable": len(resolvable),
+            "verified": verified,
+            "compared": compared,
+            "suspected": suspected,
+            "advisory": advisory,
+            "retry_count": retry_after.get("retry_count", 0) - retry_before.get("retry_count", 0),
+        })
 
     def _strong_verification(self, ref, result) -> bool:
         """只有 DOI 精确一致、题名高度一致，或 raw 中能看到完整题名时才允许做字段级比对。
@@ -130,6 +178,10 @@ class CitationMetadataCheck(Check):
         record_doi = _normalize_doi(str(record.get("DOI") or ""))
         if cited_doi and record_doi and cited_doi == record_doi:
             return True
+        # 没有精确 DOI 时，只靠题名匹配到的记录必须第一作者也对得上；否则常见于
+        # 书评/同题会议摘要/不同版本，拿它比对作者和卷期页会产生“张冠李戴”误报。
+        if not _first_author_compatible(ref, record):
+            return False
         if ref.title:
             best_title = max((_title_similarity(ref.title, t) for t in _titles(record)), default=0.0)
             if best_title >= 0.9 or _cross_language_match(ref, record) or _raw_supports_title(ref, record):
@@ -204,7 +256,7 @@ class CitationMetadataCheck(Check):
         # IEEE 早期访问记录常写 “1–5”“1–11”，论文正式发表后是文章编号（4023405）
         # 或正式页码（1505–1509），两者不可比，不能据此报引用错误
         if cited_pages and rec_pages and not version_shift and not _early_access_pages(rec_pages) \
-                and not _is_web_reference(ref):
+                and not _early_access_pages(cited_pages) and not _is_web_reference(ref):
             cited_start, rec_start = _first_int(cited_pages), _first_int(rec_pages)
             if cited_start is not None and rec_start is not None:
                 gap = abs(cited_start - rec_start)

@@ -166,9 +166,15 @@ def _clean_reference_lines(lines: list[Line]) -> list[Line]:
         for pat in _REF_NOISE_PATTERNS:
             cleaned = pat.sub("", cleaned)
         # 与期刊页脚重叠印刷的参考文献行：“The Korean Society for Microbiology8. Kim …”“Introduction9. Kim …”
-        if cleaned and not re.match(r"^\s*\d", cleaned):
+        # 只处理“页眉词紧贴页码、号码后接作者名”的少见重叠，不能把正常续行里的
+        # “prehaptoglobin-2. Proc …”“p300. Science …”当成页脚截断。
+        if cleaned and not re.match(r"^\s*\d", cleaned) and cleaned[:1].isupper():
             m = re.search(r"\d{1,3}\.\s*[A-Z]", cleaned)
-            if m and 0 < m.start() <= 70 and re.fullmatch(r"[A-Za-z&©\s.,;:'’\-]+", cleaned[:m.start()]):
+            before = cleaned[:m.start()] if m else ""
+            last_word = before.split()[-1] if before.split() else ""
+            if (m and 0 < m.start() <= 70 and m.start() > 0 and cleaned[m.start() - 1].isalpha()
+                    and len(last_word) >= 6 and "," not in before and ";:" not in before
+                    and re.fullmatch(r"[A-Za-z&©\s.,;:'’\-]+", before)):
                 cleaned = cleaned[m.start():]
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if not cleaned:
@@ -372,6 +378,8 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     body = re.sub(r"(10\.\d{4,9}/[^\s]+?\.)\s+(?=[A-Za-z][\w\-]*[./]\S*\d)", r"\1", body)
     # 跨行断开的 DOI 尾号：“10.7759/cureus.848 86.” → “10.7759/cureus.84886.”
     body = re.sub(r"(?P<pre>10\.\d{4,9}/[^\s]+?)\s+(?P<tail>\d{1,3})(?=[.,;]|$)", r"\g<pre>\g<tail>", body)
+    # 跨行断在最后一段前的 DOI：“10.1006/dbio.2000. 9962” → “10.1006/dbio.2000.9962”
+    body = re.sub(r"(?P<pre>10\.\d{4,9}/[^\s]+\.)\s+(?P<tail>\d{1,5})(?=[.,;]|$)", r"\g<pre>\g<tail>", body)
     doi_m = DOI_RE.search(body)
     doi = doi_m.group(0).rstrip(".").lower() if doi_m else ""
     arxiv_m = ARXIV_RE.search(body)
@@ -381,7 +389,8 @@ def parse_reference(raw: str, label: str, location: Location, first_year: bool =
     year_re = OLD_YEAR_RE if first_year else YEAR_RE
     cleaned = re.sub(r"https?://\S+|www\.\S+|\b\d{4}\.\s?\d{4,5}(?:v\d+)?\b|\b\d+\s*[–—-]\s*\d+\b"
                      r"|arXiv\s*[–—-]\s*\d+"            # “pp. arXiv–2008”：arXiv 编号残片，不是年份
-                     r"|(?<=\d)\s*\(\s*\d+\s*\)",          # 卷（期）里的期号：“374(2065)” 去掉 “(2065)”，“2016(4)” 保留年份
+                     r"|(?<=\d)\s*\(\s*\d+\s*\)"           # 卷（期）里的期号：“374(2065)” 去掉 “(2065)”，“2016(4)” 保留年份
+                     r"|(?<=\d):\s*(?:19|20)\d{2}(?=[a-z]?\b)",  # “2019) 10:1942” 里的文章号 1942 不是年份
                      " ", without_doi)
     years = [y for y in year_re.findall(cleaned) if int(y) <= MAX_YEAR]
     pnas_year = ""
@@ -860,6 +869,91 @@ def _parse_acs_style(text: str) -> dict | None:
     }
 
 
+# MDPI 风格：“作者（分号分隔，逗号接名缩写）. 题名. 期刊缩写 年, 卷, 页.”
+# 不能走 ACS 分支（ACS 常无题名，会把整段题名当成期刊名并留下空题名）。
+MDPI_AUTHOR_RE = re.compile(
+    r"(?P<name>[A-Z][A-Za-z\u00c0-\u024f'’\-]+(?:\s+[A-Za-z\u00c0-\u024f'’\-]+){0,2},\s*"
+    r"[A-Z]\.(?:\s*[-–]?\s*[A-Z]\.)*)")
+MDPI_YEAR_VOL_RE = re.compile(r"(?P<year>(?:19|20)\d{2}),\s*(?P<vol>[A-Za-z]?\d+[A-Za-z]?)\b")
+
+
+def _parse_mdpi_style(text: str) -> dict | None:
+    """解析 MDPI 风格参考文献；作者用分号分隔，题名在作者之后、期刊之前。"""
+    raw = (text or "").strip()
+    if raw.count(";") < 1 or not re.search(r"(?:19|20)\d{2},\s*\d+", raw):
+        return None
+    pos = 0
+    authors: list[str] = []
+    while True:
+        match = MDPI_AUTHOR_RE.match(raw, pos)
+        if not match:
+            break
+        authors.append(match.group("name").strip())
+        pos = match.end()
+        if raw.startswith(";", pos):
+            pos += 1
+            while pos < len(raw) and raw[pos] == " ":
+                pos += 1
+            continue
+        if raw.startswith(".", pos):
+            pos += 1
+            break
+        if pos >= len(raw) or raw[pos].isspace():
+            # 姓名缩写末尾的句点已被 MDPI_AUTHOR_RE 吸收，后面直接是 “题名”
+            break
+        return None
+    if not authors:
+        return None
+    rest = raw[pos:].lstrip(" ,.;")
+    year_match = None
+    for candidate in MDPI_YEAR_VOL_RE.finditer(rest):
+        year_match = candidate
+    if not year_match:
+        return None
+    before = rest[:year_match.start()].strip(" ,.;")
+    if not before:
+        return None
+    # ACS 无题名：“Marks, P. A.; Breslow, R. Nat. Biotechnol. 2007, 25, 84–90.”
+    # 年份前只有期刊缩写词，没有正常题名里的小写词，不能按 MDPI 处理。
+    if not any(tok[:1].islower() for tok in before.split()):
+        return None
+    # 从年份前倒着取短的、首字母大写的期刊段（如 “Ceram. Int.”“Gels”“Int. J. Mol. Sci.”）。
+    # 单个题名末词若是首字母大写可能被一起并入期刊，但题名主体保持完整，不影响后续检索与比对。
+    pieces = [p for p in re.split(r"(?<=\.)\s+|\s+", before) if p]
+    journal_parts: list[str] = []
+    while pieces:
+        token = pieces[-1]
+        bare = token.strip(".")
+        if (len(bare) <= 12 and token[:1].isupper()
+                and re.fullmatch(r"[A-Za-z&.\-]+", token)
+                and not token.lower().endswith(("ing.", "tion.", "ment."))):
+            journal_parts.insert(0, pieces.pop())
+            if len(journal_parts) >= 6:
+                break
+            continue
+        break
+    if not journal_parts or not pieces:
+        title = before
+        venue = " ".join(journal_parts) if pieces else ""
+    else:
+        title = " ".join(pieces).strip(" ,.;")
+        venue = " ".join(journal_parts).strip(" ,.;")
+    if not title:
+        return None
+    tail = rest[year_match.end():]
+    pages_match = re.match(r"\s*,\s*(?P<pages>[A-Za-z]?\d+(?:\s*[–\-—]\s*[A-Za-z]?\d+)?)", tail)
+    pages = _normalize_page_range(pages_match.group("pages")) if pages_match else ""
+    return {
+        "authors": split_authors("; ".join(authors)),
+        "title": title,
+        "venue": _clean_venue(venue),
+        "volume": year_match.group("vol") or "",
+        "issue": "",
+        "pages": pages,
+        "doc_type": _infer_doc_type(text),
+    }
+
+
 def _parse_author_year_dot(text: str) -> dict | None:
     """“Akai H. 1999. Title. Journal 34: 45-47.”（J. Microbiol. Biotechnol. 等期刊格式）。"""
     m = re.match(r"^(?P<authors>[^.!?]{2,160}?)\.\s+(?P<year>(?:19|20)\d{2})\.\s+(?P<rest>.+)$", text.strip())
@@ -885,10 +979,61 @@ def _parse_author_year_dot(text: str) -> dict | None:
     }
 
 
+_COMMA_TITLE_TAIL_RE = re.compile(
+    r"^(?P<head>.+?)[.?!]\s+(?P<venue>[A-Z][A-Za-z&’'\-]*(?:[,\s]+[A-Za-z&’'\-]+)*),\s*"
+    r"(?P<year>(?:19|20)\d{2})\.\s*(?P<vol>[A-Za-z]?\d+)(?:\((?P<issue>[^)]+)\))?\s*:\s*"
+    r"(?:p\.?\s*)?(?P<pages>[A-Za-z]?\d+(?:\s*[–\-]\s*[A-Za-z]?\d+)?)\.?")
+_COMMA_AUTHOR_TOKEN_RE = re.compile(
+    r"^(?:[A-Z][A-Za-z\u00c0-\u024f’'\-]+(?:\s+[A-Z][A-Za-z\u00c0-\u024f’'\-]+)?"
+    r"(?:\s+[A-Z]\.(?:\s?-?\s?[A-Z]\.)*)?|et\s+al\.?|and)$")
+
+
+def _looks_like_comma_authors(text: str) -> bool:
+    tokens = [t.strip() for t in re.split(r",|\band\b", text or "") if t.strip()]
+    return bool(tokens) and all(_COMMA_AUTHOR_TOKEN_RE.fullmatch(t) for t in tokens)
+
+
+def _split_comma_authors_title(head: str) -> tuple[str, str]:
+    """“Liu T., et al., Title”“Zhang D., Rong Z., and Ji Q., Title”：取最后一个合法作者/题名切分点。"""
+    best = (-1, "", "")
+    for m in re.finditer(r",\s+", head):
+        left, right = head[:m.start()], head[m.end():]
+        if len(right) < 8 or not re.match(r"[A-Z\u00c0-\u024f]", right):
+            continue
+        if _looks_like_comma_authors(left):
+            best = (m.end(), left, right)
+    return (best[1], best[2]) if best[0] >= 0 else ("", head)
+
+
+def _parse_comma_title_style(text: str) -> dict | None:
+    """“作者, 题名. 期刊, 年. 卷(期): p. 页码.”（Emerald/PLOS 等常见格式）。"""
+    m = _COMMA_TITLE_TAIL_RE.match((text or "").strip())
+    if not m or ";" in m.group("head"):
+        return None
+    authors, title = _split_comma_authors_title(m.group("head").strip())
+    if not authors or not title:
+        return None
+    return {
+        "authors": split_authors(authors),
+        "title": title.strip(" ,.;"),
+        "venue": _clean_venue(m.group("venue")),
+        "volume": m.group("vol") or "",
+        "issue": m.group("issue") or "",
+        "pages": _normalize_page_range(m.group("pages")),
+        "doc_type": _infer_doc_type(text),
+    }
+
+
 def _parse_other(text: str) -> dict:
+    comma = _parse_comma_title_style(text)
+    if comma:
+        return comma
     ayd = _parse_author_year_dot(text)
     if ayd:
         return ayd
+    mdpi = _parse_mdpi_style(text)
+    if mdpi:
+        return mdpi
     acs = _parse_acs_style(text)
     if acs:
         return acs

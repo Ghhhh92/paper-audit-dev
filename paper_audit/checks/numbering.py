@@ -32,7 +32,9 @@ LABEL = r"S?\d+(?:[.\-–—]\d+)?"
 
 # 图、表、公式的前缀；英文和中文分开处理，中文还要排除复合词
 PREFIX_RE = re.compile(
-    r"(?P<en_fig>Figs?\.?(?=\s*S?\d)|Figures?)|(?P<en_tab>Tables?|Tab\.)|(?P<en_eq>Eqs?\.|Equations?)|"
+    r"(?P<en_fig>(?<![A-Za-z])(?:Figs?\.?(?=\s*S?\d)|Figures?))|"
+    r"(?P<en_tab>(?<![A-Za-z])(?:Tables?|Tab\.))|"
+    r"(?P<en_eq>(?<![A-Za-z])(?:Eqs?\.|Equations?))|"
     r"(?P<cn_fig>图)|(?P<cn_tab>表)|(?P<cn_eq>公式|式)",
     re.I,
 )
@@ -200,8 +202,19 @@ class NumberingCheck(Check):
             for m in _scan_mentions(s.text):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
         covered = {(s.location.page, round(b[1])) for s in doc.sentences for b in s.location.bboxes}
-        above: dict[tuple[int, int], Line] = {}         # 同一页、左端对齐的上一行（版面顺序里的上一行可能是另一栏或图内文字）
-        for ln in doc.lines():
+        lines = list(doc.lines())
+        # 同一页、左端对齐的相邻行（版面顺序里的相邻行可能是另一栏或图内文字）；用于补看跨行截断的引用
+        by_key: dict[tuple[int, int], list[Line]] = {}
+        for ln in lines:
+            by_key.setdefault((ln.page, round(ln.bbox[0] / 4)), []).append(ln)
+        after_by_id: dict[int, str] = {}
+        for group in by_key.values():
+            group.sort(key=lambda x: x.bbox[1])
+            for cur, nxt in zip(group, group[1:]):
+                if -3 <= nxt.bbox[1] - cur.bbox[3] < 24:
+                    after_by_id[id(cur)] = nxt.text
+        above: dict[tuple[int, int], Line] = {}
+        for ln in lines:
             key = (ln.page, round(ln.bbox[0] / 4))
             prev = above.get(key)
             before = prev.text if prev is not None and -3 <= ln.bbox[1] - prev.bbox[3] < 6 else ""
@@ -210,7 +223,7 @@ class NumberingCheck(Check):
                 continue
             pseudo = Sentence(id="", text=ln.text, kind=ln.kind, section=ln.section,
                               location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text[:80]))
-            for m in _scan_mentions(ln.text, before):
+            for m in _scan_mentions(ln.text, before, after_by_id.get(id(ln), "")):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, pseudo))
         return mentions
 
@@ -456,8 +469,8 @@ def extract_mentions(text: str) -> list[tuple[str, str, list[str]]]:
     return [(m.kind, m.label, m.subfigures) for m in _scan_mentions(text)]
 
 
-def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
-    """before：上一行的文字（不成句子的行逐行扫描时，“Supplementary” 可能在上一行末尾）。"""
+def _scan_mentions(text: str, before: str = "", after: str = "") -> list[_ParsedMention]:
+    """before/after：上一行/下一行的文字（行被拆开时，“Supplementary” 或文献引用可能落在相邻行）。"""
     out: list[_ParsedMention] = []
     pos = 0
     while True:
@@ -535,6 +548,10 @@ def _scan_mentions(text: str, before: str = "") -> list[_ParsedMention]:
             continue
         if prefix.start() == 0 and text[end:end + 1] == ")":
             pos = end                  # 页首页尾被截断的“Fig. 25).”残句，前缀“Supplementary (”在上一页/上一栏丢失
+            continue
+        tail_after = text[end:] + (" " + after if after else "")
+        if re.match(r"\s*[)）](?:\s+\d{1,3})?\s*\[\d{1,3}(?:\s*[,，–\-]\s*\d{1,3})*\]", tail_after):
+            pos = end                  # “(Figure 4) [50]”（中间可能夹有 PDF 行号）：括号内图号后紧跟文献引用，通常指被引文献里的图
             continue
         if re.match(r"\s*\)[.,;]?\s*$", text[end:]) \
                 and re.search(r"(?<!\w)\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?){2,}", text[max(0, prefix.start() - 80):prefix.start()]):
@@ -652,6 +669,13 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
     proof = evidence.caption_line(doc, kind, label)
     if proof is not None:
         return Status.NOT_ASSESSABLE, _parse_miss(message, proof)
+    # 题注行被版面识别成 body、且 “Table2” 中间漏空格时，caption_line 匹配不到；
+    # 行首仍能看出是图/表题注（后面不是 shows/presents 等谓语）时视为解析遗漏。
+    raw_line = _raw_caption_line(doc, kind, label)
+    if raw_line:
+        return Status.NOT_ASSESSABLE, (
+            f"{message}但原文第 {raw_line.page} 页有一行“{raw_line.text[:120]}”，应是题注未识别出来，"
+            f"不作为论文的问题报告，请人工确认。")
     if label.startswith("S"):
         name = "图" if kind == "figure" else "表"
         return Status.ADVISORY, (f"{name} {label} 的编号带 S，通常指补充材料中的{name}；当前解析到的编号为"
@@ -680,6 +704,22 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
                 f"{message}但当前{name}注解析到的编号为{_label_text(name, [v.label for v in known.values()])}，"
                 f"缺失编号位于已有编号范围内或紧邻最大值，可能是{name}注未被识别，也可能是正文编号引用有误，请人工核对原文。")
     return Status.CONFIRMED, message
+
+
+def _raw_caption_line(doc: PaperDoc, kind: str, label: str):
+    """在版面行里找行首的图/表题注；排除 “Table 2 shows…” 这类正文句子。"""
+    prefix = r"Table|Tab\.?" if kind == "table" else r"Figure|Fig\.?"
+    pattern = re.compile(rf"^(?:{prefix})\s*{re.escape(label)}(?![0-9A-Za-z])", re.I)
+    for ln in doc.lines():
+        text = (ln.text or "").strip()
+        if not pattern.match(text):
+            continue
+        tail = text[pattern.match(text).end():].lstrip(" .:：—-")
+        if not tail or re.match(r"(?:shows?|presents?|lists?|summarizes?|reports?|gives?|displays?|indicates?)\b",
+                                tail, re.I):
+            continue
+        return ln
+    return None
 
 
 def _parse_miss(message: str, proof) -> str:

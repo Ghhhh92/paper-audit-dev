@@ -48,7 +48,7 @@ from ..models import Evidence, Severity, Status
 from ..sources.resolver import BOOK_SOURCES
 from ._crossref import (_book_base_title, _has_cjk, _is_chinese_book, _normalize, _record_authors,
                         _same_surname, _same_work, _title, _title_similarity, _titles, _year,
-                        resolve, resolve_all, retraction_note)
+                        resolve, resolve_all, retraction_note, retry_stats_snapshot)
 
 BOOK_SOURCE_LABELS = {"douban_books": "豆瓣读书", "google_books": "Google Books",
                       "open_library": "Open Library"}
@@ -96,13 +96,16 @@ class ReferenceExistenceCheck(Check):
             return self.not_assessable("offline", "离线模式，未核验参考文献")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
         resolvable = [ref for ref in refs if _can_resolve(ref)]
+        retry_before = retry_stats_snapshot()
         resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 2), adjudicator=adjudicator)
 
         findings = []
         verified = to_verify = errors = uncovered = mismatched = retracted = 0
+        reason_counts: dict[str, int] = {}
         for ref in refs:
             if not _can_resolve(ref) or not _title_usable(ref):
                 uncovered += 1
+                reason_counts["reference_parse_incomplete"] = reason_counts.get("reference_parse_incomplete", 0) + 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "reference_parse_incomplete",
                     f"参考文献 [{ref.label}] 解析不完整，无法自动核验",
@@ -119,6 +122,7 @@ class ReferenceExistenceCheck(Check):
             mismatch = _doi_mismatch(ref, result)
             if mismatch:
                 mismatched += 1
+                reason_counts["doi_mismatch"] = reason_counts.get("doi_mismatch", 0) + 1
                 findings.append(self.finding(
                     mismatch.status, "doi_mismatch",
                     f"参考文献 [{ref.label}] 的 DOI 指向了另一篇文献",
@@ -143,6 +147,7 @@ class ReferenceExistenceCheck(Check):
                 # 文献本身已核实存在，但 DOI 无法解析：这是可以确定的异常，之前被 verified 分支吞掉
                 if result.doi_not_found and ref.doi:
                     to_verify += 1
+                    reason_counts["doi_not_found"] = reason_counts.get("doi_not_found", 0) + 1
                     findings.append(self.finding(
                         Status.TO_VERIFY, "doi_not_found", f"参考文献 [{ref.label}] 的 DOI 无法解析",
                         severity=Severity.MAJOR, location=ref.location,
@@ -154,6 +159,7 @@ class ReferenceExistenceCheck(Check):
                 note = retraction_note(result.record) if ctx.cfg("check_retraction", True) else ""
                 if note:
                     retracted += 1
+                    reason_counts["cited_work_retracted"] = reason_counts.get("cited_work_retracted", 0) + 1
                     findings.append(self.finding(
                         Status.ADVISORY, "cited_work_retracted", f"参考文献 [{ref.label}] 已被撤稿",
                         severity=Severity.MAJOR, location=ref.location,
@@ -164,6 +170,7 @@ class ReferenceExistenceCheck(Check):
                 continue
             if result.status == "doi_registered":
                 uncovered += 1
+                reason_counts["doi_not_in_crossref"] = reason_counts.get("doi_not_in_crossref", 0) + 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "doi_not_in_crossref", f"参考文献 [{ref.label}] 的 DOI 有效，但无法自动比对",
                     severity=Severity.INFO, location=ref.location,
@@ -175,6 +182,7 @@ class ReferenceExistenceCheck(Check):
             if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
                 uncovered += 1
                 reason_code, reason_message = _uncovered_reason(ref)  # type: ignore[misc]
+                reason_counts[reason_code] = reason_counts.get(reason_code, 0) + 1
                 kind = _reference_kind(ref)
                 if result.candidates and any(r.get("_source") in BOOK_SOURCES
                                              for _, r in result.candidates):
@@ -188,6 +196,7 @@ class ReferenceExistenceCheck(Check):
                 continue
             if result.status == "error":
                 errors += 1
+                reason_counts["source_error"] = reason_counts.get("source_error", 0) + 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "source_error", f"参考文献 [{ref.label}] 自动查询失败",
                     severity=Severity.INFO, location=ref.location,
@@ -204,6 +213,7 @@ class ReferenceExistenceCheck(Check):
                 reason = "weak_match"
             else:
                 reason = "not_found"
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
             severity = Severity.MAJOR if reason in ("doi_not_found", "not_found") else Severity.MINOR
             message = "未在 Crossref 等外部数据库中找到可靠记录，不等于文献不存在，请人工核对。"
             if result.doi_not_found and ref.doi:
@@ -231,12 +241,29 @@ class ReferenceExistenceCheck(Check):
                 details={"fabrication_risk": risk, "fabrication_signals": signals},
             ))
 
+        retry_after = retry_stats_snapshot()
+        retry_counts = {key: retry_after.get(key, 0) - retry_before.get(key, 0)
+                        for key in ("retry_count", "retry_success", "retry_exhausted")}
+        details = {
+            "total_references": len(refs),
+            "verified": verified,
+            "to_verify": to_verify,
+            "not_assessable": uncovered,
+            "doi_mismatch": mismatched,
+            "retracted": retracted,
+            "source_error": errors,
+            "reason_counts": reason_counts,
+            "retry_count": retry_counts["retry_count"],
+            "retry_success": retry_counts["retry_success"],
+            "retry_exhausted": retry_counts["retry_exhausted"],
+        }
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
                    + (f"，DOI 指向其他文献 {mismatched} 条" if mismatched else "")
                    + (f"，已撤稿 {retracted} 条" if retracted else "")
                    + (f"，无法自动核验 {uncovered} 条" if uncovered else "")
-                   + (f"，查询失败 {errors} 条" if errors else "") + "。")
-        return CheckOutcome(findings=findings, summary=summary)
+                   + (f"，查询失败 {errors} 条" if errors else "")
+                   + (f"，重试 {retry_counts['retry_count']} 次" if retry_counts["retry_count"] else "") + "。")
+        return CheckOutcome(findings=findings, summary=summary, details=details)
 
 
 class _DoiMismatch:
