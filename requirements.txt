@@ -1,5 +1,5 @@
 # 运行依赖
-pymupdf>=2.1         # PDF 解析与页面渲染（表格、文字提取在 2.0 及更早版本上结果不同，测试按 2.1+ 编写）
+pymupdf==2.2         # 锁定 2.2：2.3 改变了文本块归并/字号提取行为，中文上标引用与页眉过滤测试失败（CI Linux + Python 3.12 复现）
 fastapi>=0.110       # Web 接口
 opentelemetry-api<1.46    # fastapi 0.165 在 opentelemetry-api 1.46 下请求时报错（2026-12），等上游修复后可去掉
 uvicorn>=0.29        # Web 服务器
