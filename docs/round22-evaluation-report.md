@@ -15,13 +15,13 @@
 5. **citation_metadata 继续小幅收敛**：总引文 6455、verified **5528（85.64%）**、suspected **118 → 114**、advisory 224 持平、带 suspected 论文 **48 → 47**；作者人数 72 → 69、页码 17 → 16，其余类别持平。仍剩 114 条 suspected，其中作者人数 69 + 第一作者 20 = 89 条（78.1%）还是主要噪声源。
 6. **reference_existence 稳定微升**：verified **5365 → 5366（85.27%）**、to_verify **790 → 789**（not_found 438 → 437），not_assessable 172、DOI 错配 27（2 confirmed + 25 suspected）、被引退稿 advisory 72、source_error 0 均持平。
 7. **100 篇人工金标口径修正并扩容**：核对当前 PDF 后，原 60 篇中 8 篇适用条目因“出版社已更新 PDF / 单点旧值无跨章节冲突”从 `scope_applicable` 移出；扩充 40 篇至 **100 篇**（5 集各 20）。结果：**scope 适用 29 篇，适用内 flagged 29/29（100%），confirmed 22/29（75.86%）**；其中 `reference_existence` 20/20 confirmed，`numeric_accuracy` 1/1 confirmed，`result_consistency` 1/1 confirmed，`citation_metadata` 7/7 flagged（均为 suspected、confirmed 0）。范围外仍有 6 条 flagged，不计入召回。
-8. **仍需继续修**：`citation_metadata` 剩余 114 条 suspected 的作者人数/第一作者误报；`result_consistency` 可定位正例仍太少；离线泛化 numbering 还剩 8 条 confirmed 未逐篇人工确认；`reference_existence` 172 条 not_assessable 未动；`article_status` 缺正常论文负样本与首次冷网络耗时。
+8. **本轮未消除的残余情况（仅事实记录）**：`citation_metadata` 仍有 114 条 suspected（作者人数 69 + 第一作者 20 占 78.1%）；`result_consistency` 当前 PDF 可定位正例仍只有 1 篇；离线泛化 numbering 还剩 8 条 confirmed 未逐篇人工确认；`reference_existence` 172 条 not_assessable 本轮未处理；`article_status` 缺正常论文负样本与首次冷网络耗时。
 
 ## 2. 本轮修改清单
 
 | 编号 | 修改 | 关键文件 |
 |---|---|---|
-| ① | 对 60 篇人工金标逐篇回看当前下载 PDF，修订 `scope_applicable` 与新增 `error_in_current_pdf`（true/false/null）；把出版社已更正版本（RES-01/02/05/12、CIT-01/02/08）标为 scope 外并写明原因；新增 40 篇（含 2 条当前 PDF 人工确认正例、4 条当前 PDF 仍保留错误条目的引文正例）；ID 改为 `FIG/NUM/RES/CIT/REF-01..20` 避免 numbering 与 numeric 均用 `NUM` 的冲突 | `corpus/r22-eval/build_gold_r22.py`、`gold_labels.json`、`gold_eval.py`（评测产物不入库） |
+| ① | 对 60 篇人工金标逐篇回看当前下载 PDF，修订 `scope_applicable` 与新增 `error_in_current_pdf`（true/false/null）；把已更新或规则不可判定的 8 篇（RES-01/02/05/06/12、CIT-01/02/08）标为 scope 外并写明原因；新增 40 篇（含 1 条 numeric + 1 条 result 当前 PDF 人工确认正例、4 条当前 PDF 仍保留错误条目的引文正例）；ID 改为 `FIG/NUM/RES/CIT/REF-01..20` 避免 numbering 与 numeric 均用 `NUM` 的冲突 | `corpus/r22-eval/build_gold_r22.py`、`gold_labels.json`、`gold_eval.py`（评测产物不入库） |
 | ② | `article_status`：`_collect_records`/`_collect_extra_records` 保留匹配依据 `_pa_match_basis`；新增 `_match_identity` 输出 `match_basis/identity_confidence/ocr_downgrade_exempt`；finding 与 `CheckOutcome.details` 写入 `timings`（Crossref 阶段 / 额外来源阶段分开计时） | `paper_audit/checks/article_status.py` |
 | ② | 扫描件 OCR 降级豁免：`quality.downgrade_low_confidence` 与 `review.py` 的整篇扫描件降级都跳过 `details.ocr_downgrade_exempt=True` 的 finding；`pdf_marker` 等依赖 OCR 文本的结论仍按原规则降级 | `paper_audit/quality.py`、`paper_audit/review.py` |
 | ③ | 补充材料识别：`numbering` 检测首页/前两页 `Electronic Supplementary Material / ESI / Supporting Information` 标记，对非 `S` 编号的主文图/表提及跳过缺失判断，并跳过补充材料的“未提及”统计 | `paper_audit/checks/numbering.py` |
@@ -62,7 +62,7 @@
 
 ### 3.2 残余 confirmed 抽样
 
-- **general numbering**：`10-1039-c7cs00566k.pdf` 的 6 条 ESI 误报已清零。当前剩余 8 confirmed 分布在 7 篇：`10-14283-jpad-2022-30.pdf` 2 条，`10-1016-s1473-3099-20-30243-7.pdf`、`10-1038-s41586-018-0575-3.pdf`、`10-48550-arxiv-1503-02531.pdf`、`10-1056-nejmoa2002032.pdf`、`10-1109-tnsre-2022-3230250.pdf`、`10-1136-bmj-2024-082505.pdf` 各 1 条；其中多条仍为“论文中只有图 1、图 2/表 1、表 2”或引文末号 [N+1] 类，下一轮需逐篇确认是否为主文/补充材料或参考文献表截断导致的边界误报。
+- **general numbering**：`10-1039-c7cs00566k.pdf` 的 6 条 ESI 误报已清零。当前剩余 8 confirmed 分布在 7 篇：`10-14283-jpad-2022-30.pdf` 2 条，`10-1016-s1473-3099-20-30243-7.pdf`、`10-1038-s41586-018-0575-3.pdf`、`10-48550-arxiv-1503-02531.pdf`、`10-1056-nejmoa2002032.pdf`、`10-1109-tnsre-2022-3230250.pdf`、`10-1136-bmj-2024-082505.pdf` 各 1 条；其中多条仍为“论文中只有图 1、图 2/表 1、表 2”或引文末号 [N+1] 类，本轮未逐篇人工确认是否为主文/补充材料或参考文献表截断导致的边界误报。
 - **targeted/numeric_accuracy**：`10-3390-jpm15090435.pdf` 1 条 `ratio_mismatch`（`2/11 × 100 = 18.2%，文中为 2.0%`）经人工核对原文 p1/Table 1 确认是原文分母笔误，保留 confirmed。
 - **targeted/result_consistency**：`10-1007-s00586-010-1661-x.pdf` 1 条 `text_claim_mismatch`（摘要 58.7% vs 结果/表格 58.9%，同 95% CI）确认真实不一致，保留 confirmed；`10-3389-fpsyg-2025-1587472.pdf` 4 条与 `10-1371-journal-ppat-1008421.pdf` 1 条 suspected 抽查为表格候选对齐误报（人工核对原文数值属不同行/不同对象），保持 suspected。
 - **targeted/citation_metadata**：`10-1186-s13012-023-01286-z.pdf` 4 条 `text_claim_mismatch` confirmed 经人工核对原文属真实跨章节不一致，保留；`10-1186-s12944-019-1078-4.pdf` 原 ref 15（页码）、ref 17（作者人数 2 vs 3）、ref 19（作者人数 5 vs 4）三条 suspected 已全部消失，仅剩 ref 9/11 两条 `advisory`（页码 303 vs 303e-313e、665 vs 665e-673e）。
@@ -96,7 +96,7 @@ suspected 原因分类：
 | 发表来源不一致 | 3 | 3 | 持平 |
 | 题名不一致 | 2 | 2 | 持平 |
 
-作者人数 + 第一作者合计 89/114 = **78.1%**，仍是下一轮优先压缩对象。总耗时下降与外部查询缓存命中、网络波动都有关，不能单独归因于代码改动。
+作者人数 + 第一作者合计 89/114 = **78.1%**，是本轮残余 suspected 的主要来源。总耗时下降与外部查询缓存命中、网络波动都有关，不能单独归因于代码改动。
 
 ### 4.2 reference_existence（100 篇）
 
@@ -112,7 +112,7 @@ suspected 原因分类：
 | 带 confirmed/suspected 的论文 | 16 / 100 | 16 / 100 |
 | 总耗时求和 / 单篇最长 | 12025.9s / 440.9s | 7933.5s / 354.1s |
 
-`source_error` 0；verified +1、not_found −1，其余稳定。外部查询缓存 + 网络波动使耗时下降；仍需冷缓存重测确认。
+`source_error` 0；verified +1、not_found −1，其余稳定。外部查询缓存 + 网络波动使耗时下降；本轮未做旁路缓存的冷测，无法单独区分缓存与代码改动的影响。
 
 ### 4.3 article_status 在线验证（同一批 100 篇真实撤稿论文）
 
@@ -127,8 +127,8 @@ suspected 原因分类：
 
 第 22 轮证据字段复核：
 
-- 27 条原 suspected 的构成已查明：**26 条 Crossref + 扫描件 OCR 整篇降级**（26 篇 PLOS/BMC 扫描件，DOI 从 OCR 文本提取且标题与记录匹配）+ **1 条 `10-3390-nano11112952.pdf` pdf_marker + 扫描件 OCR**（details 仅 `status/source`，message 带 OCR 提示）。
-- 本轮 72 篇外部匹配详情：`match_basis` 为 `doi_text_title` 48 篇、`doi_filename_title` 24 篇；`identity_confidence=high` 72 篇；`ocr_downgrade_exempt=true` 72 篇。即 72 篇外部记录均具备 DOI+题名双对齐，不依赖 OCR 文本，26 条原 Crossref suspected 全部转 confirmed。
+- 27 条原 suspected 的构成已查明：**26 条 Crossref + 扫描件 OCR 整篇降级**（26 篇 PLOS 系列期刊扫描件，其中 25 篇 PLOS ONE、1 篇 PLOS NTD；DOI 从 OCR 文本提取且标题与记录匹配）+ **1 条 `10-3390-nano11112952.pdf` pdf_marker + 扫描件 OCR**（details 仅 `status/source`，message 带 OCR 提示）。
+- 本轮 72 篇外部匹配详情：`match_basis` 为 `doi_text_title` 48 篇、`doi_filename_title` 24 篇；`identity_confidence=high` 72 篇；`ocr_downgrade_exempt=true` 72 篇。即 72 篇外部记录均具备 DOI+题名双对齐，不依赖 OCR 文本，26 篇原 Crossref suspected 全部转 confirmed。
 - 唯一剩余 suspected 为 `10-3390-nano11112952.pdf`：PDF 首页 OCR 识别到 `RETRACTED: Phase Transformations from Nanocrystalline to`，依赖 OCR 文字，保留 suspected 合理。
 - 来源耗时（仅 72 篇外部查询，`data/sources.sqlite` 缓存辅助）：Crossref 阶段合计 3.51s（平均 0.05s/篇、最长 0.54s）；额外来源（Europe PMC 等）合计 0.37s（平均 0.01s/篇、最长 0.20s）。Europe PMC 补查不是在线耗时主体。
 
@@ -163,10 +163,10 @@ suspected 原因分类：
 
 关键读数：
 
-1. **口径先讲清**：71/100 篇 `scope_applicable=false`，其中包含 8 篇“出版社已更新当前 PDF，当前版本无错”的原适用条目；这些不应当作算法漏报。`100%` 是 29 篇适用样本的适用内 flagged 率，`75.86%` 是适用内 confirmed 率，不能外推成“100 篇更正论文召回率”。
+1. **口径先讲清**：71/100 篇 `scope_applicable=false`；其中 8 篇是本轮从原 23 篇适用样本中移出的条目（RES-01/02/05、CIT-01/02/08 共 6 篇因出版社已更新当前 PDF、当前版本无错；RES-06/12 共 2 篇当前 PDF 仍有单点旧值或仅与外部真值不同、文内无冲突，规则不可判定），这些不应当作算法漏报。`100%` 是 29 篇适用样本的适用内 flagged 率，`75.86%` 是适用内 confirmed 率，不能外推成“100 篇更正论文召回率”。
 2. **reference_existence 集 20/20 confirmed**：原 10 篇 PLOS 扫描件 + 新增 2 篇 PLOS 扫描件在 DOI+题名强匹配豁免 OCR 降级后全部 confirmed；跨出版社（MDPI/BMC/Springer/Wiley/JCI Insight）样本也全部命中。
-3. **citation_metadata 适用 7/7 全部 flagged 但 0 confirmed**：7 篇均为 `metadata_mismatch` suspected，尚未有适用金标 confirmed；下一轮需把“作者人数/第一作者”误报压缩到能提升等级，或对明确可核对的条目给出 confirmed 规则边界。
-4. **可定位错误对仍偏少**：适用内除 reference 20 篇外，真正可定位的 numeric/result 正例各 1 条、citation 7 条；`numbering` 适用 0。金标虽扩到 100，但适用分母仅 29，仍需继续积累“当前 PDF 真实错误 + 可定位位置/正确值”的样本。
+3. **citation_metadata 适用 7/7 全部 flagged 但 0 confirmed**：7 篇均为 `metadata_mismatch` suspected；本轮未把这 7 篇提升到 confirmed，也尚未为 metadata_mismatch 明确 confirmed 规则边界。
+4. **可定位错误对仍偏少**：适用内除 reference 20 篇外，真正可定位的 numeric/result 正例各 1 条、citation 7 条；`numbering` 适用 0。金标虽扩到 100，但适用分母仅 29，当前仍只有这 29 条可用于适用内统计。
 
 ## 6. 产物与复现
 
@@ -191,26 +191,14 @@ $env:PYTHONIOENCODING='utf-8'
 & 'D:\python\python.exe' 'corpus\r22-eval\analyze_r22.py'
 ```
 
-## 7. 剩余问题清单（第 23 轮候选）
+## 7. 本轮残余问题记录（仅事实记录，未处理）
 
-### P0（影响结论可信度/可用性）
-
-1. **citation_metadata 仍有 114 条 suspected（R22-P0-1）**：作者人数 69 + 第一作者 20 占 78.1%；适用金标 7 篇全部只到 suspected、confirmed 0。建议按“作者人数”与“第一作者”继续抽检剩余 47 篇，优先处理复合姓/名姓顺序/Crossref 机构作者；同时明确 metadata_mismatch 的 confirmed 升级条件，避免全停在 suspected。
-2. **result_consistency 召回证据仍薄（R22-P0-2）**：适用金标只有 RES-13 1 篇（confirmed 1/1），泛化 general 仍 23 suspected、0 confirmed；`10-3389-fpsyg-2025-1587472.pdf` 与 `10-1371-journal-ppat-1008421.pdf` 的疑似 table mismatch 已抽查为行列对齐误报，说明 text_table 对齐仍需收紧。建议补更多当前 PDF 可定位错误对（含 `10-1186-s13012-023-01286-z.pdf` 4 条已人工确认的跨章节不一致），并优化表格行列对齐。
-3. **article_status 缺冷网络耗时与正常论文负样本（R22-P0-3）**：本轮 Europe PMC/Crossref 计时在 `data/sources.sqlite` 缓存辅助下测得（0.37s 总/0.01s 平均），不能代表首次冷查询；OpenAlex 仍默认关闭未在真实路径验证；100 篇真实撤稿集只测召回，未测正常论文是否误报撤稿/更正。建议清空/旁路外部缓存做一次冷测，并抽 100 篇正常论文做误报对照。
-4. **离线残余 confirmed 未逐篇确认（R22-P0-4）**：general numbering 剩 8 条（7 篇）可能仍有主文/补充材料/参考文献表截断误报；`targeted/citation_metadata` 集 `10-1186-s13012-023-01286-z.pdf` 4 条 confirmed 已确认是真实文内不一致但未纳入新一轮金标；reference_existence 集 numbering 9 confirmed 集中在 1 篇未复核。建议逐条人工判定并写入金标或降级。
-5. **reference_existence 结构性问题未动（R22-P0-5）**：172 条 not_assessable 中 122 条为 `reference_parse_incomplete`，27 条 DOI 错配中仍有 25 条 suspected，72 条被引已撤稿 advisory 未分级；建议下一轮优先降低 parse_incomplete（作者/刊名截断），并给 DOI mismatch confirmed 增加题名+作者二次确认。
-
-### P1（评测可信度与工程性能）
-
-6. **金标适用分母仍小（R22-P1-6）**：100 篇中 scope 适用 29 篇（numbering 0、numeric 1、result 1、citation 7、reference 20）；下一轮应补 numbering/numeric/result 的当前 PDF 真实错误对，并把 `scope_applicable` 与 `error_in_current_pdf` 分开报告的口径固定进脚本。
-7. **在线耗时口径受缓存影响（R22-P1-7）**：本轮离线 1776.0s、在线 1629.4s，均受解析缓存版本、外部查询缓存与并发负载影响；建议评测报告固定记录“解析缓存是否冷、sources.sqlite 是否命中”，并输出 cache hit 统计。
-8. **评测脚本小问题（R22-P1-8）**：`analyze_r22.py` 的 `re.split(..., 1)` 触发 Python 3.13 DeprecationWarning（建议改 `maxsplit=1`）；`build_gold_r22.py` 等评测脚本不入库，需靠文档记录生成口径。
-9. **前端/工作台未回归（R22-P1-9）**：本轮只改后端规则与解析器，未改前端；article_status 新增 `identity_confidence/match_basis` 尚未在审查页展示，后续可把“外部 DOI+题名强匹配”作为撤稿提示的置信度说明。
-
-## 8. 下一步建议
-
-1. 先做 **citation_metadata 114 条 suspected 的逐篇抽检**（按 47 篇/作者人数 69 条分组），修复合姓/名姓顺序/机构作者等剩余模式；给适用金标 7 篇补“为何仍只是 suspected”的确认依据。
-2. 给 **result_consistency** 增加可定位错误对（把 `10-1186-s13012-023-01286-z.pdf` 4 条当前 PDF 人工确认不一致纳入金标），并继续收紧 text_table 行列对齐，减少 fpsyg/ppat 这类表格错配误报。
-3. 对 **article_status** 做一次旁路外部缓存的冷测记录（分 Crossref/Europe PMC 耗时），并用 100 篇正常论文做误报对照；评估 OpenAlex 开启的真实收益。
-4. 抽检剩余离线 confirmed（general numbering 8 条 + reference 集 numbering 9 条），确认后修规则或降级；随后再决定是否继续扩金标与提交推送。
+1. **citation_metadata 仍有 114 条 suspected（R22-P0-1）**：作者人数 69 + 第一作者 20 占 78.1%；适用金标 7 篇全部只到 suspected、confirmed 0，涉及 47 篇论文。
+2. **result_consistency 可定位正例仍少（R22-P0-2）**：适用金标只有 RES-13 1 篇（confirmed 1/1），泛化 general 仍 23 suspected、0 confirmed；`10-3389-fpsyg-2025-1587472.pdf` 与 `10-1371-journal-ppat-1008421.pdf` 的疑似 table mismatch 已抽查为表格候选对齐误报。`10-1186-s13012-023-01286-z.pdf` 4 条经人工确认的跨章节不一致尚未纳入金标。
+3. **article_status 缺冷网络耗时与正常论文负样本（R22-P0-3）**：本轮 Europe PMC/Crossref 计时在 `data/sources.sqlite` 缓存辅助下测得（额外来源合计 0.37s、平均 0.01s/篇），不能代表首次冷查询；OpenAlex 仍默认关闭、未在真实路径验证；100 篇真实撤稿集只测召回，未测正常论文是否误报撤稿/更正。
+4. **离线残余 confirmed 未逐篇确认（R22-P0-4）**：general numbering 剩 8 条（7 篇）尚未逐篇人工确认；`targeted/citation_metadata` 集 `10-1186-s13012-023-01286-z.pdf` 4 条 confirmed 已确认属真实文内不一致但未纳入本轮 100 篇金标；reference_existence 集 numbering 9 confirmed 集中在 1 篇、未复核。
+5. **reference_existence 结构性问题本轮未处理（R22-P0-5）**：172 条 not_assessable 中 122 条为 `reference_parse_incomplete`；27 条 DOI 错配中仍有 25 条 suspected；72 条被引已撤稿 advisory 未分级。
+6. **金标适用分母仍小（R22-P1-6）**：100 篇中 scope 适用 29 篇（numbering 0、numeric 1、result 1、citation 7、reference 20）；`scope_applicable` 与 `error_in_current_pdf` 两个口径目前只在 `gold_eval.py`/报告中分别展示，尚未固化进统计脚本输出。
+7. **在线耗时口径受缓存影响（R22-P1-7）**：本轮离线 1776.0s、在线 1629.4s，均受解析缓存版本、外部查询缓存与并发负载影响；报告未记录 `data/sources.sqlite` 的命中数。
+8. **评测脚本小问题（R22-P1-8）**：`analyze_r22.py` 的 `re.split(..., 1)` 触发 Python 3.13 DeprecationWarning（应使用 `maxsplit=1`）；`build_gold_r22.py` 等评测脚本不入库，生成口径只能靠报告记录。
+9. **前端/工作台未回归（R22-P1-9）**：本轮只改后端规则与解析器，未改前端；article_status 新增的 `identity_confidence/match_basis` 尚未在审查页展示。
