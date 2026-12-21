@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 
 from ..models import Line, Location, Reference
 from .text import ABBREVIATIONS, TextStream, has_cjk
@@ -29,11 +30,17 @@ REFERENCE_FOOTER_LINE_RE = re.compile(
 REFERENCE_FOOTER_INLINE_RE = re.compile(
     r"\s+(?:Cite this article as:|Please cite this article as:|Downloaded from\s+|"
     r"This article is protected by copyright|Scientific Reports\s*\|\s*\(?\d{4}|Nature\s*\|\s*\(?\d{4})", re.I)
-# APA 逗号-首字母作者对：“Klein, J.”“Holleitner, A. W.”
+# APA 逗号-首字母作者对：“Klein, J.”“Holleitner, A. W.”“Kaya, ˙I.”（兼容带变音符的首字母）
+# 姓可带大小写粒子（De Britto、Della Rocca、van der Berg）；首字母支持 1–6 组及 “S.-K.” 连字符写法。
+_APA_PARTICLE = (r"(?:[Vv]an|[Vv]on|[Dd]e|[Dd]er|[Dd]en|[Dd]el|[Dd]ella|[Dd]i|[Dd]u|"
+                 r"[Ll]a|[Ll]e|[Dd]os|[Dd]as|[Dd]a|[Aa]l|[Ee]l|[Bb]in|[Ii]bn|[Tt]er)")
+_APA_INITIAL_TOKEN = r"[´¨¸˙]?[A-Z\u00c0-\u024f]\.?(?:\s*[-−–]\s*[´¨¸˙]?[A-Z\u00c0-\u024f]\.?)?"
 APA_AUTHOR_PAIR_RE = re.compile(
-    r"(?P<surname>[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+"
-    r"(?:\s+(?:van|von|de|der|den|del|della|di|du|la|le|dos|das)\s+[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+)?)"
-    r",\s*(?P<initials>(?:[A-Z](?:\.|-)?\s*){1,4})")
+    r"(?<![\w\u00c0-\u024f'’\-])"
+    r"(?P<surname>(?:" + _APA_PARTICLE + r"\s+){0,3}"
+    r"[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-\u00a8\u00b4\u00b8\u02c6\u02dc]+)"
+    r",\s*(?P<initials>" + _APA_INITIAL_TOKEN + r"(?:\s*" + _APA_INITIAL_TOKEN + r"){0,5})"
+    r"(?![A-Za-z\u00c0-\u024f])")
 # 双栏参考文献行被版面合并时，上一条末尾与下一条开头会在同一行：“…acidic[10] Chen, G…. ”
 # 只在行中（前面是非空白字符）且 “[n]” 后紧跟作者名时拆分，避免拆到正文里的引用标记
 INLINE_REF_START_RE = re.compile(r"(?<=\S)(?=\[\d{1,3}\]\s+[A-Z\u00c0-\u024f\u4e00-\u9fff\"“‘'])")
@@ -1253,8 +1260,8 @@ def _looks_like_surname(part: str) -> bool:
         return False
     if re.search(r"[.。]", part):                            # 排除 “K. He” 这种名在前
         return False
-    if re.search(r"\s[A-Z]{1,3}$", part):                   # 排除 GB/T “HE K”“ZHANG X”
-        return False
+    if re.search(r"\s[´¨¸˙]?[A-Z\u00c0-\u024f](?:-?[A-Z\u00c0-\u024f])*\.?$", part):
+        return False                                        # 排除 GB/T “HE K”“ZHANG X”、温哥华 “Zheng C-Y”
     return bool(re.search(r"[^\W\d_]", part, re.UNICODE)) and bool(
         re.fullmatch(r"[\w\s'’\-\u00a8\u00b4\u00b8\u00c0-\u024f\u02c6\u02dc]+", part, re.UNICODE))
 
@@ -1266,8 +1273,14 @@ def _looks_like_given(part: str) -> bool:
         return False
     if not re.fullmatch(r"[A-Za-z\u00a8\u00b4\u00b8\u00c0-\u024f\u02c6\u02dc'’\-.\s]+", part):
         return False
+    tokens = part.split()
+    # “Kaya A”“An T”：姓 + 无点缩写的温哥华写法，不是“姓, 名”里的名；
+    # 保留 APA 的 “Alexander C.” 这类“完整名 + 中间名缩写（带点）”。
+    if (len(tokens) > 1 and _is_initials(tokens[-1]) and "." not in tokens[-1]
+            and not _is_initials(tokens[0])):
+        return False
     # “Tong Zhang” 是两个完整单词，更像另一位作者的 “名 姓”，不是名字缩写
-    full_words = [w for w in part.split() if re.fullmatch(r"[A-Z][a-z\u00c0-\u024f'’\-]{2,}", w)]
+    full_words = [w for w in tokens if re.fullmatch(r"[A-Z][a-z\u00c0-\u024f'’\-]{2,}", w)]
     return len(full_words) <= 1
 
 
@@ -1337,16 +1350,19 @@ def _split_paired_full_names(pieces: list[str]) -> list[str]:
 
 def split_authors(text: str) -> list[str]:
     text = (text or "").strip()
-    # 作者表末尾常粘着出版年：“Afonso, J.S., Bruce, M., ..., 2020.”；年份不是作者
+    # “Cite this article: Park S-J, Chae S ...”：期刊引用格式的前缀不是作者
+    text = re.sub(r"^(?:Cite\s+this\s+article(?:\s+as)?|Please\s+cite\s+this\s+article\s+as)\s*:?\s*",
+                  "", text, flags=re.I).strip()
+    # 作者表末尾常粘着出版年：“Afonso, J.S., Bruce, M., ..., 2020.” / “... Samaj J (2020)”；年份不是作者
     text = re.sub(r"[,，]\s*(?:1[5-9]|20)\d{2}[a-z]?\.?\s*$", "", text).strip()
+    text = re.sub(r"\s*[（(](?:1[5-9]|20)\d{2}[a-z]?[)）]\s*$", "", text).strip()
+    # 编著者标记 “(Eds.)”“(ed.)” 不是作者名的一部分
+    text = re.sub(r"\s*[（(]\s*(?:eds?|editors?)\.?\s*[)）]\.?\s*$", "", text, flags=re.I).strip()
     text = re.sub(r"[,，]?\s*(?:et\s+al\.?|等)\s*$", "", text)
     if not text:
         return []
-    # 省略号（… / ...）代表中间还有作者，不能把它粘到相邻作者名上
-    text = re.sub(r"[,，]?\s*(?:\.{3,}|…)\s*(?:&\s*)?", ", ", text)
-    text = re.sub(r"\s*&\s*", ", ", text)
-    # “..., and Last”“A and B”统一成逗号分隔，但不动 “Sand” 这类单词内部的 and
-    text = re.sub(r",?\s+\band\b\s+", ", ", text, flags=re.I).strip(" ,，;；")
+    # 省略号（… / ... / APA 的 “. . .”）代表中间还有作者，不能把它粘到相邻作者名上
+    text = re.sub(r"[,，]?\s*(?:(?:\.\s*){3,}|…)\s*(?:&\s*)?", ", ", text)
     # MDPI/ACS 等格式用分号分隔作者，作者内部用逗号（"Kaim, U.; Labus, K."）：
     # 必须在按逗号拆之前按分号拆，否则姓和名缩写会被当成两位作者。
     if re.search(r"[;；]", text):
@@ -1354,27 +1370,68 @@ def split_authors(text: str) -> list[str]:
         for part in re.split(r"[;；]", text):
             value = re.sub(r"^(?:,|and|&)\s*", "", part.strip(), flags=re.I).strip(" ,，")
             value = _strip_terminal_dot(value)
-            if value and not re.fullmatch(r"et\s+al\.?|等人?", value, re.I):
+            if value and not re.fullmatch(r"et\s+al\.?|等人?", value, re.I) and not re.fullmatch(r"[\s.,，;；…&]+", value):
                 out.append(value)
         return out
-    # “Surname, A. B., Surname, C. & Surname, D. E.”：按 (姓, 名缩写) 对切，避免把每个逗号都当作者分隔
-    pair_names: list[str] = []
-    pair_gaps: list[str] = []
-    pair_pos = 0
-    for m in APA_AUTHOR_PAIR_RE.finditer(text):
-        pair_gaps.append(text[pair_pos:m.start()])
-        pair_names.append(f"{m.group('surname')}, {m.group('initials').strip()}")
-        pair_pos = m.end()
-    pair_gaps.append(text[pair_pos:])
-    if pair_names:
-        leftover = re.sub(r"\bet\s+al\.?|\band\b|[ ,，;&]", "", "".join(pair_gaps), flags=re.I)
-        if not leftover:
-            return pair_names
+    # “Surname, A. B., Surname, C. & Surname, D. E.”：按 (姓, 名缩写) 对切，避免把每个逗号都当作者分隔。
+    # 混有完整姓名作者（“Bates, D., Mächler, M., Ben Bolker & Walker, S.”）时，
+    # 把成对作者间夹着的独立作者保留下来，而不是整段退回按逗号硬拆。
+    pair_matches = list(APA_AUTHOR_PAIR_RE.finditer(text))
+    first_prefix = text[:pair_matches[0].start()].strip(" ,，") if pair_matches else ""
+    # 只有作者表从成对写法开头（或开头是一个完整姓名作者）时才按成对作者解析；
+    # “K. He, X. Zhang”里的 “He, X.” 是跨作者的假成对，必须走下面的常规拆分。
+    if pair_matches and (not first_prefix or _looks_like_full_name(first_prefix)):
+        combined: list[str] = []
+        pos = 0
+        aligned = True
+
+        def add_gap(gap: str) -> bool:
+            # 成对作者间只允许夹着“完整姓名/机构作者”；若夹着裸缩写、粒子或残片，
+            # 说明成对正则在作者表中间错位（如 “Prasad, T. N. V. K. V.” 只吃 4 组缩写），
+            # 交给下面的常规拆分处理，避免把残片当成新作者。
+            raw = re.sub(r"\bet\s+al\.?", "", gap or "", flags=re.I)
+            items = re.split(r"[,，]|\s+&\s+|\s+\band\b\s+", raw)
+            for item in items:
+                value = item.strip(" ,，;；&").strip()
+                value = re.sub(r"^(?:and|&)\s+", "", value, flags=re.I).strip(" ,，;；&")
+                if not value or re.fullmatch(r"et\s+al\.?|and|&", value, re.I):
+                    continue
+                value = _strip_terminal_dot(value)
+                if not (_looks_like_full_name(value) or _looks_like_standalone_author(value)):
+                    return False
+                combined.append(value)
+            return True
+
+        for m in pair_matches:
+            gap = text[pos:m.start()]
+            surname_prefix = ""
+            # “..., and Ranjith Santhosh Kumar, D. S.”：and 后面的全名是当前成对作者的完整名字前缀，
+            # 不是另一位独立作者（与 “Ben Bolker & Walker, S.” 里有 & 分隔的情况不同）。
+            m_and = re.search(r"(?:^|[,，]\s*)and\s+"
+                              r"([A-Z][A-Za-z\u00c0-\u024f'’\-]+(?:\s+[A-Z][A-Za-z\u00c0-\u024f'’\-]+)*)\s*$",
+                              gap)
+            if m_and and _looks_like_full_name(m_and.group(1)):
+                surname_prefix = m_and.group(1)
+                gap = gap[:m_and.start()] if m_and.start() > 0 else ""
+            if not add_gap(gap):
+                aligned = False
+                break
+            surname = f"{surname_prefix} {m.group('surname')}".strip()
+            combined.append(f"{surname}, {m.group('initials').strip()}")
+            pos = m.end()
+        if aligned:
+            aligned = add_gap(text[pos:])
+        if aligned and combined:
+            return combined
+    # “..., and Last”“A and B”统一成逗号分隔，但不动 “Sand” 这类单词内部的 and
+    text = re.sub(r"\s*&\s*", ", ", text)
+    text = re.sub(r",?\s+\band\b\s+", ", ", text, flags=re.I).strip(" ,，;；")
     if has_cjk(text):
         parts = re.split(r"[,，、;；]", text)
         return [_strip_terminal_dot(p.strip()) for p in parts
                 if p.strip() and not re.fullmatch(r"等+人?|et\s+al\.?", p.strip(), re.I)]
-    pieces = [_strip_terminal_dot(p.strip()) for p in re.split(r"[,，]", text) if p.strip()]
+    pieces = [_strip_terminal_dot(p.strip()) for p in re.split(r"[,，]", text)
+              if p.strip() and not re.fullmatch(r"[\s.,，;；…&]+", p.strip())]
     paired = _split_paired_full_names(pieces)
     if paired:
         return paired
@@ -1382,9 +1439,57 @@ def split_authors(text: str) -> list[str]:
     out = []
     for part in parts:
         value = _strip_terminal_dot(part.strip())
-        if value and not re.fullmatch(r"et\s+al\.?|等人?", value, re.I):
+        if value and not re.fullmatch(r"et\s+al\.?|等人?", value, re.I) and not re.fullmatch(r"[\s.,，;；…&]+", value):
             out.append(value)
-    return out
+    return _drop_trailing_title_pieces(out)
+
+
+# 温哥华格式“姓 名缩写”（“Spyrou G”“Zheng C-Y”“Güzen SA”“Alca´zar R”“Gingeras TRJB”）
+_VANCOUVER_WORD = r"[A-Z\u00c0-\u024f][\w\u00c0-\u024f'’\-\u00a8\u00b4\u00b8\u02c6\u02dc]*"
+_VANCOUVER_INITIALS = r"[´¨¸˙]?[A-Z\u00c0-\u024f](?:\.?[A-Z\u00c0-\u024f.\-−–]*){0,5}\.?"
+_VANCOUVER_AUTHOR_RE = re.compile(
+    r"^(?:" + _APA_PARTICLE + r"\s+){0,2}" + _VANCOUVER_WORD
+    + r"(?:\s+" + _APA_PARTICLE + r"\s+" + _VANCOUVER_WORD + r")?"
+    r"\s+" + _VANCOUVER_INITIALS + r"$")
+_NAME_SUFFIX_RE = re.compile(r"^(?:Jr|Sr|2nd|3rd|4th|II|III|IV)\.?$", re.I)
+
+
+def _looks_like_vancouver_author(piece: str) -> bool:
+    """判断温哥华作者片段；比严格正则更宽容 PDF 断行把姓/名拆开的情况
+    （“Wolp ert M”“Kor ten V”“Ursache AM, Charles McCoy D”“Kohl HW 3rd”）。
+    题名残片（“Disulfidptosis”“Sizing Up Extracellular DNA”）没有合法尾部缩写，仍会被丢弃。"""
+    if _VANCOUVER_AUTHOR_RE.match(piece):
+        return True
+    tokens = piece.split()
+    while tokens and _NAME_SUFFIX_RE.fullmatch(tokens[-1]):
+        tokens.pop()
+    if len(tokens) < 2 or not tokens[0][:1].isupper():
+        return False
+    last = tokens[-1]
+    if re.fullmatch(r"[´¨¸˙]?[A-Z\u00c0-\u024f]\.?", last):
+        return True                                           # 单字母缩写：Wolp ert M / Charles McCoy D
+    if len(tokens) >= 3 and re.fullmatch(r"[A-Z\u00c0-\u024f]{3,4}\.?", last):
+        return False                                          # “Sizing Up … DNA”：多词+3/4 位全大写更像题名
+    if re.fullmatch(r"[´¨¸˙]?[A-Z\u00c0-\u024f](?:\.?[A-Z\u00c0-\u024f.\-−–]*){0,5}\.?", last):
+        return True                                           # 复姓/断词 + 1–4 位缩写：Laparra Llopis JM
+    if re.fullmatch(r"[A-Z\u00c0-\u024f]{2,}[a-z]{1,4}", last):
+        return True                                           # 缩写粘连期刊缩写：Lynd LDJPo
+    return False
+
+
+def _drop_trailing_title_pieces(pieces: list[str]) -> list[str]:
+    """温哥华作者表末尾常粘进题名首词（“... Duan S, Disulfidptosis”“... Law MR, Policy”）：
+    前面至少已有 2 位作者时，只丢掉末尾明显不像作者（无尾部名缩写）的题名片段。
+    PDF 断词造成的 “Wolp ert M”“Charles McCoy D”“Van Der Leeden M”等仍保留为作者。"""
+    if len(pieces) < 3:
+        return pieces
+    vancouver = sum(1 for piece in pieces if _looks_like_vancouver_author(piece))
+    if vancouver < 2:
+        return pieces
+    end = len(pieces)
+    while end > 1 and not _looks_like_vancouver_author(pieces[end - 1]):
+        end -= 1
+    return pieces[:end]
 
 
 def author_surname(name: str) -> str:
@@ -1397,7 +1502,7 @@ def author_surname(name: str) -> str:
         "van der Maaten L"         → van der Maaten
         "张三"                      → 张三       （中文姓名整体比较）
     """
-    name = (name or "").strip().strip(",.")
+    name = (name or "").strip().strip(",.").strip()
     name = re.sub(r"[,\s]+(?:Jr|Sr|2nd|3rd|4th|II|III|IV)\.?$", "", name, flags=re.I)   # “Peebles P Z Jr”“Rizzo JF 3rd”“Smith, J., Jr.”
     name = re.split(r"\.\s+[“\"'‘]", name)[0]                       # “Guy E Blelloch. “Prefix Sums…”：去掉误并进来的题名
     if not name:
@@ -1410,6 +1515,8 @@ def author_surname(name: str) -> str:
     if re.fullmatch(r"[A-Z](?:-?[A-Z]){1,3}", compact) and not re.search(r"[AEIOU]", compact):
         return ""                                             # “X-D”“S-J”“X.-K.” 只有名缩写，没有姓氏
     tokens = name.replace(".", ". ").split()
+    if not tokens:
+        return ""
     if len(tokens) == 1 and re.fullmatch(r"(?:[A-Z]{2,3}|[A-Z]-[A-Z])\.?", tokens[0]) \
             and not re.search(r"[AEIOU]", tokens[0]):
         return ""                                             # “Y-L”“BN”“ML” 只有名缩写，没有姓氏；HE/XU 是姓氏
@@ -1428,5 +1535,11 @@ def author_surname(name: str) -> str:
 
 
 def _is_initials(token: str) -> bool:
-    # 支持 “K”“JA”“J.A.”“X-D”“X.-K.” 这类名缩写（连字符缩写不能当姓氏）
-    return re.fullmatch(r"[A-Z]\.?(?:-?[A-Z]\.?)*", token) is not None
+    # 支持 “K”“JA”“J.A.”“X-D”“X.-K.”“Á”“Ö”“C-Y” 这类名缩写（含变音符；连字符缩写不能当姓氏）
+    text = (token or "").strip()
+    if not text or len(text) > 12:
+        return False
+    letters = [c for c in text if c.isalpha()]
+    if not letters or not all(c.isupper() for c in letters):
+        return False
+    return all(c.isalpha() or c in ".-−–" or unicodedata.category(c).startswith("M") for c in text)

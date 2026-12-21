@@ -12,6 +12,8 @@
     table_not_mentioned       提示      一般       表在正文中没有被提及
 
 中文支持：复合词（视图/代表/方式）不当作编号前缀；支持“图2、3”“图1(a)和(b)”等并列写法。
+覆盖率不足降级：仅解析到 1–2 个编号、缺失编号明显超出已识别最大值、或公式缺失编号远超已识别最大值时，
+更可能是题注/公式未被解析，统一降为“疑似问题”，不直接判“确认问题”。
 PLOS 版式支持：补充材料“S1 Fig”“S2 Table”、括号别名“Table 3 (S1 Table)”、分组子图“(G, H)”；
 带定位说明的引用“[22, Section 5.1]”视为正文引用；引用括号内的“Table 2”和“Fig. 7 in 17”不算本文图表提及。
 """
@@ -427,11 +429,16 @@ class NumberingCheck(Check):
                 nums = [int(k) for k in equations if str(k).isdigit()]
                 missing_num = int(m.label) if m.label.isdigit() else None
                 near = bool(nums) and missing_num is not None and min(nums) <= missing_num <= max(nums)
+                # 缺失编号远超已识别公式的最大编号（如只识别到 1–10 却引用 (17)）时，
+                # 更可能是带编号公式未被解析器识别，不足以确认“公式不存在”，统一降为疑似。
+                far_beyond = bool(nums) and missing_num is not None and missing_num > max(nums) + 2
                 if proof is not None:
                     status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
-                elif near:
+                elif near or far_beyond:
                     status = Status.SUSPECTED
-                    message += ("缺失编号位于已识别公式编号范围内或紧邻最大值，可能是公式编号未被解析，"
+                    reason = ("缺失编号位于已识别公式编号范围内" if near
+                              else "缺失编号超出已识别公式编号的最大值，可能存在未解析的带编号公式")
+                    message += (f"{reason}，可能是公式编号未被解析，"
                                 "也可能是正文编号引用有误，请人工核对原文。")
                 findings.append(self.finding(
                     status, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
@@ -764,10 +771,20 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
             missing = None
         near_existing = bool(nums) and missing is not None and (
             missing <= max(nums) or (max(nums) >= 3 and missing <= max(nums) + 3))
-        if near_existing:
+        # 解析覆盖率过低（只识别到 1–2 个编号，且最大值不超过 2）或缺失编号明显超出已识别最大值时，
+        # 更可能是多栏/罗马数字/图片型题注没有解析出来，不足以确认“图表不存在”，统一降为疑似。
+        sparse_known = bool(nums) and len(nums) <= 1 and max(nums) <= 2
+        far_beyond = bool(nums) and missing is not None and missing > max(nums) + 2
+        if near_existing or sparse_known or far_beyond:
+            if near_existing:
+                reason = "缺失编号位于已有编号范围内或紧邻最大值"
+            elif sparse_known:
+                reason = "当前仅解析到极少量的图注/表注"
+            else:
+                reason = "缺失编号超出已识别编号的最大值"
             return Status.SUSPECTED, (
                 f"{message}但当前{name}注解析到的编号为{_label_text(name, canonical_labels)}，"
-                f"缺失编号位于已有编号范围内或紧邻最大值，可能是{name}注未被识别，也可能是正文编号引用有误，请人工核对原文。")
+                f"{reason}，可能是{name}注未被识别，也可能是正文编号引用有误，请人工核对原文。")
     return Status.CONFIRMED, message
 
 

@@ -13,10 +13,13 @@
     年份（差 1–2 年；同出处预印本的在线/正式年份差、发表来源（缩写/全称、预印本/会议版/期刊版）、页码（差 ≤ 4）→ minor（提示）
     作者顺序目前不比对；留待下一步单独评估误报率。
     外部记录有多个日期字段时取任一匹配年份，避免 online-first / print 年份差 1 年误报。
+    作者姓氏支持 Unicode 变音折叠（ø/ı/ł/đ 等）、短姓作为长姓前缀（如 Lu’mu / Lu’mu Cahyadi）；
+    发表来源明显是题名/作者/PMID/年份卷期等误解析内容时不比较，缩写按顺序前缀/首字母匹配全称（J Exp Bot、Reg Anesth Pain Med 等）。
 """
 
 from __future__ import annotations
 
+import html
 import re
 from difflib import SequenceMatcher
 
@@ -29,7 +32,7 @@ from .base import Check, CheckContext, CheckOutcome, register
 PAGES_RE = re.compile(r"(?:pages?|pp\.?)\s*(\d+)\s*[-–—−]+\s*(\d+)", re.I)
 ANY_PAGES_RE = re.compile(r"(?:,|，|:|：)\s*([A-Za-z]?\d{1,5})\s*[-–—−]\s*([A-Za-z]?\d{1,5})\s*\.?\s*$")
 # 文中作者列表用了缩写：无法比对人数
-ABBREVIATED_RE = re.compile(r"\bet\s+al\b|等人|等\s*[.．]|…|\.{3,}", re.I)
+ABBREVIATED_RE = re.compile(r"\bet\s+al\b|等人|等\s*[.．]|…|(?:\.\s*){3,}", re.I)
 # 解析置信度低于这个值时作者列表可能不完整，不比人数
 AUTHOR_CONFIDENCE_MIN = 0.6
 # 常见会议/期刊的缩写与全称归到同一来源类别
@@ -247,7 +250,7 @@ class CitationMetadataCheck(Check):
                 diffs.append(("年份", ref.year, rec_display, "minor" if gap <= 2 else "major"))
 
         if ref.venue and rec_venue and not version_shift and _has_cjk(ref.venue) == _has_cjk(rec_venue) \
-                and not _is_web_reference(ref):
+                and not _is_web_reference(ref) and not _venue_unreliable(ref):
             if not venue_compatible:
                 diffs.append(("发表来源", ref.venue, rec_venue, "minor"))
 
@@ -402,18 +405,56 @@ def _pages_from_raw(raw: str) -> str:
     return f"{m.group(1)}-{m.group(2)}" if m else ""
 
 
+def _venue_unreliable(ref) -> bool:
+    """解析器取出的“发表来源”明显不是期刊名时不报来源差异，避免产生大量提示噪声。
+
+    常见误解析：把题名/作者/PMID/年份卷期当成 venue（“Using functional magnetic ...”
+    “Kreutzer, J. S., DeLuca, J”“PMID: 16410525”“2010;39(suppl_1):i21–31”）。
+    """
+    cited = (getattr(ref, "venue", "") or "").strip()
+    if not cited:
+        return False
+    if re.search(r"^(?:In\s*:|PMID\b|pp\.?\s*$)", cited, re.I):
+        return True
+    if re.search(r"\d{4}\s*[;:]|^\s*\d{4,}\s*$|\b\d{5,}\b", cited):
+        return True
+    if re.search(r"\b[A-Z]\.\s*(?:[A-Z]\.\s*)?,", cited):
+        return True
+    nc, nt = _normalize(cited), _normalize(getattr(ref, "title", "") or "")
+    if len(nc) >= 8 and nt and (nc in nt or SequenceMatcher(None, nc, nt).ratio() >= 0.55):
+        return True
+    words = cited.split()
+    if len(words) >= 5 and not re.search(
+            r"\b(?:journal|proceedings|review|letters|transactions|annals|bulletin|archives|acta|"
+            r"international|society|university)\b", cited, re.I):
+        return True
+    return False
+
+
 def _venue_abbreviation_compatible(cited: str, recorded: str) -> bool:
     def tokens(value: str) -> list[str]:
-        raw = re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).split()
+        raw = re.sub(r"[^a-z0-9]+", " ", html.unescape(value or "").lower()).split()
         return [t for t in raw if t not in {"of", "the", "and", "for", "in", "on", "de", "la", "et"}]
 
     a, b = tokens(cited), tokens(recorded)
     if not a or not b:
         return False
-    short, long = (a, b) if len(a) <= len(b) else (b, a)
-    if len(short) != len(long):
-        return False
-    return all(x == y or (len(x) <= 6 and (y.startswith(x) or x[:3] == y[:3])) for x, y in zip(short, long))
+    nc, nr = _normalize(cited), _normalize(recorded)
+    if len(nc) >= 3 and (nc in nr or nr in nc):
+        return True
+    # 期刊缩写不一定与全称词数相同（“Reg Anesth Pain Med” vs “Regional Anesthesia and Pain Medicine”，
+    # “Zool Anz” vs “Zoologischer Anzeiger ...”）：按顺序把每个缩写词匹配到全称词的前缀/首字母。
+    pos = matched = 0
+    for x in a:
+        for j in range(pos, len(b)):
+            y = b[j]
+            if (x == y
+                    or (len(x) >= 2 and (y.startswith(x) or x.startswith(y) or (len(x) >= 3 and x[:3] == y[:3])))
+                    or (len(x) == 1 and y.startswith(x))):
+                matched += 1
+                pos = j + 1
+                break
+    return matched == len(a) and (matched >= 2 or (len(a) == 1 and len(a[0]) >= 3))
 
 
 def _pages_consistent(cited: str, recorded: str) -> bool:

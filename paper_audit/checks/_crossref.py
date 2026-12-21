@@ -554,9 +554,17 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
     return False
 
 
+# 部分期刊/外部库把变音字母登记成不同编码（ød、Tın、Łukasz 等），NFKD 不会拆开这些字符
+_SPECIAL_FOLD = str.maketrans({
+    "ø": "o", "Ø": "o", "ı": "i", "İ": "i", "ł": "l", "Ł": "l",
+    "đ": "d", "Đ": "d", "ð": "d", "Ð": "d", "þ": "th", "Þ": "Th",
+    "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ß": "ss",
+})
+
+
 def _normalize(text: str) -> str:
     value = re.sub(r"</?[A-Za-z][^>]{0,120}>", " ", text or "")
-    value = html.unescape(value).lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
+    value = html.unescape(value).translate(_SPECIAL_FOLD).lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", value)
@@ -569,7 +577,7 @@ def _surname(name: str) -> str:
 
 def _fold(text: str) -> str:
     """小写、去掉变音符号，把连字符/标点归一成空格（用于姓名比较）。"""
-    value = (text or "").lower()
+    value = (text or "").translate(_SPECIAL_FOLD).lower()
     value = re.sub(r"[\u00a8\u00b4\u00b8\u02c6\u02dc]", "", value)
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
@@ -601,6 +609,9 @@ def _surnames_equivalent(cited: str, recorded: str) -> bool:
     shorter, longer = sorted((a_tokens, b_tokens), key=len)
     # “Abdul Manan” vs “Manan”、“Sutirta Yasa” vs “Yasa”：记录只保留最后一段姓
     if len(shorter) == 1 and len(longer) <= 3 and longer[-1] == shorter[-1]:
+        return True
+    # 外部记录把名字当姓氏（“Lu’mu” vs 文中 “Lu’mu Cahyadi”）：文中多出的尾段是名字/中间名
+    if len(shorter) >= 2 and len(longer) <= len(shorter) + 2 and longer[:len(shorter)] == shorter:
         return True
     # “Sousa Vde” vs “Sousa”：姓氏后粘了名字缩写残片（Vde、Jr 等短后缀）
     return bool(len(shorter) == 1 and len(longer) == 2 and longer[0] == shorter[0]

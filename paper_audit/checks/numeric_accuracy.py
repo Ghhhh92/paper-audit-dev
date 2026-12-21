@@ -13,6 +13,7 @@
     “n/N (x%)” 分母写明了，算错即确认问题。
     “n (x%)” 的分母要从句中找（“of the 120 …”“共 120 例”）：同一句中另有一个 “n (x%)” 用这个分母算是对的，
     说明分母找对了，判为确认问题；否则判为疑似问题。
+    占比重算容忍 <1 个百分点的舍入偏差（含由中间近似分母造成的偏差）；差 ≥1.0 个百分点仍判不符。
 
 新增一种写法：写一个 _detect_xxx(self, doc, sentence) 方法，返回 (发现项列表, 核算了几处)，
 再把方法名加到 SENTENCE_DETECTORS。
@@ -64,6 +65,20 @@ TOTAL_PATTERNS = [
     re.compile(rf"\b[nN]\s*=\s*(?P<N>{INT_COMMA})(?![\d.]|,\d)\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
                r"participants?|patients?|subjects?|samples?|cases?|images?)", re.I),
 ]
+
+
+def _ratio_consistent(computed: Decimal, reported: str) -> bool:
+    """百分比占比一致性：除按末位四舍五入/截断外，再容忍 <1 个百分点的舍入偏差。
+
+    论文中常见 “51/65 (79%)”“15 of 319 (4.8%)” 这类由中间近似分母或去尾/进位造成的偏差；
+    差恰好 1.0 个百分点（如 30/120 写成 26.0%）仍视为计算不符，避免放过真实错误。
+    """
+    if within_rounding(computed, reported, allow_truncation=True):
+        return True
+    try:
+        return abs(computed - to_decimal(reported)) < Decimal("1")
+    except Exception:
+        return False
 
 
 def _is_year(value: Decimal) -> bool:
@@ -216,7 +231,7 @@ class NumericAccuracyCheck(Check):
                     continue
                 checked += 1
                 computed = n / total * 100
-                if not within_rounding(computed, reported, allow_truncation=True):
+                if not _ratio_consistent(computed, reported):
                     findings.append(self._ratio_finding(doc, s, m.group(0), Status.CONFIRMED, m.group("n"),
                                                         m.group("N"), computed, reported))
         return findings, checked
@@ -239,11 +254,11 @@ class NumericAccuracyCheck(Check):
         for m in pairs:
             n = to_decimal(m.group("n"))
             computed = n / total * 100
-            ok = n <= total and within_rounding(computed, m.group("p"), allow_truncation=True)
+            ok = n <= total and _ratio_consistent(computed, m.group("p"))
             explained_by_prior = False
             if not ok:
                 for base in prior_bases:
-                    if base >= n and within_rounding(n / base * 100, m.group("p"), allow_truncation=True):
+                    if base >= n and _ratio_consistent(n / base * 100, m.group("p")):
                         explained_by_prior = True
                         break
             if n <= total:
