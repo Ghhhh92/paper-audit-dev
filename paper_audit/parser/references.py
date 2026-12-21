@@ -1428,4 +1428,5 @@ def author_surname(name: str) -> str:
 
 
 def _is_initials(token: str) -> bool:
-    return re.fullmatch(r"(?:[A-Z]\.?){1,3}", token) is not None
+    # 支持 “K”“JA”“J.A.”“X-D”“X.-K.” 这类名缩写（连字符缩写不能当姓氏）
+    return re.fullmatch(r"[A-Z]\.?(?:-?[A-Z]\.?)*", token) is not None

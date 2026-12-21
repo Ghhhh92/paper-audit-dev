@@ -11,8 +11,8 @@ from .conftest import CLEAN_PDF, by_reason, run
 
 def test_six_checks_registered():
     ids = [c.id for c in load_checks()]
-    assert ids == ["reference_existence", "citation_metadata", "numbering", "ai_image", "result_consistency",
-                   "numeric_accuracy"]
+    assert ids == ["article_status", "reference_existence", "citation_metadata", "numbering", "ai_image",
+                   "result_consistency", "numeric_accuracy"]
 
 
 def test_numbering_citations(sample_doc):

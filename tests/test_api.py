@@ -16,7 +16,7 @@ def client(tmp_path, monkeypatch):
 
 
 def test_upload_review_and_page_image(client):
-    assert len(client.get("/api/checks").json()) == 6
+    assert len(client.get("/api/checks").json()) == 7
     with SAMPLE_PDF.open("rb") as f:
         resp = client.post("/api/reviews", files={"file": ("sample_paper.pdf", f, "application/pdf")})
     assert resp.status_code == 200

@@ -165,6 +165,10 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
     && (!llmOnly || isLlmInvalid(finding))),
     [ordered, statusFilter, checkFilter, llmOnly]);
   const llmInvalidCount = useMemo(() => ordered.filter(isLlmInvalid).length, [ordered]);
+  const articleAlert = review?.findings.find(
+    (finding) => finding.check_id === "article_status" && finding.severity === "major"
+      && (finding.status === "confirmed" || finding.status === "suspected"),
+  );
   const latestVerdicts = useMemo(() => {
     const latest = new Map<string, Verdict>();
     for (const verdict of review?.verdicts ?? []) {
@@ -329,6 +333,12 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
         </section>
       ) : (
         <>
+          {articleAlert && (
+            <section className="article-status-alert" role="alert">
+              <strong>{articleAlert.title}</strong>
+              <span>{articleAlert.message}</span>
+            </section>
+          )}
           <div className="status-strip" role="group" aria-label="按结论类型筛选">
             {STATUS_ORDER.map((status) => (
               <button

@@ -266,3 +266,10 @@ button { cursor: pointer; }
   .pdf-scroll { height: 72vh; }
   .pdf-page-number { display: none; }
 }
+
+.article-status-alert {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px;
+  margin: 14px 0; padding: 12px 16px; border: 1px solid #f1aeb5; border-left: 5px solid #b42318;
+  border-radius: 6px; background: #fff1f0; color: #8a1c14;
+}
+.article-status-alert strong { font-size: 15px; }

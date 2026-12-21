@@ -3,6 +3,8 @@
 checks:
   ai_image:
     suspect_threshold: 0.7
+  article_status:
+    check_crossref: true        # 在线查询论文自身是否被撤稿/撤回/关注/更正
   reference_existence:
     workers: 2
     check_retraction: true      # 被引文献已撤稿时给出提示

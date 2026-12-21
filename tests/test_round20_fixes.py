@@ -26,6 +26,8 @@ def test_authors_with_year_and_hyphen_initials_are_parsed():
     assert "Plant" not in ref.venue and "Front" in ref.venue
     assert author_surname("X-D") == ""
     assert author_surname("S-J") == ""
+    assert author_surname("Su X-D") == "Su"
+    assert author_surname("Xie H-J") == "Xie"
     assert author_surname("Afonso, J.S.") == "Afonso"
 
 
