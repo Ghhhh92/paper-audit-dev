@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 
 from ..models import Evidence, Finding, Line, Location, PaperDoc, Sentence, Severity, Status
 from ..parser import author_surname, canonical_label, locate_text
+from ..parser.regions import match_caption
 from ..parser.text import roman_to_int
 from . import evidence
 from .base import Check, CheckContext, CheckOutcome, register
@@ -110,6 +111,14 @@ class NumberingCheck(Check):
         known = {r.label for r in doc.references}
         numbers = sorted(int(x) for x in known if x.isdigit())
         listed = f"编号 {numbers[0]}–{numbers[-1]}" if numbers else "编号见参考文献表"
+        missing_numbers = sorted({int(label) for c in doc.citations for label in c.labels
+                                  if label.isdigit() and label not in known})
+        max_known = numbers[-1] if numbers else 0
+        gap_ratio = (len([n for n in missing_numbers if n <= max_known]) / max(1, len(known)))
+        far_beyond = bool(max_known and missing_numbers and
+                          max(missing_numbers) > max_known * 1.15 and
+                          max(missing_numbers) - max_known >= max(15, 0.15 * max_known))
+        coverage_suspect = bool(max_known >= 40 and (far_beyond or gap_ratio >= 0.12))
         findings: list[Finding] = []
         cited: set[str] = set()
         reported: set[str] = set()
@@ -125,6 +134,13 @@ class NumberingCheck(Check):
                 proof = evidence.reference_entry_line(doc, label)
                 if proof is not None:
                     status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
+                elif coverage_suspect:
+                    # 一次出现大量超出末尾或内部缺失的编号，更像是参考文献表只解析出一部分，
+                    # 不能据此确认论文引用了不存在的文献。
+                    status = Status.SUSPECTED
+                    message = (f"{message}但正文同时出现 {len(missing_numbers)} 个未在参考文献表中找到的编号"
+                               f"（最大 [{max(missing_numbers)}]），已解析参考文献可能不完整，"
+                               f"不作为确认问题，请人工核对参考文献表。")
                 findings.append(self.finding(
                     status, "citation_number_missing", f"正文引用了不存在的文献编号 [{label}]",
                     severity=Severity.MAJOR, message=message, location=c.location,
@@ -191,6 +207,8 @@ class NumberingCheck(Check):
         for m in raw:
             m.label = canonical_label(m.label)
             m.label = _drop_footnote_mark(m, known[m.kind])
+            if m.kind == "equation":
+                m = _drop_equation_decimal(m, known["equation"])
             mentions += _expand_range(m, known[m.kind])
         return mentions
 
@@ -198,6 +216,8 @@ class NumberingCheck(Check):
     def _raw_mentions(doc: PaperDoc) -> list[_Mention]:
         """正文句子中的提及，以及不成句子的正文行（项目列表、短行）中的提及。"""
         mentions: list[_Mention] = []
+        table_boxes = [(t.location.page, box) for t in doc.tables
+                       for box in (t.location.bboxes or [])]
         for s in doc.sentences:
             for m in _scan_mentions(s.text):
                 mentions.append(_Mention(m.kind, m.label, m.subfigures, m.raw, s))
@@ -221,6 +241,8 @@ class NumberingCheck(Check):
             above[key] = ln
             if ln.kind not in ("body", "abstract", "footnote") or (ln.page, round(ln.bbox[1])) in covered:
                 continue
+            if _inside_table(Location(page=ln.page, bboxes=[ln.bbox]), table_boxes):
+                continue
             pseudo = Sentence(id="", text=ln.text, kind=ln.kind, section=ln.section,
                               location=Location(page=ln.page, bboxes=[ln.bbox], quote=ln.text[:80]))
             for m in _scan_mentions(ln.text, before, after_by_id.get(id(ln), "")):
@@ -237,6 +259,10 @@ class NumberingCheck(Check):
         mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
             matched = _matching_objects(m.label, figures)
+            if not matched:
+                recovered = _recover_glued_label(m.label, figures)
+                if recovered is not None:
+                    matched = [recovered]
             if not matched:
                 if _numbered_children(m.label, figures) or _implausible(m.label, figures):
                     continue          # “Figure 1” 是按章编号 Figure 1.1–1.3 的统称，不算不存在
@@ -286,6 +312,10 @@ class NumberingCheck(Check):
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "figure"):
             matched = _matching_objects(m.label, figures)
+            if not matched:
+                recovered = _recover_glued_label(m.label, figures)
+                if recovered is not None:
+                    matched = [recovered]
             if matched:
                 mentioned.update(canonical_label(item.label) for item in matched)
             else:
@@ -326,6 +356,10 @@ class NumberingCheck(Check):
         for m in (x for x in mentions if x.kind == "table"):
             matched = _matching_objects(m.label, tables)
             if not matched:
+                recovered = _recover_glued_label(m.label, tables)
+                if recovered is not None:
+                    matched = [recovered]
+            if not matched:
                 anchored = _anchored_table_range(m, tables)
                 if anchored is not None:
                     range_mentioned.update(anchored)
@@ -344,6 +378,10 @@ class NumberingCheck(Check):
         mentioned: set[str] = set(range_mentioned)
         for m in (x for x in mentions if x.kind == "table"):
             matched = _matching_objects(m.label, tables)
+            if not matched:
+                recovered = _recover_glued_label(m.label, tables)
+                if recovered is not None:
+                    matched = [recovered]
             if matched:
                 mentioned.update(canonical_label(item.label) for item in matched)
             else:
@@ -386,8 +424,15 @@ class NumberingCheck(Check):
                 status = Status.CONFIRMED
                 message = f"识别到的公式编号：{'、'.join(_ordered_labels([e.label for e in equations.values()]))}。"
                 proof = evidence.equation_line(doc, m.label)
+                nums = [int(k) for k in equations if str(k).isdigit()]
+                missing_num = int(m.label) if m.label.isdigit() else None
+                near = bool(nums) and missing_num is not None and min(nums) <= missing_num <= max(nums)
                 if proof is not None:
                     status, message = Status.NOT_ASSESSABLE, _parse_miss(message, proof)
+                elif near:
+                    status = Status.SUSPECTED
+                    message += ("缺失编号位于已识别公式编号范围内或紧邻最大值，可能是公式编号未被解析，"
+                                "也可能是正文编号引用有误，请人工核对原文。")
                 findings.append(self.finding(
                     status, "equation_number_missing", f"正文提到的公式 ({m.label}) 不存在",
                     severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
@@ -487,6 +532,12 @@ def _scan_mentions(text: str, before: str = "", after: str = "") -> list[_Parsed
         if not prefix:
             break
         kind, chinese, marker = _prefix_info(prefix)
+        # “historical figures93”中的 figures 是普通复数名词，后面直接粘着上标引用数字，不是 Figure 93
+        prefix_text = text[prefix.start():prefix.end()]
+        if (not chinese and kind in ("figure", "table") and prefix_text.lower().endswith("s")
+                and prefix.end() < len(text) and text[prefix.end()].isdigit()):
+            pos = prefix.end()
+            continue
         if chinese and marker and _is_compound(text, prefix.start(), marker):
             pos = prefix.end()
             continue
@@ -537,6 +588,18 @@ def _scan_mentions(text: str, before: str = "", after: str = "") -> list[_Parsed
 
         run_start = len(out)
         label, subs, end = first
+        # “Table 159,77,79.”：表号 1 后面粘着上标文献 59,77,79；“Table 3118,120–124”
+        # 是表 3 + 上标文献 118,120–124；“Table 5141–144” 是表 5 + 文献 [141–144]。
+        # 这些逗号/破折号数字不是并列的表号/图号，不能继续拆成表 77、表 120。
+        head_digits = label.split("-", 1)[0]
+        if (kind in ("figure", "table") and len(head_digits) >= 3 and head_digits.isdigit()
+                and not prefix_text.lower().endswith("s")):
+            glued_comma = re.match(r"(?:\s*,\s*\d{1,3}(?:\s*[–\-—]\s*\d{1,3})?)+", text[end:])
+            if glued_comma or "-" in label:
+                end += glued_comma.end() if glued_comma else 0
+                out.append(_ParsedMention(kind, canonical_label(label), subs, text[prefix.start():end]))
+                pos = end
+                continue
         alias = PLOS_ALIAS_RE.match(text[end:])
         if alias:
             alias_kind = "table" if alias.group("marker").lower().startswith("tab") else "figure"
@@ -678,8 +741,9 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
             f"不作为论文的问题报告，请人工确认。")
     if label.startswith("S"):
         name = "图" if kind == "figure" else "表"
+        labels = [canonical_label(v.label) for v in known.values()] if known else []
         return Status.ADVISORY, (f"{name} {label} 的编号带 S，通常指补充材料中的{name}；当前解析到的编号为"
-                                 f"{_label_text(name, [v.label for v in known.values()]) if known else '无'}，"
+                                 f"{_label_text(name, labels) if known else '无'}，"
                                  f"请确认补充材料是否随论文一并提交以及编号是否只在补充材料中定义。")
     # 扫描件由 review.run_checks 统一把“确认”降为“疑似”并附扫描件说明，这里保持原结论。
     if evidence.is_scanned(doc):
@@ -688,9 +752,10 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
     # 证据不足时不再报 confirmed，降为 suspected 提示人工核对原文。
     if kind in ("figure", "table") and known:
         name = "图" if kind == "figure" else "表"
+        canonical_labels = [canonical_label(v.label) for v in known.values()]
         nums = []
-        for v in known.values():
-            m = re.match(r"^(\d+)(?:[.\-]\d+)?", str(v.label))
+        for item in canonical_labels:
+            m = re.match(r"^(\d+)(?:[.\-]\d+)?", str(item))
             if m:
                 nums.append(int(m.group(1)))
         try:
@@ -701,20 +766,23 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
             missing <= max(nums) or (max(nums) >= 3 and missing <= max(nums) + 3))
         if near_existing:
             return Status.SUSPECTED, (
-                f"{message}但当前{name}注解析到的编号为{_label_text(name, [v.label for v in known.values()])}，"
+                f"{message}但当前{name}注解析到的编号为{_label_text(name, canonical_labels)}，"
                 f"缺失编号位于已有编号范围内或紧邻最大值，可能是{name}注未被识别，也可能是正文编号引用有误，请人工核对原文。")
     return Status.CONFIRMED, message
 
 
 def _raw_caption_line(doc: PaperDoc, kind: str, label: str):
     """在版面行里找行首的图/表题注；排除 “Table 2 shows…” 这类正文句子。"""
-    prefix = r"Table|Tab\.?" if kind == "table" else r"Figure|Fig\.?"
-    pattern = re.compile(rf"^(?:{prefix})\s*{re.escape(label)}(?![0-9A-Za-z])", re.I)
     for ln in doc.lines():
         text = (ln.text or "").strip()
-        if not pattern.match(text):
+        hit = match_caption(text)
+        if not hit or hit[0] != kind or canonical_label(hit[1]) != canonical_label(label):
             continue
-        tail = text[pattern.match(text).end():].lstrip(" .:：—-")
+        tail = text
+        prefix = r"Table|Tab\.?" if kind == "table" else r"Figure|Fig\.?"
+        m = re.match(rf"^(?:\d{{1,3}}\s+)?(?:{prefix})\s*{re.escape(hit[1])}(?![0-9A-Za-z])", text, re.I)
+        if m:
+            tail = text[m.end():].lstrip(" .:：—-")
         if not tail or re.match(r"(?:shows?|presents?|lists?|summarizes?|reports?|gives?|displays?|indicates?)\b",
                                 tail, re.I):
             continue
@@ -881,6 +949,47 @@ def _drop_footnote_mark(m: _Mention, known: set[str]) -> str:
     return head if re.match(r"\s+[A-Z]", after) else label
 
 
+def _drop_equation_decimal(m: _Mention, known: set[str]) -> _Mention:
+    """论文公式全是整数编号时，“equation (3.2)” 多是把第 3 节/第 3 个公式的编号读成了小数；
+    若整数部分 3 确实存在，按公式 3 处理，避免把正文中的交叉引用误报成公式不存在。"""
+    if "-" not in m.label or m.label in known or not known or any("-" in k for k in known):
+        return m
+    head, tail = m.label.split("-", 1)
+    if head in known and tail.isdigit():
+        return replace(m, label=head)
+    return m
+
+
+def _inside_table(location: Location, table_boxes: list[tuple[int, tuple[float, float, float, float]]]) -> bool:
+    """文字块主体落在已识别表格区域内时，不把它当作正文提及（表格单元格里的编号不是正文引用）。"""
+    if not location or not location.bboxes:
+        return False
+    for page, tbox in table_boxes:
+        if page != location.page:
+            continue
+        tx1, ty1, tx2, ty2 = tbox
+        area = max(1.0, (tx2 - tx1) * (ty2 - ty1))
+        for box in location.bboxes:
+            x1, y1, x2, y2 = box
+            overlap = max(0.0, min(x2, tx2) - max(x1, tx1)) * max(0.0, min(y2, ty2) - max(y1, ty1))
+            if overlap / area >= 0.5:
+                return True
+    return False
+
+
+def _recover_glued_label(label: str, known: dict) -> object | None:
+    """“Table 3118,120–124” 解析成编号 3118（实为表 3 + 上标文献 118,120–124）：
+    若编号前缀对应一个已解析表/图，则归回该对象，避免把粘连编号报成不存在的表/图。"""
+    head = str(label or "").split("-", 1)[0]
+    if not head.isdigit() or len(head) < 3:
+        return None
+    for cut in range(len(head) - 1, 0, -1):
+        prefix = head[:cut]
+        if prefix in known:
+            return known[prefix]
+    return None
+
+
 def _anchored_table_range(m: _Mention, known: dict[str, object]) -> set[str] | None:
     """单数写法 “Table 14-25” 若区间端点中至少有一个确实存在，按表号区间处理，而不是单个表号。"""
     if m.kind != "table" or "-" not in m.label:
@@ -903,7 +1012,9 @@ def _expand_range(m: _Mention, known: set[str]) -> list[_Mention]:
     if "-" not in m.label or m.label in known or any("-" in k for k in known):
         return [m]
     a, b = m.label.split("-", 1)
-    plural = re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?|图|表)\s", m.raw)       # “Tables 6-30 exhibit …”
+    plural = (m.kind == "equation" or
+              bool(re.match(r"(?:Tables|Figures|Figs\.?|Tabs\.?|Equations?|Eqs\.?|图|表|公式|式)\s",
+                            m.raw, re.I)))
     if not plural:
         return [m]          # 单数 “Table 14-25” 更像一个异常编号/排版错误，不展开成十几个不存在的表
     if not (a.isdigit() and b.isdigit()) or not 0 < int(b) - int(a) <= 60:

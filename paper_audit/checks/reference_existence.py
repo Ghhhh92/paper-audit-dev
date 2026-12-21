@@ -252,6 +252,7 @@ class ReferenceExistenceCheck(Check):
             "doi_mismatch": mismatched,
             "retracted": retracted,
             "source_error": errors,
+            "not_assessable_total": uncovered + errors,
             "reason_counts": reason_counts,
             "retry_count": retry_counts["retry_count"],
             "retry_success": retry_counts["retry_success"],
@@ -288,6 +289,12 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     record_titles = [t for t in _titles(record) if t]
     if not record_titles:
         return None                                  # 条件 1：DOI 记录没有题名，无法判断
+
+    # 第 0 层保护：解析器常把会议论文集/出版社/期刊容器名误当题名（“Proceedings of the IEEE
+    # conference ...”“2019 scientific meeting ... (IEEE), pp. 1–5”），此时 DOI 记录题名对不上
+    # 是抽取错位而不是 DOI 错误，不能报张冠李戴。
+    if _looks_like_container_title(ref.title):
+        return None
 
     # 第 1 层保护：中英文题名无法直接比较。
     # 中文文献的 Crossref 记录常常只有英文题名，_title_similarity 会得到接近 0 的值，
@@ -347,6 +354,19 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
         # 年份差只作为辅助证据写进计算过程，不参与 confirmed 判定
         parts.append(f"年份：文中 {ref.year}，DOI 记录 {rec_year}（仅作参考：预印本转正式发表时年份常不同）")
     return _DoiMismatch(status, message, "\n".join(parts), evidence)
+
+
+def _looks_like_container_title(title: str) -> bool:
+    """题名实际是会议、出版社、丛书等容器名而非论文题名。"""
+    text = re.sub(r"\s+", " ", (title or "").strip(" .;,"))
+    if not text:
+        return False
+    if re.search(r"(?:^|\s)(?:pp\.?|pages?)\s*\d+\s*[-–—]\s*\d+", text, re.I):
+        return True
+    return bool(re.search(
+        r"\b(?:proceedings|conference|symposium|workshop|scientific\s+meeting|congress|"
+        r"lecture\s+notes|verlag|publishing|publishers?|university\s+press|"
+        r"springer|elsevier|wiley|ieee\s+press)\b", text, re.I)) and len(text.split()) <= 14
 
 
 def _title_sufficient(ref) -> bool:

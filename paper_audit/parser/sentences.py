@@ -44,7 +44,9 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
             sentences.append(Sentence(id=sid, text=stream.text[a:b], kind=first.kind, section=first.section,
                                       location=stream.locate(a, b)))
             for m in CITATION_RE.finditer(stream.text, a, b):
-                labels = [] if _latex_option(stream.text, m.start()) else _citation_labels(m.group(1))
+                labels = ([] if _latex_option(stream.text, m.start())
+                          or _crystal_bracket(stream.text, m.start(), m.end())
+                          else _citation_labels(m.group(1)))
                 if labels:
                     citations.append(Citation(raw=m.group(0), labels=labels, sentence_id=sid,
                                               location=stream.locate(m.start(), m.end())))
@@ -60,7 +62,9 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
             if table_block and _looks_like_range_only(m.group(0)):
                 # 表格单元格里的“[14–25]”“[8–25]”是数值区间/四分位距，不是文献引用区间
                 continue
-            labels = [] if _latex_option(stream.text, m.start()) else _citation_labels(m.group(1))
+            labels = ([] if _latex_option(stream.text, m.start())
+                      or _crystal_bracket(stream.text, m.start(), m.end())
+                      else _citation_labels(m.group(1)))
             if labels:
                 citations.append(Citation(raw=m.group(0), labels=labels, sentence_id="",
                                           location=stream.locate(m.start(), m.end())))
@@ -168,9 +172,31 @@ def extract_author_year_citations(sentences: list[Sentence], references: list) -
 def _citation_labels(inner: str) -> list[str]:
     """引用中的文献编号；“[0, 1]”“[0.5, 1]” 这类区间不是引用，编号 0 一律不算。"""
     labels = expand_citation(inner)
-    if not labels or any(label == "0" for label in labels) or len(labels) > 60:
+    if not labels or any(label == "0" or (len(label) > 1 and label.startswith("0")) for label in labels) \
+            or len(labels) > 60:
         return []
     return labels
+
+
+# 材料/化学论文里的晶向、晶面指数：“along [001]”“the [110] direction”“(110) plane”
+_CRYSTAL_BEFORE_RE = re.compile(
+    r"(?:along|parallel\s+to|perpendicular\s+to|normal\s+to|direction|orientation|axis|axes|"
+    r"crystal(?:line)?|facet|surface|plane|planes|zone(?:\s+axis)?|projected|oriented|polarized|"
+    r"slip\s+(?:system|plane|direction)|magnetic\s+field|magnetization)\s*"
+    r"(?:the\s+|of\s+|along\s+|in\s+|on\s+|to\s+|a\s+)?$", re.I)
+_CRYSTAL_AFTER_RE = re.compile(
+    r"^\s*(?:direction|directions|axis|axes|plane|planes|orientation|texture|facet|surface|"
+    r"zone|projection|reflection|normal|parallel|perpendicular|family)\b", re.I)
+
+
+def _crystal_bracket(text: str, start: int, end: int) -> bool:
+    """三/四位数字方括号在材料学上下文里是晶向/晶面指数，不是文献引用。"""
+    inner = text[start + 1:end - 1]
+    if not re.fullmatch(r"\d{3,4}", inner):
+        return False
+    before = text[max(0, start - 80):start]
+    after = text[end:end + 40]
+    return bool(_CRYSTAL_BEFORE_RE.search(before) or _CRYSTAL_AFTER_RE.match(after))
 
 
 def prose_groups(lines: list[Line]) -> list[list[Line]]:

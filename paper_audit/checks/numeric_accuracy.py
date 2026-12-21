@@ -70,6 +70,64 @@ def _is_year(value: Decimal) -> bool:
     return value == value.to_integral_value() and Decimal(1900) <= value <= Decimal(2100)
 
 
+_EXPLICIT_METRIC_RE = re.compile(
+    r"(?:%|％|percent|percentage|accuracy|precision|recall|f1|auc|\bmap\b|\bbleu\b|\brouge\b|"
+    r"rate\b|准确|精确|召回|误差|错误|恢复率|产率|率)", re.I)
+_NUMERIC_CELL_RE = re.compile(r"^\s*[-–—−+]?\d[\d,]*(?:\.\d+)?(?:\s*(?:±|%|％|e[+-]?\d+))?\s*$", re.I)
+
+
+def _explicit_metric_text(text: str) -> bool:
+    """列头/表注必须明确写出百分比、率、准确率等指标名；避免 “MC_CER” 命中别名 “cer”。"""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if text.lower() in {"cer", "wer", "acc", "map", "f1", "auc"}:
+        return True
+    return bool(_EXPLICIT_METRIC_RE.search(text))
+
+
+def _table_is_reliable(table) -> bool:
+    """表格进入合计/越界等数值断言前的结构合法性检查。
+
+    表格切列碎片化（``6 ha) (e``、``Regulati`` + ``on``）、多级表头错位、兜底空列名、
+    行列数不一致、过宽或置信度低时，宁可跳过也不能据此确认论文数值错误。
+    """
+    rows = getattr(table, "rows", None) or []
+    if len(rows) < 2 or getattr(table, "confidence", 0) < 0.6:
+        return False
+    width = len(rows[0])
+    if width < 2 or width > 12:
+        return False
+    if any(len(row) != width for row in rows):
+        return False
+    header = [str(cell or "").strip() for cell in rows[0]]
+    nonempty = [cell for cell in header if cell]
+    if len(nonempty) < max(2, (width + 1) // 2):
+        return False
+    # 表头括号不配对、单词被拆成相邻列（Regulation / Regulati / on）都说明切列不可靠
+    for cell in nonempty:
+        if cell.count("(") != cell.count(")") or cell.count("（") != cell.count("）"):
+            return False
+    lowered = [cell.lower() for cell in header]
+    for i, left in enumerate(lowered):
+        if len(left) < 4:
+            continue
+        for right in lowered[i + 1:i + 3]:
+            if len(right) >= 2 and right != left and (
+                    (left.startswith(right) and len(left) - len(right) >= 2)
+                    or (right.startswith(left) and len(right) - len(left) >= 2)
+                    or (left + right == right + left)):
+                return False
+    # 紧接表头的第二行只在少数列有非数值文字：很可能是跨列表头/合并单元格的子表头，列已错位
+    if len(rows) >= 3:
+        sub = [str(cell or "").strip() for cell in rows[1]]
+        sub_nonempty = [cell for cell in sub if cell]
+        if sub_nonempty and len(sub_nonempty) <= width // 2 \
+                and all(not _NUMERIC_CELL_RE.match(cell) for cell in sub_nonempty):
+            return False
+    return True
+
+
 # “from 82.1% to 87.6%”“从 82.1% 提高到 87.6%”
 CHANGE_RE = re.compile(
     rf"(?:from|从|由)\s*(?P<a>{NUM})\s*(?P<a_pct>[%％])?\s*"
@@ -436,7 +494,7 @@ class NumericAccuracyCheck(Check):
     def _check_table_totals(self, doc: PaperDoc) -> list[Finding]:
         findings: list[Finding] = []
         for table in doc.tables:
-            if not table.rows or table.confidence < 0.6:
+            if not table.rows or not _table_is_reliable(table):
                 continue
             header = table.rows[0]
             total_rows = [r for r in range(1, len(table.rows))
@@ -444,6 +502,8 @@ class NumericAccuracyCheck(Check):
             for total_row in total_rows:
                 total_cells = table.rows[total_row]
                 for col in range(1, min(len(header), len(total_cells))):
+                    if not header[col].strip():
+                        continue
                     if re.search(r"\b(?:year|years|date|timepoint|月份|年份|年度)\b", header[col], re.I) \
                             or re.search(r"年份|年度|日期", header[col]):
                         continue
@@ -482,7 +542,7 @@ class NumericAccuracyCheck(Check):
                                         bboxes=[bbox] if bbox else table.location.bboxes,
                                         quote=total_text)
                     name = f"表 {table.label}" if table.label else "表格"
-                    column = header[col].strip() or f"第 {col + 1} 列"
+                    column = header[col].strip()
                     findings.append(self.finding(
                         Status.CONFIRMED, "table_total_mismatch", f"{name} “{column}”列合计不符",
                         severity=Severity.MAJOR,
@@ -504,15 +564,21 @@ class NumericAccuracyCheck(Check):
         vocab = load_vocabulary(config.CONFIG_DIR)
         findings: list[Finding] = []
         for table in doc.tables:
-            if not table.rows or table.confidence < 0.6:
+            if not table.rows or not _table_is_reliable(table):
                 continue
             header = table.rows[0]
             caption_metric = vocab.metric_in(table.caption or "")
             for col in range(1, len(header)):
+                header_cell = header[col].strip()
+                if not header_cell:
+                    continue
                 if re.search(r"年份|年度|日期", header[col]) or re.fullmatch(r"\s*(?:year|years|date|timepoint)\s*", header[col], re.I):
                     continue
-                metric = vocab.metric_in(header[col])
-                if metric is None and caption_metric and len(header) == 2:
+                metric = vocab.metric_in(header_cell)
+                if metric is not None and not _explicit_metric_text(header_cell):
+                    metric = None         # “MC_CER” 等变量名里含 cer 别名，不代表这一列是错误率
+                if metric is None and caption_metric and len(header) == 2 \
+                        and _explicit_metric_text(table.caption or ""):
                     metric = caption_metric
                 if not metric or not metric.bounds:
                     continue
@@ -549,7 +615,7 @@ class NumericAccuracyCheck(Check):
                     status = Status.CONFIRMED if table.confidence >= 0.7 else Status.SUSPECTED
                     name = f"表 {table.label}" if table.label else "表格"
                     row_name = table.rows[row][0].strip() or f"第 {row + 1} 行"
-                    column = header[col].strip() or f"第 {col + 1} 列"
+                    column = header[col].strip()
                     findings.append(self.finding(
                         status, "value_out_of_bounds",
                         f"{name} 中 {metric.display_name} 取值越界：{text}",

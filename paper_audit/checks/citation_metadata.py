@@ -295,7 +295,7 @@ class CitationMetadataCheck(Check):
             and any(_surnames_equivalent(cited_first, author) for author in rec_authors[1:]))
         # 文中第一作者是团体作者（EFSA Panel、COPE Council 等）时，外部记录可能用个人作者或另一机构名，
         # 不能把机构名与个人姓氏的差异当成第一作者错误
-        if comparable and not same and not _is_org_author(ref.authors[0]):
+        if comparable and cited_first and not same and not _is_org_author(ref.authors[0]):
             diffs.append(("第一作者", cited_first, rec_authors[0], "major"))
 
         # 人数比对的前置守卫
@@ -377,7 +377,14 @@ def _venue_families(venue: str) -> set[str]:
 
 def _venue_compatible(ref, record: dict, rec_venue: str) -> bool:
     cited, recorded = ref.venue or "", rec_venue or ""
-    if SequenceMatcher(None, _normalize(cited), _normalize(recorded)).ratio() >= 0.6:
+    nc, nr = _normalize(cited), _normalize(recorded)
+    if SequenceMatcher(None, nc, nr).ratio() >= 0.6:
+        return True
+    # 期刊全称/缩写（“J Biol Chem” vs “Journal of Biological Chemistry”）
+    if _venue_abbreviation_compatible(cited, recorded):
+        return True
+    # 带副标题/学会名（“Thyroid : official journal of ...” vs “Thyroid®”）
+    if nc and nr and min(len(nc), len(nr)) >= 4 and (nc.startswith(nr) or nr.startswith(nc)):
         return True
     # arXiv/CoRR/LNCS 等泛型容器，只说明版本/收录渠道不同，不是引用错误
     if GENERIC_VENUE_RE.search(cited) or GENERIC_VENUE_RE.search(recorded):
@@ -395,12 +402,41 @@ def _pages_from_raw(raw: str) -> str:
     return f"{m.group(1)}-{m.group(2)}" if m else ""
 
 
+def _venue_abbreviation_compatible(cited: str, recorded: str) -> bool:
+    def tokens(value: str) -> list[str]:
+        raw = re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).split()
+        return [t for t in raw if t not in {"of", "the", "and", "for", "in", "on", "de", "la", "et"}]
+
+    a, b = tokens(cited), tokens(recorded)
+    if not a or not b:
+        return False
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) != len(long):
+        return False
+    return all(x == y or (len(x) <= 6 and (y.startswith(x) or x[:3] == y[:3])) for x, y in zip(short, long))
+
+
 def _pages_consistent(cited: str, recorded: str) -> bool:
     c, r = _normalize_pages(cited), _normalize_pages(recorded)
     if c == r:
         return True
-    # Crossref 有些记录只写起始页，而文中写完整页码范围
-    return "-" not in r and c.startswith(r + "-")
+    # Crossref 有些记录只写起始页，而文中写完整页码范围；“S564” 与 “S564-S564” 等价
+    if "-" not in r and c.startswith(r + "-"):
+        return True
+    if "-" in r and r.split("-", 1)[0] == r.split("-", 1)[1] and c == r.split("-", 1)[0]:
+        return True
+    def canon(value: str) -> list[str]:
+        out = []
+        for part in value.split("-"):
+            m = re.fullmatch(r"[A-Za-z]*0*(\d+[A-Za-z]?)", part)
+            out.append(m.group(1) if m else part)
+        return out
+    cc, rr = canon(c), canon(r)
+    if cc == rr:
+        return True
+    if len(rr) == 2 and rr[0] == rr[1] and cc == rr[:1]:
+        return True
+    return False
 
 
 def _first_int(text: str) -> int | None:
@@ -417,10 +453,11 @@ def _early_access_pages(pages: str) -> bool:
 def _normalize_pages(text: str) -> str:
     value = re.sub(r"\s+", "", text or "").replace("–", "-").replace("—", "-").replace("−", "-")
     value = re.sub(r"^Article", "", value, flags=re.I)
-    # 页码缩写：“781-93” → “781-793”，“160-8” → “160-168”
-    m = re.fullmatch(r"([A-Za-z]?)(\d+)-(\d+)", value)
-    if m and len(m.group(3)) < len(m.group(2)):
-        value = f"{m.group(1)}{m.group(2)}-{m.group(2)[:len(m.group(2)) - len(m.group(3))]}{m.group(3)}"
+    # 页码缩写：“781-93” → “781-793”，“160-8” → “160-168”，“e84-7” → “e84-e87”
+    m = re.fullmatch(r"([A-Za-z]?)(\d+)-(?:([A-Za-z]?))?(\d+)", value)
+    if m and len(m.group(4)) < len(m.group(2)) and m.group(1).lower() == (m.group(3) or m.group(1)).lower():
+        prefix = m.group(1)
+        value = f"{prefix}{m.group(2)}-{prefix}{m.group(2)[:len(m.group(2)) - len(m.group(4))]}{m.group(4)}"
     return value
 
 

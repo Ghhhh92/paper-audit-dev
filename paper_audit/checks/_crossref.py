@@ -555,7 +555,8 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
 
 
 def _normalize(text: str) -> str:
-    value = html.unescape(text or "").lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
+    value = re.sub(r"</?[A-Za-z][^>]{0,120}>", " ", text or "")
+    value = html.unescape(value).lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", value)
