@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -80,13 +81,18 @@ class ArticleStatusCheck(Check):
             return self.not_applicable("已关闭论文自身状态的外部查询")
 
         cross_records, errors = ([], [])
+        cross_seconds = 0.0
         if ctx.cfg("check_crossref", True):
+            t0 = time.perf_counter()
             cross_records, errors = _collect_records(http, doc)
+            cross_seconds = time.perf_counter() - t0
         records: list[tuple[str, dict, str]] = [(doi, record, "Crossref") for doi, record in cross_records]
+        t1 = time.perf_counter()
         extra_records, extra_errors = _collect_extra_records(
             http, doc, records,
             use_epmc=ctx.cfg("check_europepmc", True),
             use_openalex=ctx.cfg("check_openalex", False))
+        extra_seconds = time.perf_counter() - t1
         records.extend(extra_records)
         errors.extend(extra_errors)
         if not records:
@@ -157,13 +163,17 @@ class ArticleStatusCheck(Check):
             for notice_doi in notice_dois:
                 evidence.append(Evidence(label=f"{_KIND_PHRASES[kind][0]}声明",
                                          text=f"DOI：{notice_doi}", url=f"https://doi.org/{notice_doi}"))
+            match_basis, identity_confidence, exempt = _match_identity(doc, primary_record)
             findings.append(self.finding(
                 status, reason_code, title, severity=severity, message=message,
                 location=_title_location(doc), evidence=evidence,
                 details={"article_doi": canonical_doi, "queried_doi": primary_doi,
                          "status": kind, "notice_dois": notice_dois,
                          "source": "、".join(source_names), "sources": source_names,
-                         "record_title": _record_title(primary_record)}))
+                         "record_title": _record_title(primary_record),
+                         "match_basis": match_basis,
+                         "identity_confidence": identity_confidence,
+                         "ocr_downgrade_exempt": exempt}))
             worst = kind
             summary = f"外部记录显示论文状态：{_KIND_PHRASES[worst][0]}。"
         else:
@@ -171,7 +181,9 @@ class ArticleStatusCheck(Check):
         return CheckOutcome(findings=findings, summary=summary,
                             details={"checked_records": len(records),
                                      "article_dois": list(dict.fromkeys(doi for doi, _, _ in records)),
-                                     "sources": list(dict.fromkeys(source for _, _, source in records))})
+                                     "sources": list(dict.fromkeys(source for _, _, source in records)),
+                                     "timings": {"crossref_seconds": round(cross_seconds, 3),
+                                                 "extra_seconds": round(extra_seconds, 3)}})
 
     def _local_outcome(self, doc: PaperDoc, kind: str, line) -> CheckOutcome:
         reason_code, title, status, severity = _KIND_META[kind]
@@ -326,6 +338,23 @@ def _title_matches(doc: PaperDoc, record: dict) -> float:
     return best
 
 
+def _match_identity(doc: PaperDoc, record: dict) -> tuple[str, str, bool]:
+    """返回 (匹配依据, 身份置信度, 是否豁免 OCR 降级)。
+
+    外部数据库只要 DOI 与 PDF 题名同时对齐，撤稿状态就不依赖扫描页的 OCR 文字，
+    因而可以保留“确认问题”；仅题名检索或弱匹配时仍按扫描页规则降级。
+    """
+    basis = str(record.get("_pa_match_basis") or "")
+    score = _title_matches(doc, record)
+    if basis.startswith("doi_") and score >= 0.85:
+        return basis, "high", True
+    if basis == "title_search" and score >= 0.85:
+        return basis, "medium", False
+    if score >= 0.85:
+        return basis or "title_match", "medium", False
+    return basis or "weak", "low", False
+
+
 def _collect_records(http, doc: PaperDoc) -> tuple[list[tuple[str, dict]], list[str]]:
     records: list[tuple[str, dict]] = []
     errors: list[str] = []
@@ -346,7 +375,8 @@ def _collect_records(http, doc: PaperDoc) -> tuple[list[tuple[str, dict]], list[
             continue
         if source == "text" and score and score < 0.6:
             continue
-        records.append((doi, record))
+        basis = "doi_text_title" if source == "text" else "doi_filename_title"
+        records.append((doi, {**record, "_pa_match_basis": basis}))
     if records and any(_status_events(record) for _, record in records):
         return records, errors
     # 没找到时按标题检索；正式版/预印本/文件名有误时，题名检索可作为兜底
@@ -365,7 +395,7 @@ def _collect_records(http, doc: PaperDoc) -> tuple[list[tuple[str, dict]], list[
         if score >= 0.85 and sim >= 0.85:
             doi = str(record.get("DOI") or "").lower()
             if all(existing != doi for existing, _ in records):
-                records.append((doi, record))
+                records.append((doi, {**record, "_pa_match_basis": "title_search"}))
             break
     return records, errors
 
@@ -496,6 +526,7 @@ def _collect_extra_records(http, doc: PaperDoc, records: list[tuple[str, dict, s
         if strong:
             continue
         found_strong = False
+        extra_basis = "doi_text_title" if source_kind == "text" else "doi_filename_title"
         if use_epmc:
             try:
                 record = _europepmc_lookup(http, doi)
@@ -503,7 +534,7 @@ def _collect_extra_records(http, doc: PaperDoc, records: list[tuple[str, dict, s
                 errors.append(f"Europe PMC {type(exc).__name__}: {exc}")
                 record = None
             if record and _external_title_ok(doc, record, source_kind):
-                extra.append((doi, record, "Europe PMC"))
+                extra.append((doi, {**record, "_pa_match_basis": extra_basis}, "Europe PMC"))
                 found_strong = any(kind in ("retraction", "withdrawal", "concern")
                                    for kind, _, _ in _status_events(record))
         if use_openalex and not found_strong:
@@ -513,7 +544,7 @@ def _collect_extra_records(http, doc: PaperDoc, records: list[tuple[str, dict, s
                 errors.append(f"OpenAlex {type(exc).__name__}: {exc}")
                 record = None
             if record and _external_title_ok(doc, record, source_kind):
-                extra.append((doi, record, "OpenAlex"))
+                extra.append((doi, {**record, "_pa_match_basis": extra_basis}, "OpenAlex"))
     return extra, errors
 
 

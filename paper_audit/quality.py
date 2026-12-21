@@ -64,6 +64,8 @@ def downgrade_low_confidence(doc: PaperDoc, findings: list) -> int:
     for finding in findings:
         if finding.status != Status.CONFIRMED:
             continue
+        if (finding.details or {}).get("ocr_downgrade_exempt"):
+            continue          # 外部 DOI+题名强匹配的状态结论不依赖扫描页 OCR 文本
         reason = ABSENCE_REASONS.get(finding.reason_code)
         note = ""
         if reason and confident[reason] == 0:

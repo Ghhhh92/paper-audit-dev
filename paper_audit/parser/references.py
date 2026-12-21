@@ -65,6 +65,12 @@ OLD_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}(?=[a-z]?\b)")
 GBT_TYPE_RE = re.compile(r"\[(?P<type>J|C|M|D|R|S|P|N|A|G|Z|EB|DB|CP)(?:/OL)?\]")
 VOL_ISSUE_PAGES_RE = re.compile(
     r"(?P<vol>\d{1,4})\s*(?:\((?P<issue>[^)]{1,12})\))?\s*:\s*(?P<pages>[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?)")
+# 特殊 Vancouver 写法：“AJR Am J Roentgenol 2013: 200;518–530.”（年: 卷; 页码），
+# 不能把年份 2013 当成卷号、把卷号 200 当成页码。
+YEAR_COLON_VOL_SEMI_PAGES_RE = re.compile(
+    r"(?P<year>(?:19|20)\d{2})\s*:\s*(?P<vol>[A-Za-z]?\d{1,4})"
+    r"(?:\s*(?:\((?P<issue>[^)]{1,12})\))?)?\s*;\s*"
+    r"(?P<pages>[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?)")
 # APA 作者表以 “姓, 名缩写.” 开头；IEEE 以名缩写开头（“K. He, X. Zhang”），两者都含 “, X.”，只能看开头
 APA_AUTHORS_RE = re.compile(r"\s*(?:[a-z]+\s+)*[A-Z][\w'’\-]+(?:\s+[a-z]+)*,\s*(?:[A-Z]\.\s*-?)+")
 PAGES_WORD_RE = re.compile(r"(?:pages?|pp\.?)\s*(?P<pages>\d+\s*[-–—−]\s*\d+)", re.I)
@@ -498,6 +504,10 @@ def _clean_venue(text: str) -> str:
     # IEEE 引文常把 URL 接在出处后面
     value = re.sub(r"\s+(?:URL\s+)?https?://\S+.*$", "", value, flags=re.I).strip()
     value = re.sub(r"^(?:URL\s+)?(?:https?://|www\.)\S+.*$", "", value, flags=re.I).strip()
+    # 出处末尾粘着的 “年: 卷; 页码” 已单独解析为出版年/卷/页码，不留在期刊名里
+    value = re.sub(
+        r"\s+(?:19|20)\d{2}\s*:\s*[A-Za-z]?\d{1,4}(?:\s*\([^)]{1,12}\))?\s*;\s*"
+        r"[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?\s*$", "", value).strip(" ,，.;")
     return "" if VENUE_YEAR_RE.match(value) or VENUE_URL_RE.match(value) else value
 
 
@@ -802,7 +812,8 @@ def _parse_vancouver_rest(rest: str):
         title = before[:last_sep.start()].strip(" ,;")
         venue_raw = before[last_sep.end():].strip(" ,;")
         tail = tail_match.group("tail")
-        vip = VOL_ISSUE_PAGES_RE.search(tail)
+        vip = (YEAR_COLON_VOL_SEMI_PAGES_RE.search(tail)
+               or VOL_ISSUE_PAGES_RE.search(tail))
         pages_match = PAGES_WORD_RE.search(tail) or vip
     else:
         segments = _split_segments(rest)
@@ -810,7 +821,8 @@ def _parse_vancouver_rest(rest: str):
             return None
         title = segments[0].strip()
         venue_raw = segments[1].strip() if len(segments) > 1 else ""
-        vip = VOL_ISSUE_PAGES_RE.search(rest)
+        vip = (YEAR_COLON_VOL_SEMI_PAGES_RE.search(rest)
+               or VOL_ISSUE_PAGES_RE.search(rest))
         pages_match = PAGES_WORD_RE.search(rest) or vip
     if re.fullmatch(r"\((?:19|20)\d{2}[a-z]?\)", venue_raw):
         venue_raw = ""
@@ -1162,12 +1174,17 @@ def _parse_other(text: str) -> dict:
                 venue_raw = editor_venue
             elif not venue_raw:
                 title = re.sub(r",\s*(?:19|20)\d{2}[a-z]?\s*$", "", title).strip()
-        vip = VOL_ISSUE_PAGES_RE.search(text)
+        vip = (YEAR_COLON_VOL_SEMI_PAGES_RE.search(text)
+               or VOL_ISSUE_PAGES_RE.search(text))
         pages_match = PAGES_WORD_RE.search(text) or vip
         volume = vip.group("vol") if vip else ""
         issue = (vip.group("issue") or "") if vip else ""
         pages = _normalize_page_range(pages_match.group("pages")) if pages_match else ""
     venue_text = re.sub(r"^In\s+", "", (venue_raw or "").strip(), flags=re.I)
+    # 出处末尾的 “年: 卷; 页码” 已经单独解析，不能继续留在期刊名里
+    venue_text = re.sub(
+        r"\s+(?:19|20)\d{2}\s*:\s*[A-Za-z]?\d{1,4}(?:\s*\([^)]{1,12}\))?\s*;\s*"
+        r"[A-Za-z]?\d+(?:\s*[-–—]\s*[A-Za-z]?\d+)?\s*\.?$", "", venue_text).strip()
     venue_text = re.split(r",\s*(?:\d|pages|vol|pp|" + MONTH_YEAR_RE.pattern + r")", venue_text, flags=re.I)[0].strip()
     title, volume = _strip_title_notes(title, volume)
     return {
@@ -1441,6 +1458,18 @@ def split_authors(text: str) -> list[str]:
         value = _strip_terminal_dot(part.strip())
         if value and not re.fullmatch(r"et\s+al\.?|等人?", value, re.I) and not re.fullmatch(r"[\s.,，;；…&]+", value):
             out.append(value)
+    # 温哥华作者表里偶见“Thompson, A”被逗号拆成姓和单字母缩写两段，合并回一位作者
+    if len(out) >= 3 and sum(1 for p in out if _looks_like_vancouver_author(p)) >= 2:
+        merged: list[str] = []
+        for piece in out:
+            if (merged
+                    and re.fullmatch(r"[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’\-]+", merged[-1])
+                    and re.fullmatch(r"[A-Z\u00c0-\u024f]\.?", piece)
+                    and _looks_like_vancouver_author(f"{merged[-1]} {piece}")):
+                merged[-1] = f"{merged[-1]} {piece}"
+                continue
+            merged.append(piece)
+        out = merged
     return _drop_trailing_title_pieces(out)
 
 

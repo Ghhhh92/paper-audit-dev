@@ -289,6 +289,8 @@ class CitationMetadataCheck(Check):
         rec_authors = [a for a in rec_authors if a]
         if not ref.authors or not rec_authors:
             return diffs
+        if _author_region_corrupt(ref):
+            return diffs                      # PDF 作者区 OCR/排版损坏（如混入引号、乱码），人数不可比
 
         cited_first = _surname(ref.authors[0])
         comparable = _has_cjk(cited_first) == _has_cjk(rec_authors[0])   # 中文姓名与拼音不比较
@@ -366,6 +368,15 @@ def _raw_supports_title(ref, record: dict) -> bool:
         if len(candidate) >= 12 and candidate in raw:
             return True
     return False
+
+
+def _author_region_corrupt(ref) -> bool:
+    """参考文献作者区是否混入 PDF 断行/OCR 损坏字符（例如 ”essay SDS“P.“）。"""
+    raw = getattr(ref, "raw", "") or ""
+    raw = re.sub(r"^\s*(?:\[\d+\]|\(\d+\)|\d+)[.)、]?\s*", "", raw)
+    match = re.search(r"\.\s+", raw)
+    region = raw[:match.start()] if match else raw[:220]
+    return bool(re.search(r"[“”\ufffd]", region))
 
 
 def _is_preprint_venue(venue: str) -> bool:

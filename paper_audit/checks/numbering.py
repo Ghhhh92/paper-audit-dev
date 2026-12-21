@@ -57,6 +57,24 @@ EN_SUB_RE = re.compile(r"([a-z])(?![a-z])", re.I)
 QUANTIFIERS = set("个种类项篇张例人名年月日次组倍")
 # 附录标题：“Appendix A”“A. …”“附录 A”；主文标题通常是 “3 Methods”“3.1 …”
 APPENDIX_HEADING_RE = re.compile(r"^(?:Appendix\b|APPENDIX\b|附录\b|[A-Z]\.(?:\d+\.)?\s)")
+# 出版社单独打包的补充材料（Electronic Supplementary Material / ESI / Supporting Information）：
+# 正文常引用主文的 Figure 7 / Table 1，但补充材料本身只包含 Fig. S1、Table S1 等，不能按主文编号查缺失。
+SUPPLEMENT_FRONT_RE = re.compile(
+    r"electronic\s+supplementary\s+(?:material|information)|supplementary\s+material\s*\(esi\)|"
+    r"supporting\s+information|supplementary\s+information", re.I)
+
+
+def _is_supplement_document(doc: PaperDoc) -> bool:
+    """判断是否为出版社单独打包的补充材料（ESI/Supporting Information），而不是主文。"""
+    front = " ".join(ln.text for ln in doc.lines()
+                     if ln.kind == "front" and ln.page <= 2)[:4000]
+    if not front:
+        front = " ".join(ln.text for ln in doc.lines() if ln.page <= 1)[:4000]
+    return bool(SUPPLEMENT_FRONT_RE.search(front))
+
+
+def _is_supplement_label(label: str) -> bool:
+    return bool(re.match(r"^\s*S\s*\d", label or "", re.I))
 
 
 @dataclass
@@ -255,11 +273,14 @@ class NumberingCheck(Check):
         figures = {canonical_label(f.label): f for f in doc.figures}
         if not figures:
             return []        # 一个图注都没解析出来时跳过，避免把所有提及都报成“不存在”
+        supplement = _is_supplement_document(doc)
         findings: list[Finding] = []
         reported_missing: set[str] = set()
         reported_sub: set[tuple[str, str]] = set()
         mentions = [_without_footnote_marker(doc, m, figures) for m in mentions]
         for m in (x for x in mentions if x.kind == "figure"):
+            if supplement and not _is_supplement_label(m.label):
+                continue          # 补充材料正文引用主文 Figure 7 等，不能当作本文缺图
             matched = _matching_objects(m.label, figures)
             if not matched:
                 recovered = _recover_glued_label(m.label, figures)
@@ -311,6 +332,8 @@ class NumberingCheck(Check):
                         status, "subfigure_missing", f"图 {fig.label} 没有子图 {letter}",
                         severity=Severity.MINOR, message=message, location=self._locate(doc, m)))
 
+        if supplement:
+            return findings          # 补充材料常采用 “Part A. Figures” 清单式引用，不做“未被提及”统计
         mentioned: set[str] = set()
         for m in (x for x in mentions if x.kind == "figure"):
             matched = _matching_objects(m.label, figures)
@@ -351,11 +374,14 @@ class NumberingCheck(Check):
         tables = {canonical_label(t.label): t for t in doc.tables}
         if not tables:
             return []
+        supplement = _is_supplement_document(doc)
         findings: list[Finding] = []
         reported_missing: set[str] = set()
         range_mentioned: set[str] = set()
         mentions = [_without_footnote_marker(doc, m, tables) for m in mentions]
         for m in (x for x in mentions if x.kind == "table"):
+            if supplement and not _is_supplement_label(m.label):
+                continue          # 补充材料引用主文 Table 1 等，不能当作本文缺表
             matched = _matching_objects(m.label, tables)
             if not matched:
                 recovered = _recover_glued_label(m.label, tables)
@@ -377,6 +403,8 @@ class NumberingCheck(Check):
                     status, "table_number_missing", f"正文提到的表 {m.label} 不存在",
                     severity=Severity.MAJOR, message=message, location=self._locate(doc, m)))
 
+        if supplement:
+            return findings
         mentioned: set[str] = set(range_mentioned)
         for m in (x for x in mentions if x.kind == "table"):
             matched = _matching_objects(m.label, tables)

@@ -89,9 +89,11 @@ def run_checks(doc: PaperDoc, services: Services, check_ids: Optional[list[str]]
     # 解析置信度低的图/表/文献不支撑“确认问题”：统一降为疑似，避免把解析问题当成论文问题
     downgrade_low_confidence(doc, findings)
     if evidence.is_scanned(doc):
-        # 扫描件：文字层由 OCR 生成，数字、编号可能识别错，“找不到”也可能是漏识别，确认问题一律降为疑似
+        # 扫描件：文字层由 OCR 生成，数字、编号可能识别错，“找不到”也可能是漏识别，确认问题一律降为疑似；
+        # 例外：article_status 通过外部 DOI+题名强匹配得到的撤稿状态不依赖 OCR 文字，保留确认结论
         for f in findings:
-            if f.status == Status.CONFIRMED:
+            exempt = bool((f.details or {}).get("ocr_downgrade_exempt"))
+            if f.status == Status.CONFIRMED and not exempt:
                 f.status = Status.SUSPECTED
                 f.message = f"{f.message}{evidence.SCANNED_NOTE}" if f.message else evidence.SCANNED_NOTE
     if config.LLM_REVIEW_ENABLED and services.llm is not None:
