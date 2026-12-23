@@ -294,8 +294,13 @@ class ResultConsistencyCheck(Check):
                                               context_before=context_before)
                 if len(matches) != 1:
                     continue
-                claims += 1
                 table, row, col_index, cell, cell_value = matches[0]
+                # 大型表格的行名常是普通词/人口学分类（Cigarette、Higher、Male…），正文同词碰撞
+                # 极易配到不同实验设置；只有行名像模型/方法名时才做正文-表格比对。
+                # 小表（≤4 行）保留描述性百分比/系数核对（如 Male/Female、β 系数回归用例）。
+                if method != "ours" and not _looks_like_model_label(method) and len(table.rows) > 4:
+                    continue
+                claims += 1
                 if _same_value(cell_value, raw, percent=percent):
                     continue
                 row_label = table.rows[row][0].strip()
@@ -580,6 +585,27 @@ def _method_names(tables, proposed=()) -> list[str]:
                     and not GENERIC_BOOLEAN_ROW_RE.match(label):
                 names.add(label)
     return sorted(names, key=len, reverse=True)
+
+
+def _looks_like_model_label(label: str) -> bool:
+    """表格行名是否像模型/方法名（GPT-4、ResNet-50、MB-pol、I/E、Random Forest 等）。
+
+    普通英文词或人口学/分组标签（Higher、Cigarette、Male、No glass nearby）与正文同词碰撞时
+    几乎必然误配到不同实验设置，不作为正文-表格数值比对对象。
+    """
+    label = (label or "").strip()
+    if len(label) < 2:
+        return False
+    if re.search(r"\d", label) or re.search(r"[a-z][A-Z]", label):
+        return True
+    if label.replace(" ", "").isupper() and len(label.replace(" ", "")) >= 2:
+        return True          # CLIP / BERT / MACE 等全大写缩写
+    if label.lower() in {"ours", "our method", "proposed", "proposed method", "this study", "本文方法"}:
+        return True
+    if re.search(r"[-_/]", label) and re.search(r"[A-Za-z]", label):
+        return True
+    tokens = [t for t in re.split(r"\s+", label) if t]
+    return len(tokens) >= 2 and sum(1 for t in tokens if t[:1].isupper()) >= 2
 
 
 def _name_pattern(name: str) -> str:

@@ -138,7 +138,12 @@ class NumberingCheck(Check):
         far_beyond = bool(max_known and missing_numbers and
                           max(missing_numbers) > max_known * 1.15 and
                           max(missing_numbers) - max_known >= max(15, 0.15 * max_known))
-        coverage_suspect = bool(max_known >= 40 and (far_beyond or gap_ratio >= 0.12))
+        short_ref_list_suspect = bool(
+            len(known) < 20 and missing_numbers
+            and (len(missing_numbers) >= max(3, len(known) // 2)
+                 or (max_known and max(missing_numbers) > max_known * 1.5)))
+        coverage_suspect = bool((max_known >= 40 and (far_beyond or gap_ratio >= 0.12))
+                                or short_ref_list_suspect)
         findings: list[Finding] = []
         cited: set[str] = set()
         reported: set[str] = set()
@@ -802,11 +807,15 @@ def _missing_status(doc: PaperDoc, kind: str, label: str, known: dict, message: 
         # 解析覆盖率过低（只识别到 1–2 个编号，且最大值不超过 2）或缺失编号明显超出已识别最大值时，
         # 更可能是多栏/罗马数字/图片型题注没有解析出来，不足以确认“图表不存在”，统一降为疑似。
         sparse_known = bool(nums) and len(nums) <= 1 and max(nums) <= 2
+        # 多页论文只解析到 1–2 个图/表却引用更后面的编号：大概率是图注/表注漏解析，
+        # 不把“论文中只有图 1、图 2”当成确认错误（单页测试样张不受影响）。
+        few_known_pdf = bool(nums) and len(nums) <= 2 and max(nums) <= 2 and (doc.page_count or 1) >= 5 \
+            and missing is not None and missing >= max(nums) + 1
         far_beyond = bool(nums) and missing is not None and missing > max(nums) + 2
-        if near_existing or sparse_known or far_beyond:
+        if near_existing or sparse_known or far_beyond or few_known_pdf:
             if near_existing:
                 reason = "缺失编号位于已有编号范围内或紧邻最大值"
-            elif sparse_known:
+            elif sparse_known or few_known_pdf:
                 reason = "当前仅解析到极少量的图注/表注"
             else:
                 reason = "缺失编号超出已识别编号的最大值"

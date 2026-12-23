@@ -1118,6 +1118,7 @@ T9–T11 互不依赖，可以按任意顺序做。T14 做完后请按卡中“�
 | 第十二轮 Web 工作台交互增强（清除历史、实时进度与实际动作、追加文件） | ✅ | 2026-12-17 | 新增 `DELETE /api/reviews` 清除历史（进行中任务保留）；`ReviewResult` 与摘要增加 `progress/progress_message/stage/completed_checks/total_checks`；解析器只增加可选进度回调，按实际步骤报告 PyMuPDF 读取、OCR 调用（仅扫描页真正调用时）、表格/参考文献/图表提取等动作；核查逐项报告完成数与百分比，配置 LLM 复核时报告“大模型复核中”；前端支持清空历史、拖拽/选择追加文件不覆盖、审查页与历史列表显示 0–100% 进度和当前动作；新增 tests/test_round12_progress.py（全量 438 passed） |
 | 第 20–21 轮评测与修复（article_status 撤稿补源 Europe PMC、前端撤稿提示、编号覆盖率降级、占比容错、60 篇人工金标、作者解析收敛，PARSER_VERSION 69） | ✅ | 2026-12-21 | 全量 pytest 541 passed；离线 7 集合 1000 篇 errors=0；在线 citation 100 篇 suspected 118/advisory 224，reference 100 篇 verified 5365，article_status 100/100 命中；金标 scope 23 篇 flagged 15；报告见 docs/round20-evaluation-report.md、docs/round21-evaluation-report.md，测试见 tests/test_round21_fixes.py |
 | 第 22 轮评测与修复（100 篇金标口径复核、article_status 证据分级与 OCR 豁免、ESI 补充材料图号、Vancouver 作者/页码，PARSER_VERSION 70） | ✅ | 2026-12-21 | 全量 pytest 546 passed；离线 7 集合 1000 篇 errors=0（墙钟 1776.0s）；在线 citation 100 篇 suspected 114/advisory 224，reference 100 篇 verified 5366，article_status 100/100 命中（99 confirmed+1 suspected）；100 篇金标 scope 适用 29 篇、适用内 flagged 29/29、confirmed 22/29；报告见 docs/round22-evaluation-report.md，测试见 tests/test_round22_fixes.py |
+| 第 23 轮评测与修复（1000 篇泛化 + 五类各 200 篇针对性评测、引文区间方括号过滤、表格合计重写、正文-表格模型名过滤，PARSER_VERSION 71） | ✅ | 2026-12-22 | 全量 pytest 546 passed；泛化集离线 confirmed 121→20、confirmed+suspected 358→273；针对性集数据质量与在线抽样限制见 docs/round23-evaluation-report.md |
 | 在 50–100 篇真实论文上评测并标注（人来做） | ⬜ | | 见第 4.3、4.4 节“交付” |
 
 ---

@@ -191,6 +191,42 @@ TABLE_TOTAL_ROW_RE = re.compile(r"^\s*(?:total|sum|overall|all|合计|总计|总
 CELL_NUMBER_RE = re.compile(rf"^\s*(?P<v>{NUM})\s*(?P<pct>[%％])?\s*$")
 
 
+def _collapse_hierarchical_rows(data_texts: list[str]) -> list[str] | None:
+    """层级表格：父行（如 Road traffic Crash=970）后紧跟若干子行（650+299+21=970）。
+
+    顺序累加会把父行和子行重复计算；按“父行 = 后续连续子行之和”把子行折叠掉，
+    返回只含顶层行的列表；没有识别到层级关系时返回 None。
+    """
+    vals = [to_decimal(t) for t in data_texts]
+    selected: list[str] = []
+    i = 0
+    collapsed_any = False
+    while i < len(vals):
+        selected.append(data_texts[i])
+        j, acc, collapsed = i + 1, Decimal(0), False
+        while j < len(vals) and acc < vals[i]:
+            acc += vals[j]
+            if acc == vals[i] and j > i:
+                collapsed = True
+                break
+            j += 1
+        if collapsed:
+            collapsed_any = True
+            i = j + 1
+        else:
+            i += 1
+    return selected if collapsed_any else None
+
+
+def _looks_like_table_sentence(text: str) -> bool:
+    """把表格内容误拼成的“句子”：数字令牌远多于正常单词，容易把跨列数值配成 n/N (p%)。"""
+    nums = re.findall(r"(?<![\w.])\d+(?:[.,]\d+)?%?", text)
+    words = re.findall(r"[A-Za-z\u4e00-\u9fff]{2,}", text)
+    if len(re.findall(r"\b\d+/\d+\b", text)) >= 3 and len(re.findall(r"\d+(?:\.\d+)?%", text)) >= 4:
+        return True
+    return len(nums) >= 10 and len(nums) >= 1.5 * max(1, len(words))
+
+
 @register
 class NumericAccuracyCheck(Check):
     id = "numeric_accuracy"
@@ -206,6 +242,8 @@ class NumericAccuracyCheck(Check):
         findings: list[Finding] = []
         checked = 0
         for sentence in doc.sentences:
+            if sentence.kind == "table" or _looks_like_table_sentence(sentence.text):
+                continue      # 表格被误当成正文句子时，列错位会产生大量假“占比”配对
             for name in self.SENTENCE_DETECTORS:
                 found, n = getattr(self, name)(doc, sentence)
                 findings += found
@@ -507,64 +545,93 @@ class NumericAccuracyCheck(Check):
         return findings
 
     def _check_table_totals(self, doc: PaperDoc) -> list[Finding]:
+        """逐列累计数据行，遇到合计行就核算并清零。
+
+        一张表可能包含多个分组面板（如 AO 分型、性别、对线各有一行 Total），
+        必须在每个合计行之后清零，否则后一个合计会错误地累加前面分组的行。
+        第一行如果本身就是数据（没有表头），则使用空表头并把第一行纳入数据。
+        """
         findings: list[Finding] = []
         for table in doc.tables:
             if not table.rows or not _table_is_reliable(table):
                 continue
-            header = table.rows[0]
-            total_rows = [r for r in range(1, len(table.rows))
-                          if table.rows[r] and TABLE_TOTAL_ROW_RE.match(table.rows[r][0])]
-            for total_row in total_rows:
-                total_cells = table.rows[total_row]
-                for col in range(1, min(len(header), len(total_cells))):
-                    if not header[col].strip():
-                        continue
-                    if re.search(r"\b(?:year|years|date|timepoint|月份|年份|年度)\b", header[col], re.I) \
-                            or re.search(r"年份|年度|日期", header[col]):
-                        continue
-                    total_text = total_cells[col].strip()
-                    if not re.fullmatch(r"\d[\d,]*", total_text):
-                        continue
-                    data_texts: list[str] = []
-                    data_rows: list[int] = []
-                    for r in range(1, total_row):
-                        row = table.rows[r]
-                        if not row or col >= len(row):
+            rows = table.rows
+            header = list(rows[0])
+            header_confident = True
+            data_start = 1
+            header_tail = [c.strip() for c in header[1:] if c.strip()]
+            # 表头通常包含列名文字；如果首行除首格外几乎全是数字/括号数值，说明第一行其实是数据
+            if header_tail and all(re.fullmatch(r"[\d.,()%％±\s\-–—]+", c) for c in header_tail) \
+                    and any(re.search(r"\d", c) for c in header_tail):
+                header = [""] * len(header)
+                data_start = 0
+                header_confident = False
+            total_rows = [r for r in range(data_start, len(rows))
+                          if rows[r] and TABLE_TOTAL_ROW_RE.match(rows[r][0].strip())]
+            acc: dict[int, list[str]] = {}
+            for r in range(data_start, len(rows)):
+                row = rows[r] or []
+                first = row[0].strip() if row else ""
+                if r in total_rows:
+                    total_cells = row
+                    for col in range(1, min(len(header), len(total_cells))):
+                        if re.search(r"\b(?:year|years|date|timepoint|月份|年份|年度)\b",
+                                     header[col], re.I) or re.search(r"年份|年度|日期", header[col]):
                             continue
-                        first = row[0].strip()
-                        if not first or TABLE_TOTAL_ROW_RE.match(first):
+                        total_text = total_cells[col].strip()
+                        tm = re.fullmatch(r"\s*(\d[\d,]*)\s*\(?\s*", total_text)
+                        if not tm:
                             continue
-                        if re.match(r"^(?:year|year\s*\(|年份|年度)", first, re.I):
+                        total_text = tm.group(1)
+                        data_texts = acc.get(col, [])
+                        if len(data_texts) < 2:
                             continue
-                        text = row[col].strip()
-                        if not re.fullmatch(r"\d[\d,]*", text):
+                        computed = sum((to_decimal(text) for text in data_texts), Decimal(0))
+                        total = to_decimal(total_text)
+                        # LSS 表等首行被并入子表头/分组行：去掉第一行数据后恰好等于合计，按解析问题跳过
+                        if computed == total or (len(data_texts) >= 3 and
+                                                 sum((to_decimal(t) for t in data_texts[1:]), Decimal(0)) == total):
                             continue
-                        data_texts.append(text)
-                        data_rows.append(r)
-                    if len(data_texts) < 2:
+                        collapsed = _collapse_hierarchical_rows(data_texts) if len(data_texts) >= 3 else None
+                        if collapsed is not None:
+                            if sum((to_decimal(t) for t in collapsed), Decimal(0)) == total:
+                                continue      # 父行 + 子行同时列出，折叠后与合计一致
+                            data_texts = collapsed      # 报告时只列顶层行，避免把重复累加当成差额
+                            computed = sum((to_decimal(t) for t in data_texts), Decimal(0))
+                        bbox = None
+                        if r < len(table.cell_bboxes) and col < len(table.cell_bboxes[r]):
+                            bbox = table.cell_bboxes[r][col]
+                        location = Location(page=table.page or 1,
+                                            bboxes=[bbox] if bbox else table.location.bboxes,
+                                            quote=total_text)
+                        name = f"表 {table.label}" if table.label else "表格"
+                        column = header[col].strip() or f"第 {col + 1} 列"
+                        status = Status.CONFIRMED if header_confident else Status.SUSPECTED
+                        findings.append(self.finding(
+                            status, "table_total_mismatch", f"{name} “{column}”列合计不符",
+                            severity=Severity.MAJOR,
+                            message=("各数据行相加与合计行不一致，请核对原表。" if header_confident else
+                                     "表格首行疑似数据行，列结构由规则推断；各数据行相加与合计行不一致，请核对原表。"),
+                            location=location,
+                            computation=f"{' + '.join(data_texts)} = {fmt(computed, 0)}，表中合计为 {total_text}",
+                        ))
+                    acc = {}      # 合计行之后进入下一个分组面板，重新累计
+                    continue
+                # 数据行：首列为空且无任何数值的是分组/说明行，直接跳过；非空行累计各纯数字列
+                if not first and not any(str(c).strip() for c in row[1:]):
+                    continue
+                for col in range(1, min(len(header), len(row))):
+                    text = str(row[col]).strip()
+                    # 有些表格把 “5 (12.3%)” 拆成 “5 (” 和 “12.3%)”，计数格按 “数字 + 左括号” 读取
+                    nm = re.fullmatch(r"(\d[\d,]*)\s*\(?", text)
+                    if not nm:
                         continue
-                    computed = sum((to_decimal(text) for text in data_texts), Decimal(0))
-                    total = to_decimal(total_text)
-                    if computed == total:
-                        continue
-                    # LSS 表等首行被并入子表头/分组行：去掉第一行数据后恰好等于合计，按解析问题跳过，不报 finding
-                    if len(data_texts) >= 3 and sum((to_decimal(t) for t in data_texts[1:]), Decimal(0)) == total:
-                        continue
-                    bbox = None
-                    if total_row < len(table.cell_bboxes) and col < len(table.cell_bboxes[total_row]):
-                        bbox = table.cell_bboxes[total_row][col]
-                    location = Location(page=table.page or 1,
-                                        bboxes=[bbox] if bbox else table.location.bboxes,
-                                        quote=total_text)
-                    name = f"表 {table.label}" if table.label else "表格"
-                    column = header[col].strip()
-                    findings.append(self.finding(
-                        Status.CONFIRMED, "table_total_mismatch", f"{name} “{column}”列合计不符",
-                        severity=Severity.MAJOR,
-                        message="各数据行相加与合计行不一致，请核对原表。",
-                        location=location,
-                        computation=f"{' + '.join(data_texts)} = {fmt(computed, 0)}，表中合计为 {total_text}",
-                    ))
+                    text = nm.group(1)
+                    if len(text) > 1 and text.startswith("0"):
+                        continue      # 前导零是被截断的小数（如 021 实为 0.21），不是整数计数
+                    if len(text) > 12:
+                        continue      # 超长编号/文章号，不是计数
+                    acc.setdefault(col, []).append(text)
         return findings
 
     def _check_table_bounds(self, doc: PaperDoc) -> list[Finding]:

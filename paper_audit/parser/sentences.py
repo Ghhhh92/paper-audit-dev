@@ -46,6 +46,7 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
             for m in CITATION_RE.finditer(stream.text, a, b):
                 labels = ([] if _latex_option(stream.text, m.start())
                           or _crystal_bracket(stream.text, m.start(), m.end())
+                          or _math_or_interval_bracket(stream.text, m.start(), m.end())
                           else _citation_labels(m.group(1)))
                 if labels:
                     citations.append(Citation(raw=m.group(0), labels=labels, sentence_id=sid,
@@ -64,6 +65,7 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
                 continue
             labels = ([] if _latex_option(stream.text, m.start())
                       or _crystal_bracket(stream.text, m.start(), m.end())
+                      or _math_or_interval_bracket(stream.text, m.start(), m.end())
                       else _citation_labels(m.group(1)))
             if labels:
                 citations.append(Citation(raw=m.group(0), labels=labels, sentence_id="",
@@ -71,7 +73,51 @@ def build_sentences(lines: list[Line]) -> tuple[list[Sentence], list[Citation]]:
     return sentences, citations
 
 
-_RANGE_INTERVAL_RE = re.compile(r"\[\s*(\d{1,3})\s*[,，;；–—~～-]\s*(\d{1,3})\s*\]")
+# 数值区间：整数或小数（含 “65,5 – 451,75” 这类逗号小数点 + 连接号写法）
+_RANGE_INTERVAL_RE = re.compile(
+    r"\[\s*(\d+(?:[.,]\d+)?)\s*[,，;；–—~～-]\s*(\d+(?:[.,]\d+)?)\s*\]")
+_DECIMAL_RANGE_RE = re.compile(r"\[\s*\d+,\d+\s*[–—~～-]\s*\d+(?:,\d+)?\s*\]")
+
+
+def _to_number(raw: str) -> float:
+    try:
+        return float(raw.replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def _math_or_interval_bracket(text: str, start: int, end: int) -> bool:
+    """数学/统计写法里的方括号数字不是文献引用。
+
+    典型误报：“let S = [5]”“shift functor [1]”“subsets of [4]”“the fenced count
+    interval is [20, 44]”。只在方括号前文有明确数学/区间语义时排除，避免漏掉正常引用。
+    """
+    inner = text[start + 1:end - 1].strip()
+    before = text[max(0, start - 90):start]
+    near = text[max(0, start - 34):start]
+    after = text[end:end + 30]
+    if _DECIMAL_RANGE_RE.fullmatch(text[start:end]):
+        return True
+    # 逗号分隔/区间型数字集合前的区间、统计量词（要求紧邻方括号，避免句中出现“区间/范围”就误伤正常引用）
+    if re.search(r"(?:interval|range|bounds?|CI|credible|IQR|quartiles?|percentiles?|"
+                 r"值域|区间|范围|置信区间|四分位)\s*(?:is|are|was|were|of|为|是|[:：=])?\s*$",
+                 near, re.I):
+        return True
+    if re.search(r"(?:lies?|fall|falls|contained|included|located)\s+(?:in|within)\s*$", near, re.I) \
+            and re.fullmatch(r"\d+(?:\.\d+)?(?:\s*[,，;；–—~～-]\s*\d+(?:\.\d+)?)+", inner):
+        return True
+    # 单编号：等号右侧、集合/代数结构名词之后，或紧接在数学运算符之后
+    if re.fullmatch(r"\d{1,3}", inner):
+        if re.search(r"(?:=|＝|∈|\\in)\s*$", before):
+            return True
+        if re.search(r"(?:functor|shift|grading|degree|dimension|subsets?\s+of|set\s+of|"
+                     r"cardinality|simplicial\s+complex[^.;]{0,50}\bof|complex\s+on|"
+                     r"manifold|module|polynomial|operator|norm|metric|topology|category|"
+                     r"cohomology|homology|group\s+of)\s*(?:the\s+)?$", before, re.I):
+            return True
+        if re.match(r"^\s*(?:direction|plane|axis|space|norm|is\s+the|denotes?|represents?)\b", after, re.I):
+            return True
+    return False
 
 
 def _looks_like_range_only(raw: str) -> bool:
@@ -90,10 +136,17 @@ def drop_numeric_intervals(citations: list[Citation], refs: list) -> list[Citati
         return citations
 
     def interval(c: Citation) -> bool:
-        m = _RANGE_INTERVAL_RE.fullmatch(c.raw.strip())
+        raw = c.raw.strip()
+        m = _RANGE_INTERVAL_RE.fullmatch(raw)
         if not m:
             return False
-        a, b = int(m.group(1)), int(m.group(2))
+        a, b = _to_number(m.group(1)), _to_number(m.group(2))
+        # “65,5 – 451,75”这类带小数/逗号小数点的数值区间一律不是引用；
+        # “[5,7]”这种逗号列表可能是正常多篇引用，只有两端都超出参考文献最大编号时才判为数值集合。
+        if re.search(r"[–—~～-]", raw) and ("." in raw or re.search(r"\d,\d", raw)):
+            return True
+        if "." in raw:
+            return True
         return a > top and b > top
     return [c for c in citations if not interval(c)]
 
