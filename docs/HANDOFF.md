@@ -318,7 +318,8 @@ CLAUDE.md / AGENTS.md    给 AI 的简短说明
 
 ### 6.0 第 11–24 轮（在 PR #44 与其后的 PR 中）
 
-本节 6.1 描述的是第 11 轮的工作。其后的进展见下，评测报告都在 `docs/round12-evaluation-report.md` 至 `docs/round23-evaluation-report.md`：
+本节 6.1 描述的是第 11 轮的工作。其后的进展见下，评测报告在 `docs/` 下按轮次命名
+（`round12` / `round13` / `round15` / `round16` / `round17` / `round18` … `round23`，第 14 轮没有单独的报告）：
 
 | 轮次 | 主要内容 | 报告 |
 |---|---|---|
