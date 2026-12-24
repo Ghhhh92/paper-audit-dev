@@ -80,11 +80,18 @@ def _parse_pdf(path: str | Path, filename: Optional[str], *, ocr: bool, tessdata
         figures, tables, equations = objects.build_objects(lines)
         objects.fill_tables(tables, page_tables, pdf)
         objects.fill_empty_tables_with_layout(pdf, tables)
+        # 只有表注、找不到表体的（如提示词示例框被当成表注）不是数据表格，不放进 tables；
+        # 但表号要记下来，否则正文引用它会被误报成「表 N 不存在」。
+        caption_only = objects.caption_only_tables(tables, page_tables, lines)
+        if caption_only:
+            only = set(caption_only)
+            tables = [t for t in tables if t.label not in only]
         timings["objects"] = _elapsed(mark)
     timings["total"] = _elapsed(total_start)
     doc = PaperDoc(filename=filename or path.name, page_count=len(pages), title=title, pages=pages,
                    sentences=sents, references=refs, citations=citations,
-                   figures=figures, tables=tables, equations=equations)
+                   figures=figures, tables=tables, equations=equations,
+                   caption_only_tables=caption_only)
     doc.parse_quality["timings"] = timings
     _report(progress, "parsed", "文档解析完成", 0.96)
     return doc

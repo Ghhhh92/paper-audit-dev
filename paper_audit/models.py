@@ -134,6 +134,10 @@ class PaperDoc(BaseModel):
     figures: list[Figure] = Field(default_factory=list)
     tables: list[Table] = Field(default_factory=list)
     equations: list[Equation] = Field(default_factory=list)
+    # 只有表注、找不到表体的表号（如提示词示例框、纯描述段落被当成表注）。
+    # 这些不是数据表格，不放进 tables；但编号检查要知道这个表号出现过，
+    # 否则正文引用它会被误报成「表 N 不存在」。
+    caption_only_tables: list[str] = Field(default_factory=list)
     parse_quality: dict = Field(default_factory=dict)   # 各类对象的解析状态统计（见 quality.py）
 
     def lines(self, kind: Optional[str] = None) -> list[Line]:

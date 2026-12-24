@@ -51,6 +51,126 @@ def _caption_key(page: int, bbox: BBox) -> tuple[int, tuple]:
     return page, tuple(round(v, 1) for v in bbox)
 
 
+def caption_only_tables(tables: list[Table], page_tables: PageTables,
+                         lines: list[Line]) -> list[str]:
+    """找出「只有表注、找不到表体」的表号。
+
+    有些排版里 “Table 18 | …” 后面跟的不是数据表格，而是提示词示例框、代码片段
+    或纯描述段落。PyMuPDF 在这些页上一个表格都检测不到，解析器却照样按表注
+    生成一个 Table 对象，结果是一个永远填不满的空表。
+
+    判定条件：表注所在页一格表格都没检出（无线表兜底也没找到），表注下方也没有
+    横向对齐的多列短标签行（真表格体的样子）。返回这些表号，调用方据此不生成
+    Table 对象。
+    """
+    labels: list[str] = []
+    for table in tables:
+        if table.rows or not table.page:
+            continue
+        if str(table.label).upper().startswith("S"):
+            continue                      # 补充材料表（S1 等）常常只有标题没有表体，属于正常情况
+        raw = page_tables.get(table.page, [])
+        if raw:
+            continue                      # 这一页有检出表格，只是没配对到本表注
+        page_lines = [ln for ln in lines if ln.page == table.page]
+        # 表注位置用 Table 自己的 location（表注 bbox），不能用“表号出现在文字里”来找：
+        # 表格体内也可能出现 “Table 1” 字样（如 “ConvNet config. (Table 1)”），会把位置找错。
+        cap_boxes = table.location.bboxes or []
+        if not cap_boxes:
+            continue
+        cap_bottom = max(box[3] for box in cap_boxes)
+        below = [ln for ln in page_lines
+                 if ln.kind == "table" and ln.bbox[1] >= cap_bottom - 2]
+        if below:
+            continue                      # 表注下面确实有表格体，只是没解析出内容
+        if _has_columnar_body(page_lines, cap_bottom) or _has_short_label_rows(page_lines, cap_bottom):
+            continue                      # 表注下方有表格体（哪怕没检出结构），是真表格
+        if _has_wide_body(page_lines, cap_bottom):
+            continue                      # 表体在表注上方，且是横跨版心的宽行：真表格
+        labels.append(table.label)
+    return labels
+
+
+def _has_wide_body(page_lines, cap_bottom: float) -> bool:
+    """表注上方是否有横跨版心的宽行（表格体在表注上方的版式）。
+
+    正文行通常只占一栏或两栏，表格体常常横跨整个版心；这里比较行宽与整页正文行的
+    常见宽度，明显更宽且在表注附近的行说明这里原本是一张表。
+    """
+    widths = [ln.bbox[2] - ln.bbox[0] for ln in page_lines
+              if ln.kind == "body" and ln.bbox[2] > ln.bbox[0]]
+    if not widths:
+        return False
+    widths.sort()
+    typical = widths[len(widths) // 2]
+    if typical <= 0:
+        return False
+    for ln in page_lines:
+        if ln.kind != "body":
+            continue
+        width = ln.bbox[2] - ln.bbox[0]
+        if width > typical * 1.4 and -260 < ln.bbox[3] - cap_bottom < 60:
+            return True
+    return False
+
+
+def _has_short_label_rows(page_lines, cap_bottom: float) -> bool:
+    """表注下方是否有多行短标签（真表格体，即使横向没对齐也说明这里有表格）。
+
+    竖排表头（“ConvNet Configuration | 11 weight | 13 weight …”）每一行只有一格，
+    横向并不对齐，但仍然是表格；提示词示例框里每行都是整段文字，标签很长。
+    """
+    short = 0
+    for ln in page_lines:
+        if ln.kind not in ("body", "table", "front", "footnote", "abstract"):
+            continue
+        if ln.bbox[1] < cap_bottom - 2:
+            continue
+        if match_caption(ln.text, allow_sentence=True):
+            break
+        if ln.bbox[1] - cap_bottom > 200:
+            break                          # 离表注太远，不是表体
+        if len(ln.text.strip()) <= 20:
+            short += 1
+        if short >= 3:
+            return True
+    return False
+
+
+def _has_columnar_body(page_lines: list[Line], cap_bottom: float) -> bool:
+    """表注下方是否有横向对齐的多列短标签行（真表格体的样子）。
+
+    真表格体常见两种形态：横排的表头（“A | A-LRN | B …”）或竖排的表头（“ConvNet
+    Configuration | 11 weight | 13 weight …”，每行只有一格）。两者都表现为同一行里
+    多个短标签横向排开；提示词示例框和描述段落则是整段文字，不会这样对齐。
+    """
+    rows: list[list[Line]] = []
+    for ln in page_lines:
+        if ln.kind not in ("body", "table", "front", "footnote", "abstract"):
+            continue
+        if ln.bbox[1] < cap_bottom - 2:
+            continue
+        if match_caption(ln.text, allow_sentence=True):
+            break
+        if rows and ln.bbox[1] - rows[-1][0].bbox[1] > 24:
+            break                          # 与上一行间距过大：已经不是表体了
+        if rows and abs(ln.bbox[1] - rows[-1][0].bbox[1]) <= 2:
+            rows[-1].append(ln)
+        else:
+            rows.append([ln])
+    aligned = 0
+    for row in rows:
+        if len(row) < 3:
+            continue
+        if any(len(ln.text.strip()) > 24 for ln in row):
+            continue                      # 是句子不是表格标签
+        xs = sorted(ln.bbox[0] for ln in row)
+        gaps = [b - a for a, b in zip(xs, xs[1:])]
+        if gaps and min(gaps) > 12 and max(gaps) - min(gaps) <= 40:
+            aligned += 1
+    return aligned >= 2
+
+
 def _find_tables_params() -> set[str]:
     try:
         from pymupdf import table as _table

@@ -379,6 +379,8 @@ class NumberingCheck(Check):
         tables = {canonical_label(t.label): t for t in doc.tables}
         if not tables:
             return []
+        # 只有表注、没有表体的表（提示词示例框等）：表号确实出现过，不算「不存在」
+        caption_only = {canonical_label(label) for label in doc.caption_only_tables} - set(tables)
         supplement = _is_supplement_document(doc)
         findings: list[Finding] = []
         reported_missing: set[str] = set()
@@ -399,6 +401,8 @@ class NumberingCheck(Check):
                     continue          # “Table 14-25” 是表号区间（至少一个端点存在），不能把 “14-25” 当成单个表号
                 if _numbered_children(m.label, tables) or _implausible(m.label, tables):
                     continue          # 按章编号的“表 3”同理
+                if canonical_label(m.label) in caption_only:
+                    continue          # 只有表注没有表体的表：表号存在，不报“不存在”
                 if m.label in reported_missing:
                     continue
                 reported_missing.add(m.label)
