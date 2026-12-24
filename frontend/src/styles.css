@@ -160,13 +160,32 @@ button { cursor: pointer; }
 .finding-content { min-width: 0; display: grid; gap: 14px; }
 .detail, .page-pad, .panel { background: #fff; border: 1px solid var(--rule); border-radius: 8px; }
 .detail { padding: 16px 18px; }
-.detail-head { display: flex; gap: 6px; flex-wrap: wrap; }
+.detail-head { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.detail-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-left: auto; }
+.location-tag {
+  display: inline-block; padding: 2px 8px; border-radius: 4px; background: #e8eff6;
+  color: var(--primary); font-size: 12px; font-weight: 600;
+}
+.copy-button { padding: 3px 9px; font-size: 12px; }
+.copy-error { margin: 6px 0 0; font-size: 12px; }
 .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; color: #fff; font-size: 12px; }
 .tag.light { background: #eef1f4; color: var(--ink); }
 .detail h2 { font-size: 17px; margin: 10px 0 8px; }
 .detail blockquote { margin: 10px 0; padding: 8px 12px; background: var(--bg); border-left: 3px solid var(--rule); font-family: var(--serif); }
 .detail pre { white-space: pre-wrap; background: #f1f4f7; border-radius: 5px; padding: 9px 11px; font: inherit; font-size: 13px; }
 .evidence { margin: 6px 0; }
+.evidence-sections { display: grid; gap: 10px; margin-top: 12px; }
+.evidence-section { padding-top: 10px; border-top: 1px solid #eef1f4; }
+.evidence-section h3 { margin: 0 0 5px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.evidence-section p { margin: 4px 0; }
+.evidence-section blockquote { margin: 6px 0 8px; }
+.evidence-section pre { margin: 4px 0 0; }
+.evidence-item { margin: 6px 0; }
+.evidence-locate { font-size: 12px; margin-left: 2px; }
+.suggestion-section { margin: 0 -10px; padding: 10px; border-top: 0; border-radius: 5px; background: #f1f6fb; }
+.suggestion-section h3 { color: var(--primary); }
+.verdict-summary { display: grid; gap: 2px; }
+.verdict-summary span { color: var(--muted); font-size: 13px; }
 .verdict { margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--rule); }
 .verdict h3 { font-size: 14px; margin: 0 0 8px; }
 .verdict-item { margin: 5px 0; color: var(--muted); }

@@ -1,12 +1,13 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, subscribeEvents } from "../api";
 import type { BBox, CheckRun, Finding, ReviewDoc, ReviewResult, Status, Verdict } from "../types";
-import { DECISION_LABEL, SEVERITY_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
+import { DECISION_LABEL, STATUS_META, STATUS_ORDER, formatDate } from "../lib/status";
+import { findingLocationLabel } from "../lib/finding";
 import FigureWall from "../components/FigureWall";
+import FindingDetail from "../components/FindingDetail";
 import PageViewer from "../components/PageViewer";
 import type { ScrollTarget } from "../components/PdfViewer";
 import ReferencesTable from "../components/ReferencesTable";
-import VerdictForm from "../components/VerdictForm";
 
 // pdfjs 体积较大：只在打开“原文 PDF”标签时加载，首屏不再下载阅读器代码
 const PdfViewer = lazy(() => import("../components/PdfViewer"));
@@ -434,7 +435,8 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
                       </span>
                       <small>
                         {STATUS_META[finding.status].label}
-                        {finding.location ? ` · 第 ${finding.location.page} 页` : ""}
+                        {" · "}
+                        {findingLocationLabel(finding)}
                       </small>
                     </span>
                   </button>
@@ -447,6 +449,7 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
                     <FindingDetail
                       review={review}
                       finding={selected}
+                      checkName={review.checks.find((check) => check.check_id === selected.check_id)?.name}
                       onSaved={(revision, verdicts) => {
                         setReview((previous) => previous ? { ...previous, verdict_revision: revision, verdicts } : previous);
                       }}
@@ -536,52 +539,6 @@ export default function ReviewPage({ reviewId }: { reviewId: string }) {
         </>
       )}
     </main>
-  );
-}
-
-function FindingDetail({ review, finding, onSaved, onLocate }: {
-  review: ReviewResult;
-  finding: Finding;
-  onSaved: (revision: number, verdicts: Verdict[]) => void;
-  onLocate: (page: number, bbox?: BBox) => void;
-}) {
-  const meta = STATUS_META[finding.status];
-  return (
-    <article className="detail">
-      <div className="detail-head">
-        <span className="tag" style={{ background: meta.color }}>{meta.label}</span>
-        <span className="tag light">{SEVERITY_LABEL[finding.severity] ?? finding.severity}</span>
-        {isLlmInvalid(finding) && <span className="llm-badge">复核：可能误报</span>}
-        {finding.location && <span className="tag light">第 {finding.location.page} 页</span>}
-        {finding.location && (
-          <button
-            type="button"
-            className="link"
-            onClick={() => onLocate(finding.location!.page, finding.location!.bboxes[0])}
-          >
-            在 PDF 中定位
-          </button>
-        )}
-      </div>
-      <h2>{finding.title}</h2>
-      {finding.message && <p>{finding.message}</p>}
-      {finding.location?.quote && <blockquote>{finding.location.quote}</blockquote>}
-      {finding.computation && <pre>{finding.computation}</pre>}
-      {finding.evidence.map((evidence, index) => (
-        <p className="evidence" key={index}>
-          <span className="muted">{evidence.label}：</span>
-          {evidence.text}
-          {evidence.url && <a href={evidence.url} target="_blank" rel="noreferrer"> 查看记录</a>}
-        </p>
-      ))}
-      <VerdictForm
-        reviewId={review.review_id}
-        finding={finding}
-        revision={review.verdict_revision}
-        verdicts={review.verdicts}
-        onSaved={onSaved}
-      />
-    </article>
   );
 }
 

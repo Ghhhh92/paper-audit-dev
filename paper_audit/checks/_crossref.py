@@ -33,8 +33,9 @@ from urllib.parse import quote
 from ..parser import author_surname
 from ..parser.references import SURNAME_PARTICLES
 from ..sources.base import NOT_FOUND
-from ..sources.resolver import (arxiv_lookup, datacite_lookup, landing_lookup, search_books, search_extra,
-                                source_cache)
+from ..sources.direct import direct_url_lookup
+from ..sources.resolver import (arxiv_lookup, bib_to_crossref, datacite_lookup, landing_lookup,
+                                search_books, search_extra, source_cache)
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
 DOI_HANDLES = "https://doi.org/api/handles"
@@ -222,6 +223,23 @@ def _retry_after(resp) -> Optional[float]:
         return None
 
 
+def _arxiv_authors_in_raw(ref, record: dict[str, Any]) -> bool:
+    """原文明确写了 arXiv 编号时，若 arXiv 记录前几位作者姓氏都出现在引文原文里，确认同一篇。"""
+    raw_norm = _normalize(getattr(ref, "raw", "") or "")
+    authors = (record.get("author") or [])[:3]
+    families: list[str] = []
+    for author in authors:
+        family = author.get("family") or ""
+        if not family and author.get("name"):
+            family = str(author["name"]).split()[-1]
+        if family:
+            families.append(_normalize(str(family)))
+    if not families:
+        return False
+    hits = sum(1 for family in families if len(family) >= 3 and family in raw_norm)
+    return hits >= min(2, len(families))
+
+
 def _resolve(http, ref, adjudicator=None) -> Resolution:
     doi_record = None
     doi_not_found = doi_elsewhere = False
@@ -251,6 +269,9 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
             score = _score(ref, arxiv_record)
             if score >= REJECT_SCORE:
                 return Resolution("verified", record=arxiv_record, score=score)
+            # 题名解析失败（如把作者串当成题名）时，用 arXiv 记录的作者姓氏与原文互证
+            if _arxiv_authors_in_raw(ref, arxiv_record):
+                return Resolution("verified", record=arxiv_record, score=max(score, ACCEPT_SCORE))
 
     # 图书（中文图书/方志以及带 M/G/Z 类型标识的专著）在 Crossref 的覆盖率低，
     # 且 Crossref 限流不应阻止图书源补查。
@@ -272,6 +293,18 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
 
     candidates = _search(http, ref)
     if not candidates or candidates[0][0] < ACCEPT_SCORE:
+        # 参考文献自带 URL 时直接抓原文页面/PDF 比对题名；比查维普/360 快且准确
+        direct = direct_url_lookup(http, ref)
+        if direct:
+            title_score, direct_record = direct
+            record = bib_to_crossref(direct_record)
+            year_match = 1.0 if ref.year and _year(record) and ref.year == _year(record) else 0.0
+            score = round(0.9 * title_score + 0.1 * year_match, 3)
+            if score >= ACCEPT_SCORE:
+                return Resolution("verified", record=record, score=score,
+                                  doi_not_found=doi_not_found, doi_record=doi_record,
+                                  doi_points_elsewhere=bool(doi_record and doi_record is not record),
+                                  candidates=[(score, record)])
         extra = search_extra(http, ref, _score, ACCEPT_SCORE)
         if extra:
             candidates = _merge_candidates(ref, candidates, extra)
