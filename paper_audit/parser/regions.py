@@ -357,6 +357,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
         if region in ("references", "back"):
             if _is_references_heading(ln, flat, body_size):       # 学位论文：致谢之后才是参考文献
                 region, section, seen_references = "references", text, True
+                refs_sizes = []                                  # 新的一段参考文献可能有不同字号，不能沿用上一段的字号中位数
                 ln.kind, ln.section = "heading", text
                 continue
             label = REF_START_RE.match(text)
@@ -411,6 +412,7 @@ def mark_regions(lines: list[Line], body_size: float, page_heights: Optional[dic
             continue
         if _is_references_heading(ln, flat, body_size):
             region, section, seen_references = "references", text, True
+            refs_sizes = []                                      # 新的一段参考文献（如正文/附录各有一份）重置字号统计
             ln.kind, ln.section = "heading", text
             continue
         if region in ("body", "abstract") and _is_footnote(ln, body_size, page_heights):

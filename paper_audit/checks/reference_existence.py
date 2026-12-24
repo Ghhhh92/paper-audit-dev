@@ -46,9 +46,10 @@ from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
 from ..sources.resolver import BOOK_SOURCES
-from ._crossref import (_book_base_title, _has_cjk, _is_chinese_book, _normalize, _record_authors,
+from ._crossref import (Resolution, _book_base_title, _has_cjk, _is_chinese_book, _normalize, _record_authors,
                         _same_surname, _same_work, _title, _title_similarity, _titles, _year,
                         resolve, resolve_all, retraction_note, retry_stats_snapshot)
+from ..sources.direct import reference_title_key
 
 BOOK_SOURCE_LABELS = {"douban_books": "豆瓣读书", "google_books": "Google Books",
                       "open_library": "Open Library"}
@@ -102,6 +103,7 @@ class ReferenceExistenceCheck(Check):
         findings = []
         verified = to_verify = errors = uncovered = mismatched = retracted = 0
         reason_counts: dict[str, int] = {}
+        verified_by_title: dict[str, dict] = {}
         for ref in refs:
             if not _can_resolve(ref) or not _title_usable(ref):
                 uncovered += 1
@@ -130,8 +132,18 @@ class ReferenceExistenceCheck(Check):
                     message=mismatch.message, computation=mismatch.computation,
                     evidence=mismatch.evidence, ref_label=ref.label))
 
+            # 同一篇论文里重复出现的同一文献（编号重复/两段参考文献）：复用已核实记录
+            if (result.status in ("not_found", "weak_match") and not mismatch
+                    and not result.doi_not_found and result.record is None):
+                key = reference_title_key(ref.title)
+                if key and key in verified_by_title:
+                    result = Resolution(status="verified", record=verified_by_title[key], score=0.9)
+
             if result.status == "verified":
                 verified += 1
+                key = reference_title_key(ref.title)
+                if key and result.record:
+                    verified_by_title.setdefault(key, result.record)
                 if result.record and result.record.get("_source") in BOOK_SOURCES:
                     # 图书搜索页只能证明有同名/相关书目，不能确认具体版本、卷次或引文内容
                     source_label = BOOK_SOURCE_LABELS.get(result.record.get("_source"), "图书来源")

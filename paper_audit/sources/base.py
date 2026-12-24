@@ -155,8 +155,31 @@ class HttpClient:
     def post(self, url: str, *, json_body: Optional[dict] = None, headers: Optional[dict] = None,
              cache_key: Optional[str] = None, as_json: bool = True) -> Optional[Any]:
         """POST 请求（如博查 Web Search API）。缓存、限速和重试规则与 GET 一致。"""
-        return self._request("POST", url, json_body=json_body, headers=headers,
+        return self._request("POST", url, params=None, json_body=json_body, headers=headers,
                              cache_key=cache_key, as_json=as_json)
+
+    def fetch_document(self, url: str, *, headers: Optional[dict] = None):
+        """抓取网页/PDF 原始响应（用于核验参考文献自带的 URL）；404/410 返回 None。"""
+        host = urlparse(url).netloc
+        last_exc: Optional[Exception] = None
+        for attempt in range(MAX_RETRIES + 1):
+            if attempt:
+                time.sleep(min(8.0, 1.5 * (2 ** (attempt - 1))))
+            self._limiter(host).wait()
+            try:
+                resp = self.client.get(url, headers=headers)
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                continue
+            if resp.status_code in (404, 410):
+                return None
+            if resp.status_code in RETRY_STATUSES:
+                last_exc = SourceError(f"{host} 返回 {resp.status_code}")
+                continue
+            if resp.status_code >= 400:
+                raise SourceError(f"{host} 返回 {resp.status_code}")
+            return resp
+        raise SourceError(f"请求失败：{url}（{last_exc}）")
 
     def _request(self, method: str, url: str, *, params: Optional[dict] = None,
                  json_body: Optional[dict] = None, headers: Optional[dict] = None,
