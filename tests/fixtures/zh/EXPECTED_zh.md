@@ -24,7 +24,7 @@
 | 4 | 由82.1%提升至87.6%，相对提高了5.5% | 5.5 是百分点差，相对提高应为 6.70% | numeric_accuracy | relative_vs_pp_mixup | 确认问题 | T10 |
 | 5 | 共收集200张图像，其中120张用于训练，70张用于测试 | 120 + 70 ≠ 200 | numeric_accuracy | sum_mismatch | 疑似问题 | T10 |
 | 6 | 训练曲线见图3 | 只有图 1、图 2 | numbering | figure_number_missing | 确认问题 | 已实现 |
-| 7 | 图2(e)给出了混淆矩阵 | 图 2 只有 (a)–(d) | numbering | subfigure_missing | 确认问题 | 已实现 |
+| 7 | 图2(e)给出了混淆矩阵 | 图 2 只有 (a)–(d) | numbering | subfigure_missing | 提示 | 已实现 |
 | 8 | 损失函数见式(1)和式(2) | 只有公式 (1) | numbering | equation_number_missing | 确认问题 | 已实现 |
 | 9 | 表 2 | 正文从未提及 | numbering | table_not_mentioned | 提示 | 已实现 |
 | 10 | 表 2 合计行“异常”列 85 | 50 + 30 = 80 | numeric_accuracy | table_total_mismatch | 确认问题 | 已实现 |

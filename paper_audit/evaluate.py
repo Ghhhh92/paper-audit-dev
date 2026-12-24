@@ -4,12 +4,16 @@
     python -m paper_audit.evaluate 论文文件夹 --out 报告目录 [--online] [--workers 4]
 
 默认离线：不访问 Crossref、doi.org 或 AI 图像接口，只做解析和本地规则核查。
+
+语料目录里常有同一篇论文的历史副本（round5/、round6/ 等子目录），
+内容完全相同却会让统计口径翻倍。按文件内容 sha256 去重，默认只保留首次出现的那份。
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -26,6 +30,31 @@ SUMMARY_FIELDS = [
     "confirmed", "suspected", "to_verify", "advisory", "not_assessable", "enhancements",
     "error", "anomalies",
 ]
+
+
+def dedupe_by_content(paths: list[Path]) -> tuple[list[Path], list[Path]]:
+    """按文件内容 sha256 去重，返回 (保留的路径, 被跳过的重复路径)。
+
+    语料目录里同一篇论文常有多份历史副本（不同子目录、不同文件名），
+    内容却完全相同；不去重会让篇数和各项计数翻倍。
+    保留排序后首次出现的那份，其余跳过。内容相同即视为同一篇论文。
+    """
+    kept: list[Path] = []
+    skipped: list[Path] = []
+    seen: dict[str, Path] = {}
+    for path in sorted((Path(p) for p in paths), key=lambda p: str(p)):
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            # 读不出来的文件不参与去重，交给评测阶段记录错误
+            kept.append(path)
+            continue
+        if digest in seen:
+            skipped.append(path)
+        else:
+            seen[digest] = path
+            kept.append(path)
+    return kept, skipped
 
 
 def evaluate_paths(paths: list[Path], online: bool = False, workers: int = 1,
@@ -192,6 +221,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=1, help="并行进程数，默认 1")
     parser.add_argument("--cache", type=Path, help="解析结果缓存目录（默认不缓存）")
     parser.add_argument("--slow", type=float, default=30.0, help="超过这个秒数提示处理耗时过长，默认 30")
+    parser.add_argument("--keep-duplicates", action="store_true",
+                        help="不去重：同一篇论文的历史副本也各算一篇（默认按内容 sha256 去重）")
     args = parser.parse_args()
 
     if args.folder.is_dir():
@@ -200,6 +231,12 @@ def main() -> None:
         paths = [args.folder]
     if not paths:
         parser.error("没有找到 PDF 文件")
+
+    if not args.keep_duplicates:
+        paths, skipped = dedupe_by_content(paths)
+        if skipped:
+            print(f"按内容去重：跳过 {len(skipped)} 个重复文件"
+                  f"（例如 {skipped[0].name} 与另一份内容相同）")
 
     started = time.perf_counter()
     if args.workers <= 1:

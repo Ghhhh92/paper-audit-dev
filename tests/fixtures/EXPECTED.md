@@ -10,7 +10,7 @@
 | 4 | from 82.1% to 87.6%, a relative improvement of 5.5% | 5.5 是百分点差，相对提高应为 6.70% | numeric_accuracy | relative_vs_pp_mixup | 确认问题 | 已实现 |
 | 5 | A total of 200 images …, of which 120 … and 70 … | 120 + 70 = 190 ≠ 200 | numeric_accuracy | sum_mismatch | 疑似问题 | 已实现 |
 | 6 | Training curves are given in Fig. 3 | 论文只有图 1、图 2 | numbering | figure_number_missing | 确认问题 | 已实现 |
-| 7 | Fig. 2e shows the confusion matrix | 图 2 只有子图 (a)–(d) | numbering | subfigure_missing | 确认问题 | 已实现 |
+| 7 | Fig. 2e shows the confusion matrix | 图 2 只有子图 (a)–(d) | numbering | subfigure_missing | 提示 | 已实现 |
 | 8 | The loss follows Eq. (1) and Eq. (2) | 只有公式 (1) | numbering | equation_number_missing | 确认问题 | 已实现 |
 | 9 | 表 2 | 正文从未提及 | numbering | table_not_mentioned | 提示 | 已实现 |
 | 10 | 表 2 Total 行 Abnormal 列 85 | 50 + 30 = 80 | numeric_accuracy | table_total_mismatch | 确认问题 | 已实现 |
@@ -19,6 +19,9 @@
 | 13 | 图 1 显微照片 | 适用 AI 生成检测（测试中模拟接口返回 0.95） | ai_image | ai_generated_suspected | 疑似问题 | 已实现 |
 | 14 | 摘要、结论：accuracy of 85.3% on CellBench | 表 1 中 Ours / CellBench 为 84.27 | result_consistency | text_table_mismatch | 疑似问题 | 已实现 |
 | 15 | outperforming all baselines on every dataset | BloodCell 上 ViT 92.0 > Ours 91.2 | result_consistency | superlative_contradicted | 疑似问题 | 已实现 |
+
+第 7 条判为“提示”而非“确认问题”：子图标签常常只印在子图图像上、没被文字层识别，
+按“宁可漏报、不可误报”的原则降级，由人工核对原图（见 `checks/numbering.py` 中 `subfigure_missing` 的判定）。
 
 不应报告的正确写法（用来检查误报）：
 

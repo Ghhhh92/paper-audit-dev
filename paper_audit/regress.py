@@ -19,6 +19,7 @@ from typing import Any
 from . import config
 from .cache import parse_cached
 from .checks import Services
+from .evaluate import dedupe_by_content
 from .parser import parse_pdf
 from .review import run_checks
 
@@ -128,12 +129,17 @@ def _total_seconds(snap: dict[str, dict[str, Any]]) -> float:
 
 
 def _expand(inputs: list[Path]) -> list[Path]:
-    """输入可以是文件夹（递归查找 PDF）或单个文件。"""
+    """输入可以是文件夹（递归查找 PDF）或单个文件。
+
+    同一篇论文的历史副本（不同子目录、内容完全相同）按内容 sha256 去重，
+    否则快照以文件名为键，重名文件会互相覆盖、或者同一篇被统计两次。
+    """
     files: list[Path] = []
     for item in inputs:
         item = Path(item)
         files.extend(sorted(item.rglob("*.pdf")) if item.is_dir() else [item])
-    return files
+    kept, _ = dedupe_by_content(files)
+    return kept
 
 
 def main() -> None:
