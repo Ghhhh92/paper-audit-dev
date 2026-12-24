@@ -16,9 +16,10 @@
 from .pipeline import locate_text, parse_pdf
 
 # 解析器版本：解析规则改动后加一。缓存的解析结果（任务 T17）按这个版本失效
-PARSER_VERSION = "29"
+PARSER_VERSION = "71"
 from .references import author_surname, parse_reference
 from .text import canonical_label, expand_citation, looks_like_prose
 
 __all__ = ["PARSER_VERSION", "parse_pdf", "locate_text", "parse_reference", "author_surname", "canonical_label",
            "expand_citation", "looks_like_prose"]
+

@@ -17,7 +17,7 @@ import re
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import pymupdf
 
@@ -69,8 +69,19 @@ class _Row:
 # 入口
 # ---------------------------------------------------------------------------
 
+def _report(progress: Optional[Callable[[str, str, float], None]],
+            stage: str, message: str, fraction: float) -> None:
+    if progress is None:
+        return
+    try:
+        progress(stage, message, max(0.0, min(1.0, fraction)))
+    except Exception:
+        pass
+
+
 def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list]] = None,
-                  ocr: bool = True, tessdata: str = "") -> list[Page]:
+                  ocr: bool = True, tessdata: str = "",
+                  progress: Optional[Callable[[str, str, float], None]] = None) -> list[Page]:
     """读出所有页面的视觉行（按阅读顺序），去掉页眉页脚，并分好段落。
 
     dense_drawings：传入一个字典时，矢量图形特别多的页（见 DENSE_DRAWINGS）的图形列表会存进去
@@ -78,10 +89,29 @@ def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list
 
     ocr：只对“原生文字很少且图片覆盖过半”的扫描页尝试 Tesseract，不会每页都跑。
     tessdata：Tesseract 语言包目录；为空时使用系统默认目录。
+    progress：可选的进度回调，按实际读到的页和 OCR 调用报告当前动作。
     """
     pages = [Page(number=i + 1, width=pg.rect.width, height=pg.rect.height) for i, pg in enumerate(pdf)]
-    page_dicts, read_statuses, scanned_flags = (zip(*[_page_dict(pg, ocr, tessdata) for pg in pdf])
-                                                 if pdf.page_count else ([], [], []))
+    total = pdf.page_count
+    page_dicts: list[dict] = []
+    read_statuses: list[str] = []
+    scanned_flags: list[bool] = []
+    for index, pg in enumerate(pdf, start=1):
+        denominator = max(total, 1)
+        _report(progress, "pymupdf_page", f"PyMuPDF 读取第 {index}/{total} 页中",
+                (index - 1) / denominator * 0.55)
+
+        def on_ocr(index: int = index, total: int = total, denominator: int = denominator) -> None:
+            _report(progress, "ocr", f"OCR 调用中（第 {index}/{total} 页）",
+                    (index - 0.5) / denominator * 0.55)
+
+        page_dict, read_status, page_scanned = _page_dict(pg, ocr, tessdata, on_ocr=on_ocr)
+        page_dicts.append(page_dict)
+        read_statuses.append(read_status)
+        scanned_flags.append(page_scanned)
+        _report(progress, "pymupdf_page", f"PyMuPDF 已读取第 {index}/{total} 页",
+                index / denominator * 0.55)
+    page_dicts, read_statuses, scanned_flags = page_dicts, read_statuses, scanned_flags
     gutters = _line_number_spans(list(page_dicts))
     all_rows = [_merge_rows(_fragments(pg, d, drop), pg.rect.width) for pg, d, drop in zip(pdf, page_dicts, gutters)]
     _drop_running_lines(all_rows, [p.height for p in pages])
@@ -101,7 +131,8 @@ def read_document(pdf: pymupdf.Document, dense_drawings: Optional[dict[int, list
     return pages
 
 
-def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str) -> tuple[dict, str, bool]:
+def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str,
+               on_ocr: Optional[Callable[[], None]] = None) -> tuple[dict, str, bool]:
     """返回这一页的文字 dict、读取状态和扫描标记；扫描页才尝试 OCR。"""
     data = pg.get_text("dict")
     image_infos = _image_infos(pg)
@@ -119,6 +150,8 @@ def _page_dict(pg: pymupdf.Page, ocr: bool, tessdata: str) -> tuple[dict, str, b
         kwargs = {"language": "chi_sim+eng", "dpi": 200, "full": True}
         if tessdata:
             kwargs["tessdata"] = tessdata
+        if on_ocr is not None:
+            on_ocr()             # 真正要调用 OCR 的页才报告“OCR 调用中”
         textpage = pg.get_textpage_ocr(**kwargs)
         ocr_data = pg.get_text("dict", textpage=textpage)
         ocr_chars = sum(len(span.get("text", "")) for block in ocr_data.get("blocks", [])
@@ -448,10 +481,21 @@ def _belongs_to(frag: _Frag, row: _Row, gutters: list[float] | float) -> bool:
         right_text = frag.text if frag.bbox[0] >= rb[2] else min(row.frags, key=lambda f: f.bbox[0]).text
         if _CAPTION_START_RE.match(right_text):
             return False
+    if len(frag.text.strip()) > 25 and len(main.text.strip()) > 25:
+        # 两行很长的独立文字（行距很紧导致外框上下重叠）不能并成一行；
+        # 上标/下标只会是短碎片，不受影响
+        f_center = (frag.bbox[1] + frag.bbox[3]) / 2
+        m_center = (rb[1] + rb[3]) / 2
+        h = min(max(frag.height, 1), max(rb[3] - rb[1], 1))
+        if abs(f_center - m_center) > 0.35 * h:
+            return False
     if _overlap_ratio(frag.bbox, rb) >= 0.5:
         return True
     # 上标、下标：字号明显小，中心落在本行高度范围内（向上放宽）
+    # 但整行长文字（如紧挨标题的下一行小字号参考文献）不是上标/下标
     if frag.size <= 0.8 * main.size:
+        if len(frag.text.strip()) > 20:
+            return False
         center = (frag.bbox[1] + frag.bbox[3]) / 2
         h = rb[3] - rb[1]
         return rb[1] - 0.4 * h <= center <= rb[3] + 0.2 * h

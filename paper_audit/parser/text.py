@@ -76,11 +76,12 @@ MATH_WORDS = {"exp", "log", "sin", "cos", "tan", "max", "min", "arg", "softmax",
 
 
 def looks_like_prose(text: str) -> bool:
-    """英文：至少两个小写单词（排除 exp、log 等函数名）。
+    """英文/拉丁/西里尔文等有大小写的语言：至少两个小写单词（排除 exp、log 等函数名）。
     中文：含中文句内标点（，。；：！？、），或有连续 12 个以上汉字。
     中文表格行（如 “训练 70 50”）没有标点、词很短，因此不算正文。
     """
-    words = [w for w in re.findall(r"\b[a-z]{3,}\b", text) if w not in MATH_WORDS]
+    words = [w for w in re.findall(r"\b[^\W\d_]+\b", text)
+             if len(w) >= 3 and w.islower() and w not in MATH_WORDS]
     if len(words) >= 2:
         return True
     if len(CJK_RE.findall(text)) >= 4 and _CJK_SENTENCE_PUNCT_RE.search(text):
@@ -96,7 +97,7 @@ def looks_like_prose(text: str) -> bool:
 ABBREVIATIONS = {"fig", "figs", "eq", "eqs", "al", "e.g", "i.e", "vs", "no", "tab", "sec", "ref", "refs", "cf",
                  "proc", "vol", "pp", "approx", "resp"}
 
-_SENTENCE_END_RE = re.compile(r"[.!?](?=\s+[A-Z0-9\[(“\"])|[。！？．]")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s+(?:[A-ZА-ЯЁÀ-ÖØ-Þ0-9\[(“\"]))|[。！？．]")
 
 
 def split_sentences(text: str) -> list[tuple[int, int]]:

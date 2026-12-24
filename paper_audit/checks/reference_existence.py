@@ -4,8 +4,10 @@
 DOI 在 doi.org 有效但不是 Crossref/DataCite 登记的（中文期刊常见）时，继续抓 DOI 落地页上的
 标准元数据（citation_* 标签或中文 DOI 多重解析页字段）来比对题名、作者和年份，可在 citation_metadata 中继续比对。
 Crossref 题名检索没有可靠匹配时，可按 PA_EXTRA_SOURCES 查询 OpenAlex、Semantic Scholar、arXiv、DBLP
-（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban 时
-额外用豆瓣读书补查中文专著、方志；只确认书目存在，不核对具体版本、卷期、页码或引文内容。
+（默认关闭）；配置 PA_SERPAPI_KEY 后还会用 Google Scholar 补查中文文献。PA_EXTRA_SOURCES=douban /
+google_books / open_library 时额外用豆瓣读书、Google Books、Open Library 补查图书（只确认书目存在）；
+PA_EXTRA_SOURCES=web_search / web_cn / bocha 时再用维普、360 搜索网页或博查 Web Search API 补查
+中文期刊（只确认题名+作者/期刊同时出现，不核对卷期页码）。
 查不到可靠记录的标为“待核实”，不判定为编造，并附万方/必应网页/知网/Google Scholar/百度学术/豆瓣读书的人工核验链接。
 “待核实”项会带 `details.fabrication_risk`（high / medium / low）帮助人工排优先级：DOI 查不到、
 原文残留大模型对话文字、或英文期刊格式但 Crossref 无相近记录为 high；图书、报告、中文文献等
@@ -24,7 +26,7 @@ DOI 在 doi.org 也查不到时，无论中英文都标“待核实”：这是�
     doi_mismatch                确认/疑似   重要      DOI 指向了另一篇文献（题名、作者都对不上）
     doi_not_found               待核实      重要      DOI 在 Crossref 和 doi.org 都查不到，但文献本身已核实存在
     not_found / weak_match      待核实      重要/一般  题名检索没有可靠匹配
-    book_record_found           提示        信息      豆瓣找到书目，仅确认可能存在，版本仍需人工核对
+    book_record_found           提示        信息      图书源找到书目，仅确认可能存在，版本仍需人工核对
     reference_parse_incomplete  无法评估    信息      文献字段解析不完整（《》有书名时仍尝试图书补查）
     cjk_not_supported           无法评估    信息      中文文献，Crossref 覆盖不到
     type_not_supported          无法评估    信息      专著、学位论文等 Crossref 收录很少的类型
@@ -43,9 +45,13 @@ from difflib import SequenceMatcher
 from urllib.parse import quote
 
 from ..models import Evidence, Severity, Status
+from ..sources.resolver import BOOK_SOURCES
 from ._crossref import (_book_base_title, _has_cjk, _is_chinese_book, _normalize, _record_authors,
                         _same_surname, _same_work, _title, _title_similarity, _titles, _year,
-                        resolve, resolve_all, retraction_note)
+                        resolve, resolve_all, retraction_note, retry_stats_snapshot)
+
+BOOK_SOURCE_LABELS = {"douban_books": "豆瓣读书", "google_books": "Google Books",
+                      "open_library": "Open Library"}
 
 # Crossref 主要收录期刊论文、会议论文和部分图书；以下 GB/T 7714 类型查不到很正常
 UNCOVERED_TYPES = {"M": "专著", "D": "学位论文", "R": "报告", "S": "标准", "P": "专利", "N": "报纸",
@@ -80,7 +86,7 @@ class ReferenceExistenceCheck(Check):
     name = "参考文献真实性"
     description = "按 DOI 或题名、作者核实文献是否存在，并检查 DOI 是否指向另一篇文献。"
     order = 10
-    default_config = {"workers": 4, "check_retraction": True}
+    default_config = {"workers": 2, "check_retraction": True}
 
     def run(self, ctx: CheckContext) -> CheckOutcome:
         refs = ctx.doc.references
@@ -90,13 +96,16 @@ class ReferenceExistenceCheck(Check):
             return self.not_assessable("offline", "离线模式，未核验参考文献")
         adjudicator = getattr(ctx.services.llm, "adjudicate_reference", None)
         resolvable = [ref for ref in refs if _can_resolve(ref)]
-        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 4), adjudicator=adjudicator)
+        retry_before = retry_stats_snapshot()
+        resolve_all(ctx.services.http, resolvable, workers=ctx.cfg("workers", 2), adjudicator=adjudicator)
 
         findings = []
         verified = to_verify = errors = uncovered = mismatched = retracted = 0
+        reason_counts: dict[str, int] = {}
         for ref in refs:
             if not _can_resolve(ref) or not _title_usable(ref):
                 uncovered += 1
+                reason_counts["reference_parse_incomplete"] = reason_counts.get("reference_parse_incomplete", 0) + 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "reference_parse_incomplete",
                     f"参考文献 [{ref.label}] 解析不完整，无法自动核验",
@@ -113,6 +122,7 @@ class ReferenceExistenceCheck(Check):
             mismatch = _doi_mismatch(ref, result)
             if mismatch:
                 mismatched += 1
+                reason_counts["doi_mismatch"] = reason_counts.get("doi_mismatch", 0) + 1
                 findings.append(self.finding(
                     mismatch.status, "doi_mismatch",
                     f"参考文献 [{ref.label}] 的 DOI 指向了另一篇文献",
@@ -122,20 +132,22 @@ class ReferenceExistenceCheck(Check):
 
             if result.status == "verified":
                 verified += 1
-                if result.record and result.record.get("_source") == "douban_books":
-                    # 豆瓣搜索页只能证明有同名/相关书目，不能确认具体版本、卷次或引文内容
+                if result.record and result.record.get("_source") in BOOK_SOURCES:
+                    # 图书搜索页只能证明有同名/相关书目，不能确认具体版本、卷次或引文内容
+                    source_label = BOOK_SOURCE_LABELS.get(result.record.get("_source"), "图书来源")
                     findings.append(self.finding(
                         Status.ADVISORY, "book_record_found", f"参考文献 [{ref.label}] 找到书目记录",
                         severity=Severity.INFO, location=ref.location,
-                        message="已在豆瓣读书找到高度匹配的书目记录，仅说明该书可能存在；"
+                        message=f"已在{source_label}找到高度匹配的书目记录，仅说明该书可能存在；"
                                 "搜索页不能确认本条引用的具体版本、卷次、页码或观点，请结合版权页与原文核对。",
-                        evidence=[Evidence(label="豆瓣读书书目", text=_record_title(result.record),
+                        evidence=[Evidence(label=f"{source_label}书目", text=_record_title(result.record),
                                            url=_record_url(result.record))],
                         ref_label=ref.label,
                         details={"existence_verified": True, "metadata_available": False}))
                 # 文献本身已核实存在，但 DOI 无法解析：这是可以确定的异常，之前被 verified 分支吞掉
                 if result.doi_not_found and ref.doi:
                     to_verify += 1
+                    reason_counts["doi_not_found"] = reason_counts.get("doi_not_found", 0) + 1
                     findings.append(self.finding(
                         Status.TO_VERIFY, "doi_not_found", f"参考文献 [{ref.label}] 的 DOI 无法解析",
                         severity=Severity.MAJOR, location=ref.location,
@@ -147,6 +159,7 @@ class ReferenceExistenceCheck(Check):
                 note = retraction_note(result.record) if ctx.cfg("check_retraction", True) else ""
                 if note:
                     retracted += 1
+                    reason_counts["cited_work_retracted"] = reason_counts.get("cited_work_retracted", 0) + 1
                     findings.append(self.finding(
                         Status.ADVISORY, "cited_work_retracted", f"参考文献 [{ref.label}] 已被撤稿",
                         severity=Severity.MAJOR, location=ref.location,
@@ -157,6 +170,7 @@ class ReferenceExistenceCheck(Check):
                 continue
             if result.status == "doi_registered":
                 uncovered += 1
+                reason_counts["doi_not_in_crossref"] = reason_counts.get("doi_not_in_crossref", 0) + 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "doi_not_in_crossref", f"参考文献 [{ref.label}] 的 DOI 有效，但无法自动比对",
                     severity=Severity.INFO, location=ref.location,
@@ -168,17 +182,21 @@ class ReferenceExistenceCheck(Check):
             if not result.doi_not_found and result.status != "error" and _uncovered_reason(ref):
                 uncovered += 1
                 reason_code, reason_message = _uncovered_reason(ref)  # type: ignore[misc]
-                if result.candidates and any(r.get("_source") == "douban_books"
+                reason_counts[reason_code] = reason_counts.get(reason_code, 0) + 1
+                kind = _reference_kind(ref)
+                if result.candidates and any(r.get("_source") in BOOK_SOURCES
                                              for _, r in result.candidates):
-                    reason_message += " 豆瓣读书未返回同时满足书名与作者/年份条件的可靠匹配，" \
+                    reason_message += " 图书来源未返回同时满足书名与作者/年份条件的可靠匹配，" \
                                       "这不代表文献不存在。"
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, reason_code, f"参考文献 [{ref.label}] 无法自动核验",
                     severity=Severity.INFO, location=ref.location, message=reason_message,
-                    evidence=_search_links(ref), ref_label=ref.label))
+                    evidence=_search_links(ref), ref_label=ref.label,
+                    details={"reference_kind": kind} if kind else None))
                 continue
             if result.status == "error":
                 errors += 1
+                reason_counts["source_error"] = reason_counts.get("source_error", 0) + 1
                 findings.append(self.finding(
                     Status.NOT_ASSESSABLE, "source_error", f"参考文献 [{ref.label}] 自动查询失败",
                     severity=Severity.INFO, location=ref.location,
@@ -195,6 +213,7 @@ class ReferenceExistenceCheck(Check):
                 reason = "weak_match"
             else:
                 reason = "not_found"
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
             severity = Severity.MAJOR if reason in ("doi_not_found", "not_found") else Severity.MINOR
             message = "未在 Crossref 等外部数据库中找到可靠记录，不等于文献不存在，请人工核对。"
             if result.doi_not_found and ref.doi:
@@ -222,12 +241,30 @@ class ReferenceExistenceCheck(Check):
                 details={"fabrication_risk": risk, "fabrication_signals": signals},
             ))
 
+        retry_after = retry_stats_snapshot()
+        retry_counts = {key: retry_after.get(key, 0) - retry_before.get(key, 0)
+                        for key in ("retry_count", "retry_success", "retry_exhausted")}
+        details = {
+            "total_references": len(refs),
+            "verified": verified,
+            "to_verify": to_verify,
+            "not_assessable": uncovered,
+            "doi_mismatch": mismatched,
+            "retracted": retracted,
+            "source_error": errors,
+            "not_assessable_total": uncovered + errors,
+            "reason_counts": reason_counts,
+            "retry_count": retry_counts["retry_count"],
+            "retry_success": retry_counts["retry_success"],
+            "retry_exhausted": retry_counts["retry_exhausted"],
+        }
         summary = (f"核验了 {len(refs)} 条参考文献：已核实 {verified} 条，待核实 {to_verify} 条"
                    + (f"，DOI 指向其他文献 {mismatched} 条" if mismatched else "")
                    + (f"，已撤稿 {retracted} 条" if retracted else "")
                    + (f"，无法自动核验 {uncovered} 条" if uncovered else "")
-                   + (f"，查询失败 {errors} 条" if errors else "") + "。")
-        return CheckOutcome(findings=findings, summary=summary)
+                   + (f"，查询失败 {errors} 条" if errors else "")
+                   + (f"，重试 {retry_counts['retry_count']} 次" if retry_counts["retry_count"] else "") + "。")
+        return CheckOutcome(findings=findings, summary=summary, details=details)
 
 
 class _DoiMismatch:
@@ -246,12 +283,18 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     返回 None 表示不报：DOI 记录与文中题名相符、中英文无法比较、或版本歧义。
     """
     record = result.doi_record
-    if not record or not ref.title:
+    if not record or not ref.title or not _title_sufficient(ref):
         return None
 
     record_titles = [t for t in _titles(record) if t]
     if not record_titles:
         return None                                  # 条件 1：DOI 记录没有题名，无法判断
+
+    # 第 0 层保护：解析器常把会议论文集/出版社/期刊容器名误当题名（“Proceedings of the IEEE
+    # conference ...”“2019 scientific meeting ... (IEEE), pp. 1–5”），此时 DOI 记录题名对不上
+    # 是抽取错位而不是 DOI 错误，不能报张冠李戴。
+    if _looks_like_container_title(ref.title):
+        return None
 
     # 第 1 层保护：中英文题名无法直接比较。
     # 中文文献的 Crossref 记录常常只有英文题名，_title_similarity 会得到接近 0 的值，
@@ -291,7 +334,9 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
     # 第 2 层：四个条件全满足才给确认问题，否则一律疑似。
     # 条件 4 只看第一作者：预印本转正式发表时作者相同、年份差 > 1 很常见，
     # 用年份判会把 arXiv 论文误报成确认问题。
-    located_elsewhere = bool(result.record and result.record is not record)
+    # 同时要求按题名检索到的 result.record 与 ref 的题名强匹配，避免拿弱候选当“另一篇”。
+    located_elsewhere = bool(result.record and result.record is not record
+                             and _record_matches_ref(ref, result.record))
     if located_elsewhere and author_differs:
         status = Status.CONFIRMED
         message = ("文中所写的 DOI 指向了另一篇文献：题名和第一作者都对不上，"
@@ -309,6 +354,42 @@ def _doi_mismatch(ref, result) -> _DoiMismatch | None:
         # 年份差只作为辅助证据写进计算过程，不参与 confirmed 判定
         parts.append(f"年份：文中 {ref.year}，DOI 记录 {rec_year}（仅作参考：预印本转正式发表时年份常不同）")
     return _DoiMismatch(status, message, "\n".join(parts), evidence)
+
+
+def _looks_like_container_title(title: str) -> bool:
+    """题名实际是会议、出版社、丛书等容器名而非论文题名。"""
+    text = re.sub(r"\s+", " ", (title or "").strip(" .;,"))
+    if not text:
+        return False
+    if re.search(r"(?:^|\s)(?:pp\.?|pages?)\s*\d+\s*[-–—]\s*\d+", text, re.I):
+        return True
+    return bool(re.search(
+        r"\b(?:proceedings|conference|symposium|workshop|scientific\s+meeting|congress|"
+        r"lecture\s+notes|verlag|publishing|publishers?|university\s+press|"
+        r"springer|elsevier|wiley|ieee\s+press)\b", text, re.I)) and len(text.split()) <= 14
+
+
+def _title_sufficient(ref) -> bool:
+    """题名足以判断 DOI 张冠李戴：排除只解析到期刊名、缩写或过短的题名。"""
+    title = re.sub(r"\s+", " ", (getattr(ref, "title", "") or "").strip(" .;,"))
+    if not title:
+        return False
+    if _has_cjk(title):
+        return len(re.findall(r"[\u4e00-\u9fff]", title)) >= 4
+    if len(re.findall(r"[A-Za-z]{2,}", title)) < 3:
+        return False
+    if len(title) < 10 or re.fullmatch(r"[A-Z][A-Za-z.\s]{0,30}", title) and len(title.split()) <= 3:
+        return False
+    return True
+
+
+def _record_matches_ref(ref, record) -> bool:
+    title = max((_title_similarity(ref.title, t) for t in _titles(record) if t), default=0.0)
+    if title >= 0.9 or _same_work(ref, record):
+        return True
+    ref_doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", (ref.doi or "").strip().lower())
+    rec_doi = str(record.get("DOI") or "").strip().lower()
+    return bool(ref_doi and rec_doi and ref_doi == rec_doi)
 
 
 def _journal_like(ref) -> bool:
@@ -387,12 +468,45 @@ def _can_resolve(ref) -> bool:
     return bool((ref.title or "").strip())
 
 
+def _reference_kind(ref) -> str:
+    """把覆盖不到的中文文献再分成学位论文/图书/会议/网页，便于给出更准确的提示。"""
+    raw = f"{getattr(ref, 'raw', '') or ''} {getattr(ref, 'title', '') or ''}"
+    venue = getattr(ref, "venue", "") or ""
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type == "D" or re.search(
+            r"硕士|博士|学位论文|dissertation|doctoral\s+thesis|master['’]?s\s+thesis|ph\.?d\.?\s+(?:thesis|dissertation)",
+            raw, re.I):
+        return "thesis"
+    if doc_type == "C" or re.search(r"会议|conference|symposium|workshop|文摘选集|会刊", raw, re.I):
+        return "conference"
+    if re.search(r"取自\s*https?://|新华网|人民网|光明网|中国新闻网|央视网|新浪网|搜狐网|网易网", raw, re.I):
+        return "news"
+    if doc_type in ("M", "G", "Z", "R") or "出版社" in (raw + venue) or re.search(
+            r"\b(?:University Press|Press|Publishing|Publishers|Books)\b|\(pp\.", raw + venue, re.I):
+        return "book"
+    return ""
+
+
 def _uncovered_reason(ref) -> tuple[str, str] | None:
     """Crossref 覆盖不到这条文献的原因：(原因代码, 说明)；能覆盖时返回 None。"""
     query_title = _book_base_title(ref.raw or "") or ref.title
-    if _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1]):
-        return ("cjk_not_supported", "中文文献大多没有在 Crossref 登记，系统暂时无法自动核验。"
-                "这不代表文献有问题，请在中国知网、万方等数据库核对。")
+    has_cjk = _has_cjk(query_title) or any(_has_cjk(a) for a in ref.authors[:1])
+    kind = _reference_kind(ref)
+    kind_messages = {
+        "thesis": "该文献是学位论文，期刊数据库和 Crossref 通常不收录学位论文，系统无法自动核验；"
+                  "请到知网/万方学位论文库或学校图书馆人工核对。",
+        "book": "该文献是图书/专著（含章节），期刊数据库覆盖有限，系统无法自动核验；"
+                "请结合豆瓣读书、图书馆目录或出版社页面人工核对。",
+        "conference": "该文献是会议论文/会议文摘，公开期刊库检索不稳定，系统无法自动核验；"
+                      "请到会议论文集或万方/知网人工核对。",
+        "news": "该文献是新闻/网页来源，不属于学术期刊数据库核验范围；"
+                "请直接打开原文链接核对。",
+    }
+    if kind:
+        return ("cjk_not_supported" if has_cjk else "type_not_supported", kind_messages[kind])
+    if has_cjk:
+        return ("cjk_not_supported", "中文期刊文献在 Crossref/维普未找到可靠记录，系统暂时无法自动核验。"
+                "这不代表文献有问题，请点击下方链接到知网、万方等数据库核对。")
     if ref.doc_type in UNCOVERED_TYPES:
         kind = UNCOVERED_TYPES[ref.doc_type]
         return ("type_not_supported", f"该文献是{kind}，Crossref 对这类文献收录很少，系统无法自动核验，请人工核对。")

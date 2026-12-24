@@ -20,19 +20,23 @@
 - 统计检验量（χ²值、t/F/Z/r 值、P 值、显著性水平、DOI/URL 等）不拿去和表格结果比较；正文百分比与“人数”类整数单元格不比较；
 - 正文没点名列名时，只对唯一的 Frequency/Percentage/Percentage (%) 类比例列做保守隐式匹配，且排除 One/Two 等级行、Yes/No 真假行、范围/极值句、交互项/亚组/近似值句；
 - “57.2% of the total effect” 这类分母说法不把 “Total effect” 当方法行；“compared with B” 里的 B 不归属前面的数值，“X% in B” 则归属 B；
-- 句子内提到图（Fig/Figure）时即使上一句提过表格也不比对；解析合并进来的脚注/下一句按句界切开，不把脚注里的方法名套到前一句的数值上。
+- 句子内提到图（Fig/Figure）时即使上一句提过表格也不比对；解析合并进来的脚注/下一句按句界切开，不把脚注里的方法名套到前一句的数值上；
+- 无论有没有表格，都从摘要、结果、结论、正文中抽取带明确指标（含缩略词/指标短语）的百分比与小数，按指标、分组、时间点对齐做跨章节比较；统计量、差值、区间、近似值、表格/非结果条件跳过并分类计数；
+- 覆盖统计写入 summary 与 details（抽取声明数、对齐组数、比较对数、各章节声明数、跳过原因分布、来源），没有可比对数值时也明确输出原因，不再按“没有识别到结果表格”静默跳过。
 """
 
 from __future__ import annotations
 
 import re
 from decimal import Decimal
+from difflib import SequenceMatcher
 
 from ..models import Evidence, Location, Severity, Status
 from ..parser import locate_text
 from .. import config
 from ..parser.text import canonical_label
 from ._numbers import to_decimal, within_rounding
+from ._result_claims import compare_text_claims
 from ._vocab import load_vocabulary
 from .base import Check, CheckContext, CheckOutcome, register
 
@@ -110,6 +114,14 @@ DIAGNOSTIC_METRIC_RE = re.compile(
 # 带符号的正负值、“2-3%”这类区间、以及 “adds 3%” 这类增量，不是表格里的结果
 SIGN_BEFORE_RE = re.compile(r"[+＋±]\s*$")
 RANGE_BEFORE_RE = re.compile(r"\d\s*[-–—]\s*$")
+RANGE_AFTER_RE = re.compile(r"^\s*[-–—~～]\s*\d")
+CHANGE_FROM_BASELINE_RE = re.compile(
+    r"\b(?:decreased|increased|improved|reduced|declined|changed?|change)\b[^.;]{0,100}"
+    r"\b(?:from\s+baseline|baseline\s+to)\b[^.;]{0,100}$", re.I)
+INTERACTION_HEADER_RE = re.compile(r"\binteraction(?:\s+term)?s?\b|交互(?:作用|项)?", re.I)
+TIME_INDEX_HEADER_RE = re.compile(
+    r"^(?:months?|weeks?|years?|time(?:\s*point)?|visit|follow[- ]?up|duration|"
+    r"id|no\.?|number|n|序号|时间|月份|周|年|随访|时间点)$", re.I)
 INCREMENT_BEFORE_RE = re.compile(
     r"\b(?:adds?|added|contribut(?:es|ed)|boosts?|boosting|gains?|yields?)\s*$", re.I)
 # 表头像是百分比/比率指标时才允许与整数单元格（如 Accuracy 列写 “85”）比较
@@ -158,14 +170,88 @@ class ResultConsistencyCheck(Check):
     def run(self, ctx: CheckContext) -> CheckOutcome:
         doc = ctx.doc
         tables = [t for t in doc.tables if t.rows and len(t.rows) >= 2 and t.confidence >= 0.6]
+        text_pairs, cov = compare_text_claims(doc.sentences)
+        text_findings = self._text_claim_findings(doc, text_pairs)
+        sources = ["文本"] + (["表格"] if tables else [])
+        details = {
+            "declared_claims": cov.declared,
+            "aligned_groups": cov.groups,
+            "comparable_pairs": cov.pairs,
+            "by_bucket": dict(cov.by_bucket),
+            "skip_reasons": dict(cov.skipped),
+            "sources": sources,
+            "text_findings": len(text_findings),
+        }
         if not tables:
-            return self.not_applicable("没有识别到结果表格")
+            if cov.declared == 0:
+                details["table_claims"] = 0
+                return CheckOutcome(
+                    findings=[],
+                    summary=f"未抽到可比对的结果数值；{cov.summary()}来源：文本。",
+                    details=details,
+                )
+            details["table_claims"] = 0
+            summary = f"{cov.summary()}发现 {len(text_findings)} 处文本结果不一致；来源：文本。"
+            return CheckOutcome(findings=text_findings, summary=summary, details=details)
 
         self.proposed = _proposed_names(doc, tables)
-        findings, claims = self._text_vs_table(doc, tables)
-        findings += self._superlatives(doc, tables)
-        summary = f"比对 {claims} 个正文结果数值，发现 {len(findings)} 处疑似不一致。"
-        return CheckOutcome(findings=findings, summary=summary)
+        table_findings, claims = self._text_vs_table(doc, tables)
+        table_findings += self._superlatives(doc, tables)
+        details["table_claims"] = claims
+        findings = table_findings + text_findings
+        summary = (f"比对 {claims} 个正文结果数值，发现 {len(table_findings)} 处疑似不一致；"
+                   f"{cov.summary()}发现 {len(text_findings)} 处文本结果不一致；来源：文本+表格。")
+        return CheckOutcome(findings=findings, summary=summary, details=details)
+
+    @staticmethod
+    def _strong_text_mismatch(a, b) -> bool:
+        """同指标同分组且数值差异超过舍入误差，或两句表述高度相似仅数值不同：可升级为 confirmed。"""
+        if a.kind != b.kind:
+            return False
+        try:
+            av, bv = float(a.value), float(b.value)
+        except Exception:
+            return False
+        if max(abs(av), abs(bv)) == 0:
+            return False
+        rel = abs(av - bv) / max(abs(av), abs(bv))
+        if rel < 0.02 and abs(av - bv) < 0.05:
+            return False
+        if a.kind == "percent" and a.metric == b.metric and a.group and b.group \
+                and a.group == b.group and a.time == b.time:
+            return True
+        norm = lambda s: re.sub(r"\d+(?:\.\d+)?", "#", (s or "").lower())
+        similarity = SequenceMatcher(None, norm(a.sentence.text), norm(b.sentence.text)).ratio()
+        return a.kind == "percent" and similarity >= 0.55
+
+    def _text_claim_findings(self, doc, pairs) -> list:
+        findings = []
+        labels = {"abstract": "摘要", "body": "正文", "results": "结果", "conclusion": "结论"}
+        for a, b in pairs:
+            la, lb = labels.get(a.bucket, a.bucket), labels.get(b.bucket, b.bucket)
+            strong = self._strong_text_mismatch(a, b)
+            unit = "%" if a.kind == "percent" else ""
+            title = (f"{la}中的 {a.metric_label} {a.quote} 与{lb}中的 {b.quote} 不一致")
+            group_note = f"；分组：{a.group_label or a.group}" if (a.group or b.group) else ""
+            time_note = f"；时间点：{a.time}" if (a.time or b.time) else ""
+            findings.append(self.finding(
+                Status.CONFIRMED if strong else Status.SUSPECTED, "text_claim_mismatch", title,
+                severity=Severity.MAJOR,
+                message=("同一指标在摘要/结果/结论中的表述高度相似或同指标同分组但数值不同，已超出舍入误差，请核对是否修改了数值未同步。"
+                         if strong else
+                         "同一指标在摘要/结果/结论中的数值不同；数值由规则自动抽取，请人工核对是否为不同数据集、不同分析口径或四舍五入。"),
+                location=(locate_text(doc, a.quote, page=a.sentence.location.page)
+                          or a.sentence.location),
+                evidence=[Evidence(label=f"{lb}（{b.sentence.section or lb}）",
+                                   text=b.sentence.text[:180], location=b.sentence.location)],
+                computation=(f"{a.metric_label}：{la} = {a.raw}{unit}，{lb} = {b.raw}{unit}"
+                             f"{group_note}{time_note}"),
+                details={"metric": a.metric, "metric_label": a.metric_label,
+                         "left_bucket": a.bucket, "right_bucket": b.bucket,
+                         "left_value": float(a.value), "right_value": float(b.value),
+                         "group": a.group or b.group, "time": a.time or b.time},
+            ))
+        return findings
 
     # ------------------------------------------------------------------
 
@@ -208,8 +294,13 @@ class ResultConsistencyCheck(Check):
                                               context_before=context_before)
                 if len(matches) != 1:
                     continue
-                claims += 1
                 table, row, col_index, cell, cell_value = matches[0]
+                # 大型表格的行名常是普通词/人口学分类（Cigarette、Higher、Male…），正文同词碰撞
+                # 极易配到不同实验设置；只有行名像模型/方法名时才做正文-表格比对。
+                # 小表（≤4 行）保留描述性百分比/系数核对（如 Male/Female、β 系数回归用例）。
+                if method != "ours" and not _looks_like_model_label(method) and len(table.rows) > 4:
+                    continue
+                claims += 1
                 if _same_value(cell_value, raw, percent=percent):
                     continue
                 row_label = table.rows[row][0].strip()
@@ -358,6 +449,11 @@ def _looks_like_table_text(text: str) -> bool:
     """
     numbers = len(re.findall(r"(?<![\w.])\.?\d+(?:\.\d+)?[%kKMB]?", text))
     commas = len(re.findall(r"[,，;；、]", text))
+    # 表格行碎片：方法名后紧跟两列分数（“RNNencdec-30 13.93 24.19 … RNNsearch-30 21.50 31.44”）
+    if numbers >= 3 and commas <= 1:
+        glued = re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}\s+\d+(?:\.\d+)?", text)
+        if len(glued) >= 2:
+            return True
     if numbers < 8 or commas >= numbers / 3:
         return False
     words = len(re.findall(r"[A-Za-z]{2,}|[\u4e00-\u9fff]{2,}", text))
@@ -451,7 +547,14 @@ def _same_value(cell: str, raw: str, percent: bool) -> bool:
     value = to_decimal(cell)
     if within_rounding(value, raw):
         return True
-    return within_rounding(value * 100, raw) or within_rounding(value / 100, raw)
+    # 表格只保留一位小数（81.2）、正文写两位（81.19）：按表格的小数位再看一次舍入
+    try:
+        raw_dec = to_decimal(raw)
+        if within_rounding(raw_dec, cell):
+            return True
+    except Exception:
+        pass
+    return within_rounding(value * 100, raw) or within_rounding(value / 100, raw + "%")
 
 
 def _row_label(text: str) -> str:
@@ -482,6 +585,27 @@ def _method_names(tables, proposed=()) -> list[str]:
                     and not GENERIC_BOOLEAN_ROW_RE.match(label):
                 names.add(label)
     return sorted(names, key=len, reverse=True)
+
+
+def _looks_like_model_label(label: str) -> bool:
+    """表格行名是否像模型/方法名（GPT-4、ResNet-50、MB-pol、I/E、Random Forest 等）。
+
+    普通英文词或人口学/分组标签（Higher、Cigarette、Male、No glass nearby）与正文同词碰撞时
+    几乎必然误配到不同实验设置，不作为正文-表格数值比对对象。
+    """
+    label = (label or "").strip()
+    if len(label) < 2:
+        return False
+    if re.search(r"\d", label) or re.search(r"[a-z][A-Z]", label):
+        return True
+    if label.replace(" ", "").isupper() and len(label.replace(" ", "")) >= 2:
+        return True          # CLIP / BERT / MACE 等全大写缩写
+    if label.lower() in {"ours", "our method", "proposed", "proposed method", "this study", "本文方法"}:
+        return True
+    if re.search(r"[-_/]", label) and re.search(r"[A-Za-z]", label):
+        return True
+    tokens = [t for t in re.split(r"\s+", label) if t]
+    return len(tokens) >= 2 and sum(1 for t in tokens if t[:1].isupper()) >= 2
 
 
 def _name_pattern(name: str) -> str:
@@ -593,20 +717,21 @@ def _signed_decimal(text: str, m) -> str:
     return "-" + m.group(1)
 
 
-# 统计检验量/统计量写法：χ²=241.00、χ²值为151.033、t = 3.21、P<0.01、OR = 1.5 等不是实验结果表中的数值
+# 统计检验量/统计量写法：χ²=241.00、χ²值为151.033、t = 3.21、P<0.01、OR = 1.5、κ = 0.05 等不是实验结果表中的数值
 STATISTIC_BEFORE_RE = re.compile(
-    r"(?:χ\s*[²2]|卡方|chi(?:-|\s*)?squared?)\s*(?:值|统计量)?\s*(?:[=＝<>≤≥]|为|小于|大于)\s*$"
-    r"|\b(?:t|F|Z|r|OR|HR|RR|SE)\s*(?:值)?\s*[=＝]\s*$"
-    r"|\b[pP]\s*值?\s*(?:[=＝<>≤≥]|小于|大于|为)\s*$"
+    r"(?:χ\s*[²2]|卡方|chi(?:-|\s*)?squared?|κ|kappa)\s*(?:值|统计量)?\s*(?:[=＝<>≤≥]|为|小于|大于)\s*$"
+    r"|\b(?:t|F|Z|r|OR|HR|RR|SE)\s*(?:值)?\s*[=＝]\s*[-−–—]?\s*$"
+    r"|\b[pP](?:[-\s]?values?)?\s*(?:值)?\s*(?:[=＝<>≤≥]|小于|大于|为|of|是|:|：)\s*$"
 )
 
 
 def _is_statistic(text: str, m) -> bool:
     """统计学写法里的数，不是实验结果：“95% confidence”“95% CI”“p < 0.05”“χ²=241.00”。"""
-    after, before = text[m.end():m.end() + 24], text[max(0, m.start() - 24):m.start()]
-    return bool(re.match(r"\s*(?:confidence|CI\b|credible|置信|可信)", after, re.I)
+    after, before = text[m.end():m.end() + 32], text[max(0, m.start() - 48):m.start()]
+    return bool(re.match(r"\s*(?:confidence|CI\b|credible|limits?\s+of\s+agreement|LoA\b|置信|可信)", after, re.I)
                 or re.match(r"\s*(?:significance\s+)?level\b|^\s*significance\b", after, re.I)
-                or re.search(r"\b(?:p|P)\s*[<>=≤≥]\s*$", before)
+                or re.search(r"\b(?:p|P)(?:[-\s]?values?)?\s*(?:[<>=≤≥]|of)\s*$", before)
+                or re.search(r"(?:power\s+of\s+the\s+study|统计效能|检验效能|样本量.*?95%)", before, re.I)
                 or STATISTIC_BEFORE_RE.search(before))
 
 
@@ -625,8 +750,11 @@ def _clause_index(pos: int, clauses: list[tuple[int, int]]) -> int:
 
 def _is_delta(text: str, m) -> bool:
     before = text[max(0, m.start() - 16):m.start()]
+    long_before = text[max(0, m.start() - 160):m.start()]
     if (DELTA_BEFORE_RE.search(before) or DELTA_AFTER_RE.match(text[m.end():m.end() + 12])
             or SIGN_BEFORE_RE.search(before) or RANGE_BEFORE_RE.search(before)
+            or RANGE_AFTER_RE.match(text[m.end():m.end() + 12])
+            or CHANGE_FROM_BASELINE_RE.search(long_before)
             or INCREMENT_BEFORE_RE.search(before)):
         return True
     # “4.5% and 7.0% respective average accuracy improvement over …”：
@@ -859,6 +987,11 @@ def _filter_by_subgroup(table, rows: list[int], context_before: str) -> list[int
     return kept
 
 
+STAT_COLUMN_RE = re.compile(
+    r"^\s*(?:p\s*[- ]?values?|correlation\s+coefficient|pearson|spearman|odds\s+ratio|hazard\s+ratio|"
+    r"relative\s+risk|95\s*%\s*ci|confidence\s+interval)\b", re.I)
+
+
 def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool = False,
                     context_before: str = ""):
     """方法所在行与列名对应的单元格；method 为 "ours" 时取本文方法行。
@@ -870,6 +1003,11 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
     for table in tables:
         if not table.rows:
             continue
+        headers = [h or "" for h in table.rows[0]]
+        # 交互/调节效应表只放交互项和模型统计量，不能拿正文里的主效应 β/R² 来比
+        if any(INTERACTION_HEADER_RE.search(h) for h in headers[1:]) and not any(
+                _is_coefficient_column(h) and not INTERACTION_HEADER_RE.search(h) for h in headers[1:]):
+            continue
         rows = _method_rows(table, method, proposed)
         if not rows:
             continue
@@ -879,11 +1017,20 @@ def _matching_cells(tables, method: str, column: str, proposed=(), percent: bool
         for col, name in enumerate(table.rows[0]):
             if col == 0:
                 continue
+            if TIME_INDEX_HEADER_RE.match((name or "").strip()):
+                continue
+            if STAT_COLUMN_RE.match((name or "").strip()):
+                continue  # 相关系数 / P 值 / OR / CI 列不能与百分比或普通小数混比
             if _column_key(name) != target and not (
                     target in COEFFICIENT_WORDS and _is_coefficient_column(name)):
                 continue
             for row in rows:
                 cell = table.rows[row][col] if col < len(table.rows[row]) else ""
+                # 相关矩阵对角线（行名和列名相同且值为 1.000）不是两个变量之间的结果
+                row_label = table.rows[row][0].strip() if table.rows[row] else ""
+                if row_label and _column_key(row_label) == _column_key(name) and re.fullmatch(
+                        r"[-−–—]?(?:1|1\.0+|1\.0*1)", cell.strip()):
+                    continue
                 # 正文写的是百分比，而表头/单元格是人数这类整数（如 “男性 1750”）：不是同一类量，不比较
                 if percent and re.fullmatch(r"[-−–—]?\d+", cell.strip()) \
                         and not _is_percent_header(name or ""):
@@ -914,6 +1061,10 @@ def _implicit_matching_cells(tables, method: str, percent: bool, proposed=(), co
     all_matches = []
     for table in tables:
         if not table.rows:
+            continue
+        headers = [h or "" for h in table.rows[0]]
+        if any(INTERACTION_HEADER_RE.search(h) for h in headers[1:]) and not any(
+                _is_coefficient_column(h) and not INTERACTION_HEADER_RE.search(h) for h in headers[1:]):
             continue
         rows = _method_rows(table, method, proposed)
         if not rows:

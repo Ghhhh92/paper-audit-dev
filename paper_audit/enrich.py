@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -26,16 +26,21 @@ log = logging.getLogger(__name__)
 TEI = {"tei": "http://www.tei-c.org/ns/1.0"}
 
 
-def enrich_document(doc: PaperDoc, pdf_path: Path, http: Optional[httpx.Client]) -> dict[str, Any]:
+def enrich_document(doc: PaperDoc, pdf_path: Path, http: Optional[httpx.Client],
+                    on_progress: Optional[Callable[[str], None]] = None) -> dict[str, Any]:
     """按配置执行增强，返回写入 ReviewResult.environment 的说明。"""
     notes: dict[str, Any] = {}
     if config.GROBID_URL and http is not None:
+        if on_progress is not None:
+            on_progress("GROBID 解析中")
         tei = _grobid_process(pdf_path, config.GROBID_URL, http)
         if tei:
             updated = merge_tei_references(doc.references, tei)
             if updated:
                 notes["grobid"] = f"更新 {updated} 条参考文献"
     if config.MINERU_CMD:
+        if on_progress is not None:
+            on_progress("MinerU 表格解析中")
         content = run_mineru(pdf_path, config.MINERU_CMD)
         if content:
             filled = fill_tables(doc.tables, content)

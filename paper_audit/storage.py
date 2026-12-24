@@ -46,9 +46,14 @@ def review_summary(data: dict[str, Any]) -> dict[str, Any]:
     for finding in data.get("findings", []):
         status = finding.get("status", "")
         counts[status] = counts.get(status, 0) + 1
-    return {"review_id": data.get("review_id", ""), "filename": data.get("filename", ""),
-            "created_at": data.get("created_at", ""), "status": data.get("status", "done"),
-            "counts": counts}
+    summary = {"review_id": data.get("review_id", ""), "filename": data.get("filename", ""),
+               "created_at": data.get("created_at", ""), "status": data.get("status", "done"),
+               "counts": counts}
+    # 旧结果（没有进度字段）保持原摘要结构；新结果才附带进度，首页历史列表可直接显示
+    for key in ("progress", "progress_message", "stage", "completed_checks", "total_checks"):
+        if key in data:
+            summary[key] = data[key]
+    return summary
 
 
 def write_text(path: Path, text: str) -> None:

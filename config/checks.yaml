@@ -3,8 +3,12 @@
 checks:
   ai_image:
     suspect_threshold: 0.7
+  article_status:
+    check_crossref: true        # 在线查询论文自身是否被撤稿/撤回/关注/更正（Crossref）
+    check_europepmc: true       # Crossref 未标状态时补查 Europe PMC（覆盖 PLOS ONE / JCI 等）
+    check_openalex: false       # 可选补查 OpenAlex is_retracted（默认关闭，避免额外请求延迟）
   reference_existence:
-    workers: 4
+    workers: 2
     check_retraction: true      # 被引文献已撤稿时给出提示
   citation_metadata:
-    workers: 4
+    workers: 2

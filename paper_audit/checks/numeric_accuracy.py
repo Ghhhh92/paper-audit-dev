@@ -13,6 +13,7 @@
     “n/N (x%)” 分母写明了，算错即确认问题。
     “n (x%)” 的分母要从句中找（“of the 120 …”“共 120 例”）：同一句中另有一个 “n (x%)” 用这个分母算是对的，
     说明分母找对了，判为确认问题；否则判为疑似问题。
+    占比重算容忍 <1 个百分点的舍入偏差（含由中间近似分母造成的偏差）；差 ≥1.0 个百分点仍判不符。
 
 新增一种写法：写一个 _detect_xxx(self, doc, sentence) 方法，返回 (发现项列表, 核算了几处)，
 再把方法名加到 SENTENCE_DETECTORS。
@@ -41,29 +42,105 @@ INT_COMMA = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # “45/120 (37.5%)”“409,031/5,100,000 (8.0%)”
 EXPLICIT_RATIO_RE = re.compile(
     rf"(?<![\d.,])(?P<n>{INT_COMMA})\s*/\s*(?P<N>{INT_COMMA})\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]")
+# “2 of 40 (5.0%)”“3 of 11 (27.3%)”：of 明确给出分母的占比写法
+OF_RATIO_RE = re.compile(
+    rf"(?<![\d.,])(?P<n>{INT_COMMA})\s+of\s+(?:the\s+|all\s+|these\s+)?(?P<N>{INT_COMMA})\s*"
+    rf"[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]", re.I)
 # “45 (37.5%)”，n 只取整数；前面是 “/” 的属于上一种写法；前面是逗号时不能把 “409,031” 拆成 “031”
 COUNT_PERCENT_RE = re.compile(
     rf"(?<![\d.,/])(?P<n>{INT_COMMA})\s*(?:[人名例个张份只篇所家次项位])?\s*[(（]\s*(?P<p>{NUM})\s*[%％]\s*[)）]"
 )
 # 句中的总数（分母）
 TOTAL_PATTERNS = [
-    # “rate of 785 (65.4%)” 里的 785 是占比的分子，不是总数
-    re.compile(rf"\bof (?:the |all |these )?(?P<N>{INT_COMMA})\b"
+    # “rate of 785 (65.4%)” 里的 785 是占比的分子，不是总数；“of 36.7–38.7%”不能截出 36
+    re.compile(rf"\bof (?:the |all |these )?(?P<N>{INT_COMMA})(?![\d.]|,\d)\b"
                rf"(?!\s*[(（]\s*{NUM}\s*[%％])", re.I),
     # “438,835 cases (8.6%)” 里的 438,835 是这一类的计数，不是总数：紧跟百分比时排除
-    re.compile(rf"\b(?P<N>{INT_COMMA}) (?:participants|patients|subjects|respondents|samples|images|cases)\b"
+    re.compile(rf"\b(?P<N>{INT_COMMA})(?![\d.]|,\d) (?:participants|patients|subjects|respondents|samples|images|cases)\b"
                rf"(?!\s*[(（]\s*{NUM}\s*[%％])", re.I),
     re.compile(rf"在[^，。；]{{0,20}}?(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)[^，。；]{{0,10}}?中"),
     re.compile(rf"共[^，。；]{{0,8}}?(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)"),
     re.compile(rf"(?P<N>{INT_COMMA})\s*(?:名|例|人|位|个|张|份)[^，。；]{{0,8}}?中"),
     # “受试者（n=120）中”是总数；“N = 1000 (55.8%)”里的 N 是实验参数，不是比例分母
-    re.compile(rf"\b[nN]\s*=\s*(?P<N>{INT_COMMA})\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
+    re.compile(rf"\b[nN]\s*=\s*(?P<N>{INT_COMMA})(?![\d.]|,\d)\s*[)）]?\s*(?:中|名|例|人|位|个|张|份|"
                r"participants?|patients?|subjects?|samples?|cases?|images?)", re.I),
 ]
 
 
+def _ratio_consistent(computed: Decimal, reported: str) -> bool:
+    """百分比占比一致性：除按末位四舍五入/截断外，再容忍 <1 个百分点的舍入偏差。
+
+    论文中常见 “51/65 (79%)”“15 of 319 (4.8%)” 这类由中间近似分母或去尾/进位造成的偏差；
+    差恰好 1.0 个百分点（如 30/120 写成 26.0%）仍视为计算不符，避免放过真实错误。
+    """
+    if within_rounding(computed, reported, allow_truncation=True):
+        return True
+    try:
+        return abs(computed - to_decimal(reported)) < Decimal("1")
+    except Exception:
+        return False
+
+
 def _is_year(value: Decimal) -> bool:
     return value == value.to_integral_value() and Decimal(1900) <= value <= Decimal(2100)
+
+
+_EXPLICIT_METRIC_RE = re.compile(
+    r"(?:%|％|percent|percentage|accuracy|precision|recall|f1|auc|\bmap\b|\bbleu\b|\brouge\b|"
+    r"rate\b|准确|精确|召回|误差|错误|恢复率|产率|率)", re.I)
+_NUMERIC_CELL_RE = re.compile(r"^\s*[-–—−+]?\d[\d,]*(?:\.\d+)?(?:\s*(?:±|%|％|e[+-]?\d+))?\s*$", re.I)
+
+
+def _explicit_metric_text(text: str) -> bool:
+    """列头/表注必须明确写出百分比、率、准确率等指标名；避免 “MC_CER” 命中别名 “cer”。"""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if text.lower() in {"cer", "wer", "acc", "map", "f1", "auc"}:
+        return True
+    return bool(_EXPLICIT_METRIC_RE.search(text))
+
+
+def _table_is_reliable(table) -> bool:
+    """表格进入合计/越界等数值断言前的结构合法性检查。
+
+    表格切列碎片化（``6 ha) (e``、``Regulati`` + ``on``）、多级表头错位、兜底空列名、
+    行列数不一致、过宽或置信度低时，宁可跳过也不能据此确认论文数值错误。
+    """
+    rows = getattr(table, "rows", None) or []
+    if len(rows) < 2 or getattr(table, "confidence", 0) < 0.6:
+        return False
+    width = len(rows[0])
+    if width < 2 or width > 12:
+        return False
+    if any(len(row) != width for row in rows):
+        return False
+    header = [str(cell or "").strip() for cell in rows[0]]
+    nonempty = [cell for cell in header if cell]
+    if len(nonempty) < max(2, (width + 1) // 2):
+        return False
+    # 表头括号不配对、单词被拆成相邻列（Regulation / Regulati / on）都说明切列不可靠
+    for cell in nonempty:
+        if cell.count("(") != cell.count(")") or cell.count("（") != cell.count("）"):
+            return False
+    lowered = [cell.lower() for cell in header]
+    for i, left in enumerate(lowered):
+        if len(left) < 4:
+            continue
+        for right in lowered[i + 1:i + 3]:
+            if len(right) >= 2 and right != left and (
+                    (left.startswith(right) and len(left) - len(right) >= 2)
+                    or (right.startswith(left) and len(right) - len(left) >= 2)
+                    or (left + right == right + left)):
+                return False
+    # 紧接表头的第二行只在少数列有非数值文字：很可能是跨列表头/合并单元格的子表头，列已错位
+    if len(rows) >= 3:
+        sub = [str(cell or "").strip() for cell in rows[1]]
+        sub_nonempty = [cell for cell in sub if cell]
+        if sub_nonempty and len(sub_nonempty) <= width // 2 \
+                and all(not _NUMERIC_CELL_RE.match(cell) for cell in sub_nonempty):
+            return False
+    return True
 
 
 # “from 82.1% to 87.6%”“从 82.1% 提高到 87.6%”
@@ -95,19 +172,59 @@ PLAIN_CHANGE_RE = re.compile(
 
 # “A total of 200 …”“200 in total”“共 200 例”
 SUM_TOTAL_PATTERNS = [
-    re.compile(r"共[^，。；]{0,8}?(?P<N>\d+)\s*(?P<unit>张|例|名|人|个|份|篇|只|项)"),
-    re.compile(r"(?:a\s+total\s+of|in\s+total\s+of|total\s+of)\s+(?P<N>\d+)", re.I),
-    re.compile(r"(?P<N>\d+)\s+in\s+total", re.I),
-    re.compile(r"(?:共|总计|合计)\s*(?P<N>\d+)"),
+    re.compile(rf"共[^，。；]{{0,8}}?(?P<N>{INT_COMMA})\s*(?P<unit>张|例|名|人|个|份|篇|只|项)"),
+    re.compile(rf"(?:a\s+total\s+of|in\s+total\s+of|total\s+of)\s+(?P<N>{INT_COMMA})", re.I),
+    re.compile(rf"(?P<N>{INT_COMMA})\s+in\s+total", re.I),
+    re.compile(rf"(?:共|总计|合计)\s*(?P<N>{INT_COMMA})"),
 ]
 # “of which …”“including …”“其中 …”
 SUM_PARTS_START_RE = re.compile(r"(?:of\s+which|including|among\s+(?:them|which)|其中|包括)", re.I)
+# “... includes 14 pathways, including A, B, and the number of related genes is 32, 31, …”：
+# “number of genes is …” 引导的是另一组数量（每个通路的基因数），不能当成前面总数 14 的组成部分
+SECONDARY_COUNT_RE = re.compile(
+    r"\b(?:the\s+)?(?:number|count|total)\s+of\b[^.;:]{0,80}?\b(?:is|are|was|were)\b", re.I)
 
 # 表格合计行：“Total”“合计”“总计”等
 TABLE_TOTAL_ROW_RE = re.compile(r"^\s*(?:total|sum|overall|all|合计|总计|总数|总和|共计|小计)\s*$", re.I)
 
 # 可参与取值范围检查的单元格：纯数字，可带百分号；带 ±、<、> 的格跳过，避免把区间当成单值
 CELL_NUMBER_RE = re.compile(rf"^\s*(?P<v>{NUM})\s*(?P<pct>[%％])?\s*$")
+
+
+def _collapse_hierarchical_rows(data_texts: list[str]) -> list[str] | None:
+    """层级表格：父行（如 Road traffic Crash=970）后紧跟若干子行（650+299+21=970）。
+
+    顺序累加会把父行和子行重复计算；按“父行 = 后续连续子行之和”把子行折叠掉，
+    返回只含顶层行的列表；没有识别到层级关系时返回 None。
+    """
+    vals = [to_decimal(t) for t in data_texts]
+    selected: list[str] = []
+    i = 0
+    collapsed_any = False
+    while i < len(vals):
+        selected.append(data_texts[i])
+        j, acc, collapsed = i + 1, Decimal(0), False
+        while j < len(vals) and acc < vals[i]:
+            acc += vals[j]
+            if acc == vals[i] and j > i:
+                collapsed = True
+                break
+            j += 1
+        if collapsed:
+            collapsed_any = True
+            i = j + 1
+        else:
+            i += 1
+    return selected if collapsed_any else None
+
+
+def _looks_like_table_sentence(text: str) -> bool:
+    """把表格内容误拼成的“句子”：数字令牌远多于正常单词，容易把跨列数值配成 n/N (p%)。"""
+    nums = re.findall(r"(?<![\w.])\d+(?:[.,]\d+)?%?", text)
+    words = re.findall(r"[A-Za-z\u4e00-\u9fff]{2,}", text)
+    if len(re.findall(r"\b\d+/\d+\b", text)) >= 3 and len(re.findall(r"\d+(?:\.\d+)?%", text)) >= 4:
+        return True
+    return len(nums) >= 10 and len(nums) >= 1.5 * max(1, len(words))
 
 
 @register
@@ -125,6 +242,8 @@ class NumericAccuracyCheck(Check):
         findings: list[Finding] = []
         checked = 0
         for sentence in doc.sentences:
+            if sentence.kind == "table" or _looks_like_table_sentence(sentence.text):
+                continue      # 表格被误当成正文句子时，列错位会产生大量假“占比”配对
             for name in self.SENTENCE_DETECTORS:
                 found, n = getattr(self, name)(doc, sentence)
                 findings += found
@@ -139,34 +258,59 @@ class NumericAccuracyCheck(Check):
 
     def _detect_explicit_ratio(self, doc: PaperDoc, s: Sentence) -> tuple[list[Finding], int]:
         findings, checked = [], 0
-        for m in EXPLICIT_RATIO_RE.finditer(s.text):
-            n, total, reported = to_decimal(m.group("n")), to_decimal(m.group("N")), m.group("p")
-            if total == 0:
-                continue
-            checked += 1
-            computed = n / total * 100
-            if not within_rounding(computed, reported):
-                findings.append(self._ratio_finding(doc, s, m.group(0), Status.CONFIRMED, m.group("n"),
-                                                    m.group("N"), computed, reported))
+        seen: set[tuple[int, int]] = set()
+        for regex in (EXPLICIT_RATIO_RE, OF_RATIO_RE):
+            for m in regex.finditer(s.text):
+                if any(a <= m.start() < b for a, b in seen):
+                    continue
+                seen.add(m.span())
+                n, total, reported = to_decimal(m.group("n")), to_decimal(m.group("N")), m.group("p")
+                if total == 0:
+                    continue
+                checked += 1
+                computed = n / total * 100
+                if not _ratio_consistent(computed, reported):
+                    findings.append(self._ratio_finding(doc, s, m.group(0), Status.CONFIRMED, m.group("n"),
+                                                        m.group("N"), computed, reported))
         return findings, checked
 
     def _detect_count_percent(self, doc: PaperDoc, s: Sentence) -> tuple[list[Finding], int]:
         pairs = list(COUNT_PERCENT_RE.finditer(s.text))
-        total_raw = self._find_total(s.text)
+        explicit_spans = [m.span() for m in EXPLICIT_RATIO_RE.finditer(s.text)] + \
+                         [m.span() for m in OF_RATIO_RE.finditer(s.text)]
+        pairs = [m for m in pairs if not any(a <= m.start() and m.end() <= b for a, b in explicit_spans)]
+        masked = list(s.text)
+        for a, b in explicit_spans:
+            for i in range(a, b):
+                masked[i] = " "
+        total_raw = self._find_total("".join(masked))
         if not pairs or total_raw is None or to_decimal(total_raw) == 0:
             return [], 0
         total = to_decimal(total_raw)
-        results = []      # (匹配, 重算结果, 是否一致)
+        results = []      # (匹配, 重算结果, 是否一致, 是否被同句前文基数解释)
+        prior_bases: list[Decimal] = []
         for m in pairs:
             n = to_decimal(m.group("n"))
-            if n > total:
-                continue  # 部分大于总数，说明找到的“总数”不是这个比例的分母
             computed = n / total * 100
-            results.append((m, computed, within_rounding(computed, m.group("p"))))
-        consistent = sum(1 for *_, ok in results if ok)
+            ok = n <= total and _ratio_consistent(computed, m.group("p"))
+            explained_by_prior = False
+            if not ok:
+                for base in prior_bases:
+                    if base >= n and _ratio_consistent(n / base * 100, m.group("p")):
+                        explained_by_prior = True
+                        break
+            if n <= total:
+                results.append((m, computed, ok, explained_by_prior))
+            # “20 (16.5%) ... including 4 patients (20%) ... 8 (40%)”：前面的分组计数可作后文隐含分母
+            if n > 0:
+                prior_bases.append(n)
+        consistent = sum(1 for _, _, ok, explained in results if ok or explained)
+        if consistent == 0:
+            # 句中找到的总数一个比例都解释不了，说明分母候选不对；宁可跳过，不拿它报确认/疑似
+            return [], len(results)
         findings = []
-        for m, computed, ok in results:
-            if ok:
+        for m, computed, ok, explained in results:
+            if ok or explained:
                 continue
             status = Status.CONFIRMED if consistent >= 1 else Status.SUSPECTED
             findings.append(self._ratio_finding(doc, s, m.group(0), status, m.group("n"), total_raw, computed,
@@ -316,12 +460,25 @@ class NumericAccuracyCheck(Check):
         unit = total_match.groupdict().get("unit")
         parts: list[tuple[str, Decimal]] = []
         parts_text = s.text[parts_start.end():]
-        for m in re.finditer(r"\d+(?:\.\d+)?", parts_text):
+        secondary = SECONDARY_COUNT_RE.search(parts_text)
+        if secondary:
+            parts_text = parts_text[:secondary.start()]
+        for m in re.finditer(rf"(?<![A-Za-z0-9./:])(?P<num>{INT_COMMA}(?:\.\d+)?)(?![A-Za-z0-9])", parts_text):
             raw = m.group(0)
+            if len(raw) > 1 and raw.startswith("0") and not raw.startswith("0."):
+                continue  # 前导零编号/文章号（e0348496、0348496）不是计数
             if "." in raw:
                 continue  # 小数不是计数
             if re.match(r"\s*[%％]", parts_text[m.end():]):
                 continue  # 百分比不是计数
+            # “stage 3”“grade 2”“week 4”里的数字是分期/分级/时间标签，不是样本数
+            if re.search(r"\b(?:stage|phase|step|grade|class|level|group|type|arm|line|week|day|month|year|visit|cycle|"
+                         r"figure|fig\.?|table|section|chapter|appendix|supplement(?:ary)?)\s*$",
+                         parts_text[max(0, m.start() - 22):m.start()], re.I):
+                continue
+            if re.search(r"\b(?:stage|phase|step|grade|class|level)\s*$",
+                         parts_text[max(0, m.start() - 22):m.start()], re.I):
+                continue
             if unit and not re.match(rf"\s*{re.escape(unit)}", parts_text[m.end():]):
                 continue  # 总数带单位时，只取同单位的部分
             value = to_decimal(raw)
@@ -388,50 +545,93 @@ class NumericAccuracyCheck(Check):
         return findings
 
     def _check_table_totals(self, doc: PaperDoc) -> list[Finding]:
+        """逐列累计数据行，遇到合计行就核算并清零。
+
+        一张表可能包含多个分组面板（如 AO 分型、性别、对线各有一行 Total），
+        必须在每个合计行之后清零，否则后一个合计会错误地累加前面分组的行。
+        第一行如果本身就是数据（没有表头），则使用空表头并把第一行纳入数据。
+        """
         findings: list[Finding] = []
         for table in doc.tables:
-            if not table.rows or table.confidence < 0.6:
+            if not table.rows or not _table_is_reliable(table):
                 continue
-            header = table.rows[0]
-            total_rows = [r for r in range(1, len(table.rows))
-                          if table.rows[r] and TABLE_TOTAL_ROW_RE.match(table.rows[r][0])]
-            for total_row in total_rows:
-                total_cells = table.rows[total_row]
-                for col in range(1, min(len(header), len(total_cells))):
-                    total_text = total_cells[col].strip()
-                    if not re.fullmatch(r"\d[\d,]*", total_text):
+            rows = table.rows
+            header = list(rows[0])
+            header_confident = True
+            data_start = 1
+            header_tail = [c.strip() for c in header[1:] if c.strip()]
+            # 表头通常包含列名文字；如果首行除首格外几乎全是数字/括号数值，说明第一行其实是数据
+            if header_tail and all(re.fullmatch(r"[\d.,()%％±\s\-–—]+", c) for c in header_tail) \
+                    and any(re.search(r"\d", c) for c in header_tail):
+                header = [""] * len(header)
+                data_start = 0
+                header_confident = False
+            total_rows = [r for r in range(data_start, len(rows))
+                          if rows[r] and TABLE_TOTAL_ROW_RE.match(rows[r][0].strip())]
+            acc: dict[int, list[str]] = {}
+            for r in range(data_start, len(rows)):
+                row = rows[r] or []
+                first = row[0].strip() if row else ""
+                if r in total_rows:
+                    total_cells = row
+                    for col in range(1, min(len(header), len(total_cells))):
+                        if re.search(r"\b(?:year|years|date|timepoint|月份|年份|年度)\b",
+                                     header[col], re.I) or re.search(r"年份|年度|日期", header[col]):
+                            continue
+                        total_text = total_cells[col].strip()
+                        tm = re.fullmatch(r"\s*(\d[\d,]*)\s*\(?\s*", total_text)
+                        if not tm:
+                            continue
+                        total_text = tm.group(1)
+                        data_texts = acc.get(col, [])
+                        if len(data_texts) < 2:
+                            continue
+                        computed = sum((to_decimal(text) for text in data_texts), Decimal(0))
+                        total = to_decimal(total_text)
+                        # LSS 表等首行被并入子表头/分组行：去掉第一行数据后恰好等于合计，按解析问题跳过
+                        if computed == total or (len(data_texts) >= 3 and
+                                                 sum((to_decimal(t) for t in data_texts[1:]), Decimal(0)) == total):
+                            continue
+                        collapsed = _collapse_hierarchical_rows(data_texts) if len(data_texts) >= 3 else None
+                        if collapsed is not None:
+                            if sum((to_decimal(t) for t in collapsed), Decimal(0)) == total:
+                                continue      # 父行 + 子行同时列出，折叠后与合计一致
+                            data_texts = collapsed      # 报告时只列顶层行，避免把重复累加当成差额
+                            computed = sum((to_decimal(t) for t in data_texts), Decimal(0))
+                        bbox = None
+                        if r < len(table.cell_bboxes) and col < len(table.cell_bboxes[r]):
+                            bbox = table.cell_bboxes[r][col]
+                        location = Location(page=table.page or 1,
+                                            bboxes=[bbox] if bbox else table.location.bboxes,
+                                            quote=total_text)
+                        name = f"表 {table.label}" if table.label else "表格"
+                        column = header[col].strip() or f"第 {col + 1} 列"
+                        status = Status.CONFIRMED if header_confident else Status.SUSPECTED
+                        findings.append(self.finding(
+                            status, "table_total_mismatch", f"{name} “{column}”列合计不符",
+                            severity=Severity.MAJOR,
+                            message=("各数据行相加与合计行不一致，请核对原表。" if header_confident else
+                                     "表格首行疑似数据行，列结构由规则推断；各数据行相加与合计行不一致，请核对原表。"),
+                            location=location,
+                            computation=f"{' + '.join(data_texts)} = {fmt(computed, 0)}，表中合计为 {total_text}",
+                        ))
+                    acc = {}      # 合计行之后进入下一个分组面板，重新累计
+                    continue
+                # 数据行：首列为空且无任何数值的是分组/说明行，直接跳过；非空行累计各纯数字列
+                if not first and not any(str(c).strip() for c in row[1:]):
+                    continue
+                for col in range(1, min(len(header), len(row))):
+                    text = str(row[col]).strip()
+                    # 有些表格把 “5 (12.3%)” 拆成 “5 (” 和 “12.3%)”，计数格按 “数字 + 左括号” 读取
+                    nm = re.fullmatch(r"(\d[\d,]*)\s*\(?", text)
+                    if not nm:
                         continue
-                    data_texts: list[str] = []
-                    for r in range(1, total_row):
-                        if col >= len(table.rows[r]):
-                            data_texts = []
-                            break
-                        text = table.rows[r][col].strip()
-                        if not re.fullmatch(r"\d[\d,]*", text):
-                            data_texts = []
-                            break
-                        data_texts.append(text)
-                    if len(data_texts) < 2:
-                        continue
-                    computed = sum((to_decimal(text) for text in data_texts), Decimal(0))
-                    total = to_decimal(total_text)
-                    if computed == total:
-                        continue
-                    bbox = None
-                    if total_row < len(table.cell_bboxes) and col < len(table.cell_bboxes[total_row]):
-                        bbox = table.cell_bboxes[total_row][col]
-                    location = Location(page=table.page or 1,
-                                        bboxes=[bbox] if bbox else table.location.bboxes,
-                                        quote=total_text)
-                    name = f"表 {table.label}" if table.label else "表格"
-                    column = header[col].strip() or f"第 {col + 1} 列"
-                    findings.append(self.finding(
-                        Status.CONFIRMED, "table_total_mismatch", f"{name} “{column}”列合计不符",
-                        severity=Severity.MAJOR,
-                        message="各数据行相加与合计行不一致，请核对原表。",
-                        location=location,
-                        computation=f"{' + '.join(data_texts)} = {fmt(computed, 0)}，表中合计为 {total_text}",
-                    ))
+                    text = nm.group(1)
+                    if len(text) > 1 and text.startswith("0"):
+                        continue      # 前导零是被截断的小数（如 021 实为 0.21），不是整数计数
+                    if len(text) > 12:
+                        continue      # 超长编号/文章号，不是计数
+                    acc.setdefault(col, []).append(text)
         return findings
 
     def _check_table_bounds(self, doc: PaperDoc) -> list[Finding]:
@@ -446,19 +646,32 @@ class NumericAccuracyCheck(Check):
         vocab = load_vocabulary(config.CONFIG_DIR)
         findings: list[Finding] = []
         for table in doc.tables:
-            if not table.rows or table.confidence < 0.6:
+            if not table.rows or not _table_is_reliable(table):
                 continue
             header = table.rows[0]
             caption_metric = vocab.metric_in(table.caption or "")
             for col in range(1, len(header)):
-                metric = vocab.metric_in(header[col])
-                if metric is None and caption_metric and len(header) == 2:
+                header_cell = header[col].strip()
+                if not header_cell:
+                    continue
+                if re.search(r"年份|年度|日期", header[col]) or re.fullmatch(r"\s*(?:year|years|date|timepoint)\s*", header[col], re.I):
+                    continue
+                metric = vocab.metric_in(header_cell)
+                if metric is not None and not _explicit_metric_text(header_cell):
+                    metric = None         # “MC_CER” 等变量名里含 cer 别名，不代表这一列是错误率
+                if metric is None and caption_metric and len(header) == 2 \
+                        and _explicit_metric_text(table.caption or ""):
                     metric = caption_metric
                 if not metric or not metric.bounds:
                     continue
                 cells = []      # (行号, 原文, 数值, 是否带百分号)
                 for row in range(1, len(table.rows)):
                     if col >= len(table.rows[row]):
+                        continue
+                    if not table.rows[row][0].strip() and any(cell.strip() for cell in table.rows[row][1:]):
+                        # 首列为空的分组/续行（如 2^10 序列长度组头），不是数据行
+                        continue
+                    if TABLE_TOTAL_ROW_RE.match(table.rows[row][0].strip()):
                         continue
                     previous = table.rows[row][col - 1].strip() if col > 0 else ""
                     if previous in {"·", "×"} or previous.endswith(("·", "×")):
@@ -484,7 +697,7 @@ class NumericAccuracyCheck(Check):
                     status = Status.CONFIRMED if table.confidence >= 0.7 else Status.SUSPECTED
                     name = f"表 {table.label}" if table.label else "表格"
                     row_name = table.rows[row][0].strip() or f"第 {row + 1} 行"
-                    column = header[col].strip() or f"第 {col + 1} 列"
+                    column = header[col].strip()
                     findings.append(self.finding(
                         status, "value_out_of_bounds",
                         f"{name} 中 {metric.display_name} 取值越界：{text}",

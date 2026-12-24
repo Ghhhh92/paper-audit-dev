@@ -18,6 +18,7 @@ DOI 查询、题名检索、候选打分、同一次审查内的结果缓存。
 
 from __future__ import annotations
 
+import html
 import re
 import threading
 import time
@@ -110,28 +111,66 @@ def resolve(http, ref, adjudicator=None) -> Resolution:
     return result
 
 
-def resolve_all(http, refs, workers: int = 4, adjudicator=None) -> dict[str, Resolution]:
+def resolve_all(http, refs, workers: int = 2, adjudicator=None) -> dict[str, Resolution]:
     """并发核验一组文献，返回 {ref.label: Resolution}；后续 resolve 会命中缓存。"""
     if not refs:
         return {}
-    workers = max(1, min(int(workers or 1), 8))
+    workers = max(1, min(int(workers or 1), 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda ref: resolve(http, ref, adjudicator), refs))
     return {ref.label: result for ref, result in zip(refs, results)}
 
 
+# 进程级重试统计；核查项运行前后取差，写入 CheckOutcome.details，便于报告/UI 观察限流与网络抖动。
+RETRY_STATS = {"retry_count": 0, "retry_success": 0, "retry_exhausted": 0}
+_RETRY_STATS_LOCK = threading.Lock()
+
+
+def retry_stats_snapshot() -> dict[str, int]:
+    with _RETRY_STATS_LOCK:
+        return dict(RETRY_STATS)
+
+
+def _retry_stats_incr(key: str) -> None:
+    with _RETRY_STATS_LOCK:
+        RETRY_STATS[key] = RETRY_STATS.get(key, 0) + 1
+
+
+def _retryable_network_error(exc: Exception) -> bool:
+    """连接重置、读取超时、SSL/代理错误等瞬时网络异常可以退避重试；4xx/解析错误不重试。"""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    return any(key in name for key in ("timeout", "connect", "proxy", "ssl", "network", "remotedisconnect",
+                                       "readerror", "protoclerror", "protocolerror"))
+
+
 def _get(http, url: str, params: Optional[dict] = None):
-    """所有 Crossref / doi.org 请求都走这里；429 和 5xx 最多重试 4 次，
+    """所有 Crossref / doi.org 请求都走这里；429、5xx 和瞬时网络异常最多重试 4 次，
     收到 429 时按 Retry-After（没有则指数退避）等待，并让同客户端的并发线程一起放缓。"""
     delay = 1.0
     for attempt in range(MAX_RETRIES + 1):
         if attempt:
+            _retry_stats_incr("retry_count")
             _wait_cooldown(http)
         kwargs = {"params": params} if params is not None else {}
-        resp = http.get(url, **kwargs)
+        try:
+            resp = http.get(url, **kwargs)
+        except Exception as exc:
+            if attempt >= MAX_RETRIES or not _retryable_network_error(exc):
+                if attempt:
+                    _retry_stats_incr("retry_exhausted")
+                raise
+            pause = max(0.0, min(delay, MAX_RETRY_WAIT))
+            time.sleep(pause)
+            delay = min(delay * 2, 16)
+            continue
         if resp.status_code not in RETRY_STATUSES:
+            if attempt:
+                _retry_stats_incr("retry_success")
             return resp
         if attempt >= MAX_RETRIES:
+            _retry_stats_incr("retry_exhausted")
             raise RuntimeError(f"HTTP {resp.status_code}")
         wait = _retry_after(resp)
         pause = wait if wait is not None else delay
@@ -213,10 +252,11 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
             if score >= REJECT_SCORE:
                 return Resolution("verified", record=arxiv_record, score=score)
 
-    # 中文图书在 Crossref 的覆盖率低，且 Crossref 限流不应阻止豆瓣补查。
+    # 图书（中文图书/方志以及带 M/G/Z 类型标识的专著）在 Crossref 的覆盖率低，
+    # 且 Crossref 限流不应阻止图书源补查。
     # 先查图书源；未达到严格阈值时仍走原 Crossref 流程，不改变其他类型文献的行为。
     book_candidates: list[tuple[float, dict[str, Any]]] = []
-    if _is_chinese_book(ref):
+    if _is_book(ref):
         book_ref = _book_query_ref(ref)
         book_candidates = search_books(http, book_ref, lambda cited, record: _score_book(book_ref, record),
                                         ACCEPT_SCORE)
@@ -260,6 +300,16 @@ def _resolve(http, ref, adjudicator=None) -> Resolution:
 
     return Resolution("not_found", doi_not_found=doi_not_found, doi_record=doi_record,
                       doi_points_elsewhere=bool(doi_record), candidates=candidates)
+
+
+def _is_book(ref) -> bool:
+    """图书补查范围：显式 M/G/Z 类型（不限语言）加中文图书/方志识别规则。"""
+    doc_type = (getattr(ref, "doc_type", "") or "").upper()
+    if doc_type in NON_BOOK_DOC_TYPES:
+        return False
+    if doc_type in BOOK_DOC_TYPES:
+        return True
+    return _is_chinese_book(ref)
 
 
 def _is_chinese_book(ref) -> bool:
@@ -504,8 +554,20 @@ def _same_work(ref, record: dict[str, Any]) -> bool:
     return False
 
 
+# 部分期刊/外部库把变音字母登记成不同编码（ød、Tın、Łukasz 等），NFKD 不会拆开这些字符
+_SPECIAL_FOLD = str.maketrans({
+    "ø": "o", "Ø": "o", "ı": "i", "İ": "i", "ł": "l", "Ł": "l",
+    "đ": "d", "Đ": "d", "ð": "d", "Ð": "d", "þ": "th", "Þ": "Th",
+    "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ß": "ss",
+})
+
+
 def _normalize(text: str) -> str:
-    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())
+    value = re.sub(r"</?[A-Za-z][^>]{0,120}>", " ", text or "")
+    value = html.unescape(value).translate(_SPECIAL_FOLD).lower().replace("β", "beta").replace("α", "alpha").replace("γ", "gamma")
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", value)
 
 
 def _surname(name: str) -> str:
@@ -515,7 +577,7 @@ def _surname(name: str) -> str:
 
 def _fold(text: str) -> str:
     """小写、去掉变音符号，把连字符/标点归一成空格（用于姓名比较）。"""
-    value = (text or "").lower()
+    value = (text or "").translate(_SPECIAL_FOLD).lower()
     value = re.sub(r"[\u00a8\u00b4\u00b8\u02c6\u02dc]", "", value)
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
@@ -523,7 +585,12 @@ def _fold(text: str) -> str:
 
 
 def _surname_tokens(name: str) -> list[str]:
-    tokens = _fold(_surname(name)).split()
+    # 入参可能已经是提取出的姓氏（如 “HE”“Xu”），也可能是“Abdul Manan, H.”这样的整段作者名；
+    # 不能再走 author_surname，否则两字母全大写姓氏会被当成名缩写清空。
+    text = (name or "").strip()
+    if "," in text:
+        text = text.split(",", 1)[0]
+    tokens = _fold(text).split()
     meaningful = [t for t in tokens if t not in SURNAME_PARTICLES]
     return meaningful or tokens
 
@@ -535,11 +602,45 @@ def _surnames_equivalent(cited: str, recorded: str) -> bool:
         return False
     if a_tokens == b_tokens:
         return True
+    if _mojibake_equivalent(cited, recorded):
+        return True
     if all(re.search(r"[\u4e00-\u9fff]", t) for t in (a_tokens[0], b_tokens[0])):
         return a_tokens[0].startswith(b_tokens[0]) or b_tokens[0].startswith(a_tokens[0])
     shorter, longer = sorted((a_tokens, b_tokens), key=len)
     # “Abdul Manan” vs “Manan”、“Sutirta Yasa” vs “Yasa”：记录只保留最后一段姓
-    return len(shorter) == 1 and len(longer) <= 3 and longer[-1] == shorter[-1]
+    if len(shorter) == 1 and len(longer) <= 3 and longer[-1] == shorter[-1]:
+        return True
+    # 外部记录把名字当姓氏（“Lu’mu” vs 文中 “Lu’mu Cahyadi”）：文中多出的尾段是名字/中间名
+    if len(shorter) >= 2 and len(longer) <= len(shorter) + 2 and longer[:len(shorter)] == shorter:
+        return True
+    # “Sousa Vde” vs “Sousa”：姓氏后粘了名字缩写残片（Vde、Jr 等短后缀）
+    return bool(len(shorter) == 1 and len(longer) == 2 and longer[0] == shorter[0]
+                and 1 <= len(longer[1]) <= 3)
+
+
+def _mojibake_equivalent(a: str, b: str) -> bool:
+    """外部记录偶发把带变音字母登记成 “??”（Nore??a）；把问号当单字符通配比较。"""
+    if not any(ch in (a or "") + (b or "") for ch in "?\ufffd"):
+        return False
+    def canon(value: str) -> str:
+        text = (value or "").strip().lower().split(",", 1)[0]
+        text = unicodedata.normalize("NFKD", text)
+        text = "".join(ch for ch in text if not unicodedata.combining(ch))
+        text = re.sub(r"[\u00a8\u00b4\u00b8\u02c6\u02dc]", "", text)
+        text = re.sub(r"\?+|\ufffd+", ".", text)
+        return re.sub(r"\s+", "", text)
+    x, y = canon(a), canon(b)
+    if x == y:
+        return True
+    # 两边长度差不超过 1 时，用通配模式互相匹配
+    try:
+        if "." in x and re.fullmatch(x, y):
+            return True
+        if "." in y and re.fullmatch(y, x):
+            return True
+    except re.error:
+        return False
+    return False
 
 
 def _same_surname(cited: str, record_authors: list[str]) -> bool:

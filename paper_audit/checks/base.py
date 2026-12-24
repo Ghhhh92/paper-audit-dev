@@ -57,6 +57,7 @@ class CheckContext:
 class CheckOutcome:
     findings: list[Finding] = field(default_factory=list)
     summary: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 class Check:
